@@ -2044,6 +2044,7 @@ TEST_F(IssueTest, shutdown_should_destroy_client_with_no_handle_left)
     handle->add_lifecycle_listener(
       lifecycle_listener().on_shutdown([held_by_client]() {}));
     held_by_client.reset();
+    ASSERT_FALSE(client_alive.expired());
 
     auto shutdown_future = handle->shutdown();
     handle.reset();
