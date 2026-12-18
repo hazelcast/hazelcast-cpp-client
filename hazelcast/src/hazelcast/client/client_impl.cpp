@@ -123,7 +123,7 @@ hazelcast_client::shutdown()
 {
     // The task must not use this object, the caller may destroy it before the
     // task runs. The task releases its reference before the future becomes
-    // ready, so a client with no other handle is destroyed by then.
+    // ready, so a client with no other copy is destroyed by then.
     auto impl = client_impl_;
     return boost::async([impl]() mutable {
         impl->shutdown();
