@@ -306,6 +306,8 @@ private:
       reconnect_mode_;
     const bool smart_routing_enabled_;
     boost::optional<boost::asio::steady_timer> connect_to_members_timer_;
+    // its handler arms it again on executor_ while shutdown() cancels it
+    std::mutex connect_to_members_timer_mutex_;
     boost::uuids::uuid client_uuid_;
     boost::chrono::milliseconds authentication_timeout_;
     std::vector<std::string> labels_;

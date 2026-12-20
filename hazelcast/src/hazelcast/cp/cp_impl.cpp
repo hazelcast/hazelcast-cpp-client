@@ -241,7 +241,7 @@ proxy_session_manager::shutdown()
 {
     boost::unique_lock<boost::shared_mutex> write_lock(lock_);
     if (scheduled_heartbeat_ && heartbeat_timer_) {
-        heartbeat_timer_->cancel();
+        client_.get_client_execution_service().cancel(heartbeat_timer_);
     }
 
     std::vector<boost::future<client::protocol::ClientMessage>> invocations;
