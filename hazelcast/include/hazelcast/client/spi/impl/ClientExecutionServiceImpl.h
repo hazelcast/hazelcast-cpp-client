@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/post.hpp>
 
@@ -69,6 +71,18 @@ public:
         return schedule_with_repetition_internal(token, delay, period, timer);
     }
 
+    /**
+     * Cancels a timer returned by schedule() or schedule_with_repetition().
+     * Use it instead of the timer's own cancel(): a repeating timer is armed
+     * again on the thread pool, and a timer is not safe to use from two
+     * threads at once.
+     */
+    void cancel(const std::shared_ptr<boost::asio::steady_timer>& timer)
+    {
+        std::lock_guard<std::mutex> guard(timers_mutex_);
+        timer->cancel();
+    }
+
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
 
     util::hz_thread_pool& get_user_executor();
@@ -81,6 +95,8 @@ private:
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;
     int32_t user_pool_size_;
+    // guards arming a repeating timer again against cancel()
+    std::mutex timers_mutex_;
 
     template<typename CompletionToken>
     std::shared_ptr<boost::asio::steady_timer>
@@ -107,9 +123,12 @@ private:
                 assert(false);
             }
 
-            if (lifecycle_service_.is_running() && period.count()) {
-                schedule_with_repetition_internal(
-                  token, std::chrono::seconds(-1), period, timer);
+            if (period.count()) {
+                std::lock_guard<std::mutex> guard(timers_mutex_);
+                if (lifecycle_service_.is_running()) {
+                    schedule_with_repetition_internal(
+                      token, std::chrono::seconds(-1), period, timer);
+                }
             }
         });
         return timer;
