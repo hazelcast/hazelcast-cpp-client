@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 
@@ -1250,9 +1251,11 @@ hz_thread_pool::hz_thread_pool(size_t num_threads)
 void
 hz_thread_pool::close()
 {
-    bool expected = false;
-    if (!closed_.compare_exchange_strong(expected, true)) {
-        return;
+    {
+        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
+        if (closed_.exchange(true)) {
+            return;
+        }
     }
     pool_->join();
 }
@@ -1266,7 +1269,14 @@ hz_thread_pool::closed()
 void
 hz_thread_pool::submit(boost::executors::work&& closure)
 {
-    boost::asio::post(*pool_, closure);
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            boost::asio::post(*pool_, closure);
+            return;
+        }
+    }
+    closure();
 }
 
 bool

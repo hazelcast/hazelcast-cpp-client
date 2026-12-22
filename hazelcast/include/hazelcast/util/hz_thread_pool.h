@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <shared_mutex>
+
 #include <boost/asio/thread_pool.hpp>
 #include <boost/thread/executors/work.hpp>
 
@@ -33,6 +35,7 @@ public:
 
     bool closed();
 
+    /** Runs the closure on the calling thread if the pool is closed. */
     void submit(boost::executors::work&& closure);
 
     bool try_executing_one();
@@ -42,6 +45,8 @@ public:
 private:
     std::unique_ptr<boost::asio::thread_pool> pool_;
     std::atomic<bool> closed_{ false };
+    // a closed pool never runs new work, so submit() must not race close()
+    std::shared_timed_mutex close_mutex_;
 };
 } // namespace util
 } // namespace hazelcast

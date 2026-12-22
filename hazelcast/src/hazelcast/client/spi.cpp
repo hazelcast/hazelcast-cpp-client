@@ -2468,22 +2468,12 @@ ClientInvocation::complete_call_id_sequence()
 {
     auto id_seq = call_id_sequence_;
     auto self = shared_from_this();
-    auto& user_executor = execution_service_->get_user_executor();
-    if (user_executor.closed()) {
-        return invocation_promise_.get_future().then(
-          boost::launch::sync,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    } else {
-        return invocation_promise_.get_future().then(
-          user_executor,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    }
+    return invocation_promise_.get_future().then(
+      execution_service_->get_user_executor(),
+      [self, id_seq](boost::future<protocol::ClientMessage> f) {
+          id_seq->complete();
+          return f.get();
+      });
 }
 
 ClientContext&

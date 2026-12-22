@@ -2411,6 +2411,19 @@ TEST_F(FlakeIdGeneratorApiTest, testStartingValue)
     ASSERT_NO_THROW(flake_id_generator_->new_id().get());
 }
 
+TEST_F(FlakeIdGeneratorApiTest, new_id_after_shutdown_throws)
+{
+    auto hz = new_client(get_config()).get();
+    auto generator = hz.get_flake_id_generator(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto id = generator->new_id();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(30)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
 TEST_F(FlakeIdGeneratorApiTest, testSmoke)
 {
     boost::latch startLatch(1);
@@ -2529,6 +2542,41 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     // duplicates would shrink the set below the expected count
     EXPECT_EQ(static_cast<size_t>(num_threads) * ids_in_thread, ids.size());
     return ids;
+}
+
+TEST(HzThreadPoolTest, submit_after_close_runs_the_work)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+
+    bool ran = false;
+    pool.submit([&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        util::hz_thread_pool pool(1);
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit([&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        pool.close();
+        submitter.join();
+
+        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
+    }
 }
 
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
