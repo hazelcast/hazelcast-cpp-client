@@ -2019,6 +2019,40 @@ TEST_F(IssueTest,
     hz.shutdown().get();
 }
 
+TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
+{
+    HazelcastServer server(default_server_factory());
+    // keeps the client alive after the copy below is destroyed
+    auto hz = new_client().get();
+    std::unique_ptr<hazelcast_client> hz_copy(new hazelcast_client(hz));
+
+    auto shutdown_future = hz_copy->shutdown();
+    hz_copy.reset();
+
+    ASSERT_NO_THROW(shutdown_future.get());
+    ASSERT_FALSE(hz.get_lifecycle_service().is_running());
+}
+
+TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
+{
+    HazelcastServer server(default_server_factory());
+    std::unique_ptr<hazelcast_client> hz(
+      new hazelcast_client(new_client().get()));
+    // the client keeps the listener, and so this object, until it is destroyed
+    auto held_by_client = std::make_shared<int>(0);
+    std::weak_ptr<int> client_alive = held_by_client;
+    hz->add_lifecycle_listener(
+      lifecycle_listener().on_shutdown([held_by_client]() {}));
+    held_by_client.reset();
+    ASSERT_FALSE(client_alive.expired());
+
+    auto shutdown_future = hz->shutdown();
+    hz.reset();
+
+    ASSERT_NO_THROW(shutdown_future.get());
+    ASSERT_TRUE(client_alive.expired());
+}
+
 TEST_F(IssueTest, testIssue753)
 {
     HazelcastServer server(default_server_factory());
