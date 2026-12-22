@@ -182,6 +182,11 @@ if (CMAKE_CXX_FLAGS MATCHES "-Werror" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleC
     endif ()
 endif ()
 
+# GCC warns that strand::wrap() is deprecated
+if (CMAKE_CXX_FLAGS MATCHES "-Werror" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-deprecated-declarations")
+endif ()
+
 # windows-specific compile flags
 if (WIN32)
     # speeds the build process
