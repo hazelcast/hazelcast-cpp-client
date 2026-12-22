@@ -2606,45 +2606,51 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
     ASSERT_TRUE(finished);
 }
 
-// With one ID per batch many callers lose the race for it and must retry. The
-// race is not forced, but 4000 calls make it near certain.
+// With one ID per batch some callers lose the race for it and must retry. The
+// race is not forced, but 100 rounds make it near certain. Each lost race nests
+// on the caller's stack, so a round has few calls to keep the stack small.
 TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
 {
-    // few threads: each retry nests on the caller's stack
+    constexpr int ROUNDS = 100;
     constexpr int NUM_THREADS = 4;
-    constexpr int IDS_IN_THREAD = 1000;
-    util::hz_thread_pool pool(1);
-    pool.close();
-    auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      1, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+    constexpr int IDS_IN_THREAD = 10;
+    for (int round = 0; round < ROUNDS; ++round) {
+        util::hz_thread_pool pool(1);
+        pool.close();
+        auto supplier = std::make_shared<sequential_batch_supplier>();
+        impl::auto_batcher batcher(
+          1, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
+              return (*supplier)(s);
+          });
 
-    std::atomic<int> incomplete{ 0 };
-    std::mutex ids_mutex;
-    std::unordered_set<int64_t> ids;
-    std::vector<std::thread> threads;
-    for (int i = 0; i < NUM_THREADS; ++i) {
-        threads.emplace_back([&]() {
-            for (int j = 0; j < IDS_IN_THREAD; ++j) {
-                // the work ran on this thread, so the ID is ready already
-                auto id = batcher.new_id();
-                if (!id.is_ready()) {
-                    ++incomplete;
-                    continue;
+        std::atomic<int> incomplete{ 0 };
+        std::mutex ids_mutex;
+        std::unordered_set<int64_t> ids;
+        boost::latch start(NUM_THREADS);
+        std::vector<std::thread> threads;
+        for (int i = 0; i < NUM_THREADS; ++i) {
+            threads.emplace_back([&]() {
+                start.count_down_and_wait();
+                for (int j = 0; j < IDS_IN_THREAD; ++j) {
+                    // the work ran on this thread, so the ID is ready already
+                    auto id = batcher.new_id();
+                    if (!id.is_ready()) {
+                        ++incomplete;
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> guard(ids_mutex);
+                    ids.insert(id.get());
                 }
-                std::lock_guard<std::mutex> guard(ids_mutex);
-                ids.insert(id.get());
-            }
-        });
-    }
-    for (auto& t : threads) {
-        t.join();
-    }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
 
-    ASSERT_EQ(0, incomplete.load());
-    ASSERT_EQ(static_cast<size_t>(NUM_THREADS) * IDS_IN_THREAD, ids.size());
+        ASSERT_EQ(0, incomplete.load()) << "round " << round;
+        ASSERT_EQ(static_cast<size_t>(NUM_THREADS) * IDS_IN_THREAD, ids.size())
+          << "round " << round;
+    }
 }
 
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
