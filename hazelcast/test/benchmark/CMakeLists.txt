@@ -16,7 +16,7 @@
 cmake_minimum_required(VERSION 3.10)
 
 project(hazelcast-cpp-client-benchmark
-        VERSION 5.7.1
+        VERSION 5.7.2
         DESCRIPTION "Hazelcast C++ Client Benchmark Project"
         LANGUAGES CXX)
 
