@@ -2606,11 +2606,13 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
     ASSERT_TRUE(finished);
 }
 
-// With one ID per batch most callers lose the race for it and must retry.
+// With one ID per batch many callers lose the race for it and must retry. The
+// race is not forced, but 4000 calls make it near certain.
 TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
 {
-    constexpr int NUM_THREADS = 8;
-    constexpr int IDS_IN_THREAD = 500;
+    // few threads: each retry nests on the caller's stack
+    constexpr int NUM_THREADS = 4;
+    constexpr int IDS_IN_THREAD = 1000;
     util::hz_thread_pool pool(1);
     pool.close();
     auto supplier = std::make_shared<sequential_batch_supplier>();
@@ -2620,14 +2622,20 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
       });
 
     std::atomic<int> incomplete{ 0 };
+    std::mutex ids_mutex;
+    std::unordered_set<int64_t> ids;
     std::vector<std::thread> threads;
     for (int i = 0; i < NUM_THREADS; ++i) {
         threads.emplace_back([&]() {
             for (int j = 0; j < IDS_IN_THREAD; ++j) {
                 // the work ran on this thread, so the ID is ready already
-                if (!batcher.new_id().is_ready()) {
+                auto id = batcher.new_id();
+                if (!id.is_ready()) {
                     ++incomplete;
+                    continue;
                 }
+                std::lock_guard<std::mutex> guard(ids_mutex);
+                ids.insert(id.get());
             }
         });
     }
@@ -2636,6 +2644,7 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
     }
 
     ASSERT_EQ(0, incomplete.load());
+    ASSERT_EQ(static_cast<size_t>(NUM_THREADS) * IDS_IN_THREAD, ids.size());
 }
 
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)

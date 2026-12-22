@@ -1262,7 +1262,8 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
           // an empty stack (async analogue of Java's for(;;)). Submitting,
           // rather than calling try_get_id inline, also covers the case where
           // the next fetch is already complete and a sync continuation would
-          // run immediately on this thread.
+          // run immediately on this thread. A closed executor does run it
+          // inline; the next fetch then fails and ends the retries.
           executor_.submit([this, p]() { try_get_id(p); });
       });
 }

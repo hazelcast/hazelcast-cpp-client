@@ -103,8 +103,9 @@ private:
      * Tries to satisfy one caller: fast path, otherwise joins (or starts) the
      * single in-flight batch fetch and completes the promise from its
      * continuation. A caller that loses the race for an ID from the fresh
-     * batch is retried by posting this function to the executor again, so
-     * every retry starts from an empty stack. The retry must never be
+     * batch is retried by submitting this function to the executor again, so
+     * every retry starts from an empty stack while the executor is open. The
+     * retry must never be
      * expressed as a nested future (then().unwrap() returning new_id()):
      * each lost round would add one more unwrap layer to the caller's
      * future and Boost completes such a chain recursively, which overflowed
