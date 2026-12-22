@@ -326,6 +326,12 @@ public:
 
     /**
      * Shuts down this hazelcast_client.
+     *
+     * The shutdown runs on another thread. Wait for the returned future before
+     * the application exits, otherwise the shutdown may still be running at
+     * exit.
+     *
+     * @return a future that becomes ready when the shutdown is complete.
      */
     boost::future<void> shutdown();
 
