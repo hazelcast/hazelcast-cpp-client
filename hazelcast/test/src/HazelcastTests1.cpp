@@ -2579,6 +2579,65 @@ TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
     }
 }
 
+TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
+{
+    // shared: a deadlocked thread must not outlive them
+    auto pool = std::make_shared<util::hz_thread_pool>(1);
+    auto done = std::make_shared<boost::latch>(1);
+    pool->submit([pool, done]() {
+        while (!pool->closed()) {
+            std::this_thread::yield();
+        }
+        pool->submit([pool, done]() {
+            pool->close();
+            done->count_down();
+        });
+    });
+    std::thread closer([pool]() { pool->close(); });
+
+    bool finished = done->wait_for(boost::chrono::seconds(30)) ==
+                    boost::cv_status::no_timeout;
+    if (finished) {
+        closer.join();
+    } else {
+        closer.detach();
+    }
+
+    ASSERT_TRUE(finished);
+}
+
+// With one ID per batch most callers lose the race for it and must retry.
+TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
+{
+    constexpr int NUM_THREADS = 8;
+    constexpr int IDS_IN_THREAD = 500;
+    util::hz_thread_pool pool(1);
+    pool.close();
+    auto supplier = std::make_shared<sequential_batch_supplier>();
+    impl::auto_batcher batcher(
+      1, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
+          return (*supplier)(s);
+      });
+
+    std::atomic<int> incomplete{ 0 };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < NUM_THREADS; ++i) {
+        threads.emplace_back([&]() {
+            for (int j = 0; j < IDS_IN_THREAD; ++j) {
+                // the work ran on this thread, so the ID is ready already
+                if (!batcher.new_id().is_ready()) {
+                    ++incomplete;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    ASSERT_EQ(0, incomplete.load());
+}
+
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
 {
     util::hz_thread_pool pool(2);

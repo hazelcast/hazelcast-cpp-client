@@ -50,7 +50,8 @@ namespace impl {
  *    batch coalesce onto one outstanding request (no thundering herd);
  *  - the remote caller thread that fetches the batch range and its retry loop
  *    run on the user executor, so the caller thread and IO threads are
- *    never blocked;
+ *    never blocked (after the client shuts down the fetch runs on the caller
+ *    thread and fails at once);
  *  - Always returns a valid id (different from INT64_MIN)
  *
  * The batch supplier is injected, mirroring Java's IdBatchSupplier "separate

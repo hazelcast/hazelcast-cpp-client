@@ -3035,7 +3035,7 @@ listener_service_impl::register_listener(
         return register_listener_internal(listener_message_codec, handler);
     });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3048,7 +3048,7 @@ listener_service_impl::deregister_listener(boost::uuids::uuid registration_id)
     boost::packaged_task<bool()> task(
       [=]() { return deregister_listener_internal(registration_id); });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3135,6 +3135,12 @@ listener_service_impl::register_listener_internal(
   std::shared_ptr<ListenerMessageCodec> listener_message_codec,
   std::shared_ptr<client::impl::BaseEventHandler> handler)
 {
+    if (!client_context_.get_lifecycle_service().is_running()) {
+        BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+          "listener_service_impl::register_listener_internal",
+          "Client is not active"));
+    }
+
     auto user_registration_id = client_context_.random_uuid();
 
     std::shared_ptr<listener_registration> registration(

@@ -49,7 +49,7 @@ public:
     template<typename CompletionToken>
     void execute(CompletionToken token)
     {
-        boost::asio::post(internal_executor_->get_executor(), token);
+        internal_executor_->submit(token);
     }
 
     template<typename CompletionToken>
