@@ -2,13 +2,16 @@
 
 #include <limits>
 #include <future>
+#include <set>
 #include <boost/algorithm/string.hpp>
+#include <boost/uuid/uuid_generators.hpp>
 
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/protocol/codec/codecs.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/sql/sql_statement.h>
 #include <hazelcast/client/sql/hazelcast_sql_exception.h>
+#include <hazelcast/client/sql/impl/query_utils.h>
 #include <hazelcast/client/sql/impl/sql_error_code.h>
 #include <hazelcast/client/sql/impl/read_optimized_lru_cache.h>
 
@@ -2524,6 +2527,60 @@ TEST_F(read_optimized_lru_cache_test, eviction_test)
     EXPECT_EQ(2, lru.get_cache_size());
     EXPECT_EQ(44, lru.get_cache_value(44));
     EXPECT_EQ(47, lru.get_cache_value(47));
+}
+
+class query_utils_test : public ::testing::Test
+{
+protected:
+    static member member_with(member::version version, bool lite = false)
+    {
+        return { address{}, boost::uuids::random_generator{}(), lite, {}, {},
+                 version };
+    }
+
+    // the members that are chosen when it is asked many times
+    static std::set<boost::uuids::uuid> chosen_from(
+      const std::vector<member>& members)
+    {
+        std::set<boost::uuids::uuid> chosen;
+        for (int i = 0; i < 1000; ++i) {
+            chosen.insert(
+              sql::impl::query_utils::member_of_same_larger_version_group(
+                members)
+                ->get_uuid());
+        }
+        return chosen;
+    }
+};
+
+TEST_F(query_utils_test, members_that_differ_in_the_patch_are_one_group)
+{
+    auto a = member_with({ 5, 7, 0 });
+    auto b = member_with({ 5, 7, 1 });
+    auto c = member_with({ 5, 7, 2 });
+
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid(), b.get_uuid() }),
+              chosen_from({ a, b }));
+    EXPECT_EQ((std::set<boost::uuids::uuid>{
+                a.get_uuid(), b.get_uuid(), c.get_uuid() }),
+              chosen_from({ a, b, c }));
+}
+
+TEST_F(query_utils_test, members_that_differ_in_the_minor_are_two_groups)
+{
+    auto a = member_with({ 5, 6, 0 });
+    auto b = member_with({ 5, 6, 1 });
+    auto c = member_with({ 5, 7, 0 });
+    auto lite = member_with({ 5, 7, 0 }, true);
+
+    // the larger group, lite members do not count
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid(), b.get_uuid() }),
+              chosen_from({ a, b, c, lite }));
+    // the newer one of two groups of the same size
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ c.get_uuid() }),
+              chosen_from({ b, c }));
+    EXPECT_THROW(chosen_from({ a, c, member_with({ 5, 8, 0 }) }),
+                 exception::runtime);
 }
 
 } // namespace test

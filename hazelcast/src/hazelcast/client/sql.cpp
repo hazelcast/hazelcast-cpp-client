@@ -674,6 +674,12 @@ query_utils::member_of_same_larger_version_group(
     // The members should have at most 2 different version (ignoring the patch
     // version). Find a random member from the larger same-version group.
 
+    const auto version_without_patch = [](const member& m) {
+        auto v = m.get_version();
+        v.patch = 0;
+        return v;
+    };
+
     // we don't use 2-element array to save on litter
     boost::optional<member::version> version0;
     boost::optional<member::version> version1;
@@ -684,7 +690,7 @@ query_utils::member_of_same_larger_version_group(
         if (m.is_lite_member()) {
             continue;
         }
-        auto v = m.get_version();
+        auto v = version_without_patch(m);
         if (!version0 || *version0 == v) {
             version0 = v;
             ++count0;
@@ -723,7 +729,7 @@ query_utils::member_of_same_larger_version_group(
     std::uniform_int_distribution<int> distribution(0, (int)(count - 1));
     auto random_member_index = distribution(generator);
     for (const auto& m : members) {
-        if (!m.is_lite_member() && m.get_version() == version) {
+        if (!m.is_lite_member() && version_without_patch(m) == version) {
             random_member_index--;
             if (random_member_index < 0) {
                 return m;
