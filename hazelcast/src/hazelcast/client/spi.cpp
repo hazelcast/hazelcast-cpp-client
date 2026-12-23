@@ -1742,6 +1742,23 @@ ClientInvocation::invoke()
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
+    send_urgent();
+    return complete_call_id_sequence();
+}
+
+protocol::ClientMessage
+ClientInvocation::invoke_urgent_and_wait()
+{
+    send_urgent();
+    auto response = invocation_promise_.get_future();
+    response.wait();
+    call_id_sequence_->complete();
+    return response.get();
+}
+
+void
+ClientInvocation::send_urgent()
+{
     assert(client_message_.load());
     urgent_ = true;
 
@@ -1749,7 +1766,6 @@ ClientInvocation::invoke_urgent()
     auto correlation_id = call_id_sequence_->force_next();
     client_message_.load()->get()->set_correlation_id(correlation_id);
     invoke_on_selection();
-    return complete_call_id_sequence();
 }
 
 boost::future<void>
@@ -3191,7 +3207,7 @@ listener_service_impl::deregister_listener_internal(
               listenerMessageCodec->encode_remove_request(serverRegistrationId);
             auto invocation = ClientInvocation::create(
               client_context_, request, "", subscriber);
-            invocation->invoke().get();
+            invocation->invoke_urgent_and_wait();
 
             remove_event_handler(registration->call_id, subscriber);
 
@@ -3279,7 +3295,7 @@ listener_service_impl::invoke(
       "",
       connection);
     invocation->set_event_handler(handler);
-    auto clientMessage = invocation->invoke_urgent().get();
+    auto clientMessage = invocation->invoke_urgent_and_wait();
 
     auto serverRegistrationId = codec->decode_add_response(clientMessage);
     handler->on_listener_register();

@@ -1962,6 +1962,66 @@ TEST_F(IssueTest, testIssue221)
     client.shutdown().get();
 }
 
+TEST_F(IssueTest, near_cached_maps_should_be_created_with_one_free_user_thread)
+{
+    HazelcastServer server(default_server_factory());
+    // The client uses it until it is destroyed
+    boost::latch release(1);
+    auto config = get_config();
+    config.set_executor_pool_size(2);
+    config.add_near_cache_config(config::near_cache_config("near_map"));
+    config.add_near_cache_config(config::near_cache_config("near_replicated"));
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext context(client);
+    context.get_client_execution_service().get_user_executor().submit(
+      [&release]() { release.wait(); });
+
+    // The other thread initializes the maps. It waits for the registration of
+    // the invalidation listener, which has to end without a user thread.
+    auto map = client.get_map("near_map");
+    auto replicated_map = client.get_replicated_map("near_replicated");
+    auto map_status = map.wait_for(boost::chrono::seconds(60));
+    auto replicated_map_status =
+      replicated_map.wait_for(boost::chrono::seconds(60));
+    release.count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              client.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready, map_status);
+    ASSERT_EQ(boost::future_status::ready, replicated_map_status);
+    ASSERT_NO_THROW(map.get());
+    ASSERT_NO_THROW(replicated_map.get());
+}
+
+TEST_F(IssueTest, listener_should_be_added_and_removed_with_no_free_user_thread)
+{
+    HazelcastServer server(default_server_factory());
+    // The client uses it until it is destroyed
+    boost::latch release(1);
+    auto config = get_config();
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("my_map").get();
+    spi::ClientContext context(client);
+    context.get_client_execution_service().get_user_executor().submit(
+      [&release]() { release.wait(); });
+
+    auto added = map->add_entry_listener(entry_listener(), false);
+    auto added_status = added.wait_for(boost::chrono::seconds(60));
+    if (added_status != boost::future_status::ready) {
+        release.count_down();
+    }
+    auto removed = map->remove_entry_listener(added.get());
+    auto removed_status = removed.wait_for(boost::chrono::seconds(60));
+    release.try_count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              client.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready, added_status);
+    ASSERT_EQ(boost::future_status::ready, removed_status);
+    ASSERT_TRUE(removed.get());
+}
+
 TEST_F(IssueTest, issue_888)
 {
     // start a server
