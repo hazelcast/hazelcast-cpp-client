@@ -1092,6 +1092,7 @@ TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
     std::shared_ptr<sql::sql_result> result;
     std::shared_ptr<sql::sql_result> open_result;
     std::shared_ptr<sql::sql_page> page;
+    std::shared_ptr<sql::sql_page> fetched_page;
 
     {
         auto short_lived = new_client(get_config()).get();
@@ -1106,6 +1107,16 @@ TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
                  ->iterator()
                  .next()
                  .get();
+
+        sql::sql_statement two_pages(
+          short_lived,
+          "SELECT CAST('foo' AS OBJECT) FROM TABLE(generate_series(1, 20))");
+        two_pages.cursor_buffer_size(10);
+        auto pages = service.execute(two_pages).get()->iterator();
+        pages.next().get();
+        fetched_page = pages.next().get();
+        ASSERT_EQ(
+          "foo", fetched_page->rows().at(0).get_object<std::string>(0).value());
     }
     // the client is destroyed at this point
 
@@ -1113,13 +1124,27 @@ TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
     EXPECT_THROW(row.get_object<std::string>(0),
                  exception::hazelcast_client_not_active);
     EXPECT_EQ("bar", row.get_object<std::string>(1).value());
+    EXPECT_THROW(fetched_page->rows().at(0).get_object<std::string>(0),
+                 exception::hazelcast_client_not_active);
 
     auto it = result->iterator();
     // the first page came with the result
     EXPECT_NO_THROW(it.next().get());
-    EXPECT_THROW(it.next().get(), sql::hazelcast_sql_exception);
+    EXPECT_THROW_FN(it.next().get(),
+                    sql::hazelcast_sql_exception,
+                    [](const sql::hazelcast_sql_exception& e) {
+                        EXPECT_EQ("The client is destroyed", e.get_message());
+                    });
 
     EXPECT_NO_THROW(result->close().get());
+    EXPECT_THROW_FN(
+      it.has_next(),
+      sql::hazelcast_sql_exception,
+      [](const sql::hazelcast_sql_exception& e) {
+          EXPECT_EQ(
+            static_cast<int32_t>(sql::impl::sql_error_code::CANCELLED_BY_USER),
+            e.code());
+      });
 
     // the destructor closes the result
     open_result.reset();

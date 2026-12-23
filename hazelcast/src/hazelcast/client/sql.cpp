@@ -105,8 +105,16 @@ sql_service::execute(const sql_statement& statement)
     std::weak_ptr<std::atomic<int32_t>> statement_par_arg_index_weak_ptr =
       statement_par_arg_index_ptr;
 
-    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client =
-      client_context_.get_hazelcast_client_implementation();
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client;
+    try {
+        client = client_context_.get_hazelcast_client_implementation();
+    } catch (const std::bad_weak_ptr&) {
+        // A thread of the client makes this call while the client is destroyed
+        impl::query_utils::throw_public_exception(
+          std::make_exception_ptr(exception::hazelcast_client_not_active(
+            "sql_service::execute", "The client is destroyed")),
+          client_id());
+    }
 
     auto sql_query = statement.sql();
     return invocation->invoke().then(
@@ -146,7 +154,9 @@ sql_service::close(const std::shared_ptr<connection::Connection>& connection,
 
     auto invocation = spi::impl::ClientInvocation::create(
       client_context_, close_message, "", connection);
+    // Without a policy it could run on a thread that outlives the client
     return invocation->invoke().then(
+      boost::launch::sync,
       [this, connection](boost::future<protocol::ClientMessage> f) {
           try {
               f.get();
@@ -989,14 +999,12 @@ sql_result::~sql_result()
         close().get();
     } catch (...) {
         // ignore
-        if (!client_.expired()) {
-            HZ_LOG(client_context_->get_logger(),
-                   info,
-                   (boost::format("[sql_result::~sql_result()] Exception while "
-                                  "closing the query result. Query id: %1%") %
-                    query_id_)
-                     .str());
-        }
+        HZ_LOG(client_context_->get_logger(),
+               info,
+               (boost::format("[sql_result::~sql_result()] Exception while "
+                              "closing the query result. Query id: %1%") %
+                query_id_)
+                 .str());
     }
 }
 
