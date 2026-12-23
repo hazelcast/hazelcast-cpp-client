@@ -33,6 +33,9 @@ template<typename T>
 class cp_test : public ClientTest
 {
 protected:
+    using session_manager_t =
+      hazelcast::cp::internal::session::proxy_session_manager;
+
     virtual std::shared_ptr<T> get_cp_structure(const std::string& name) = 0;
 
     virtual client_config get_client_config()
@@ -62,6 +65,27 @@ protected:
         if (client_) {
             client_->shutdown().get();
         }
+    }
+
+    void close_session(const hazelcast::cp::raft_group_id& group_id,
+                       int64_t session_id)
+    {
+        auto request = client::protocol::codec::cpsession_closesession_encode(
+          group_id, session_id);
+        auto context = spi::ClientContext(*client_);
+        spi::impl::ClientInvocation::create(context, request, "sessionManager")
+          ->invoke()
+          .get();
+    }
+
+    session_manager_t& get_session_manager()
+    {
+        return spi::ClientContext(*client_).get_proxy_session_manager();
+    }
+
+    int64_t get_session_id()
+    {
+        return get_session_manager().get_session(cp_structure_->get_group_id());
     }
 
     static void SetUpTestCase()
@@ -566,17 +590,6 @@ protected:
         ASSERT_EQ(1, cp_structure_->get_lock_count().get());
     }
 
-    void close_session(const hazelcast::cp::raft_group_id& group_id,
-                       int64_t session_id)
-    {
-        auto request = client::protocol::codec::cpsession_closesession_encode(
-          group_id, session_id);
-        auto context = spi::ClientContext(*client_);
-        spi::impl::ClientInvocation::create(context, request, "sessionManager")
-          ->invoke()
-          .get();
-    }
-
     void test_when_session_closed(std::function<void()> f)
     {
         auto fence = cp_structure_->lock_and_get_fence().get();
@@ -882,6 +895,89 @@ TEST_F(basic_lock_test, test_failed_try_lock_does_not_acquire_session)
     ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE, fence);
     ASSERT_EQ(1,
               session_manager.get_session_acquire_count(group_id, session_id));
+}
+
+TEST_F(basic_lock_test, test_invalidate_session_keeps_the_next_session)
+{
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager = get_session_manager();
+    auto closed_session_id = session_manager.acquire_session(group_id);
+    session_manager.invalidate_session(group_id, closed_session_id);
+    auto session_id = session_manager.acquire_session(group_id);
+    ASSERT_NE(closed_session_id, session_id);
+
+    // another call that used the closed session reports it later
+    session_manager.invalidate_session(group_id, closed_session_id);
+
+    ASSERT_EQ(session_id, get_session_id());
+    ASSERT_EQ(1,
+              session_manager.get_session_acquire_count(group_id, session_id));
+}
+
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(basic_lock_test, test_acquire_session_while_it_is_invalidated)
+{
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager = get_session_manager();
+    std::atomic<bool> stop{ false };
+    std::vector<std::future<void>> futures;
+    for (int i = 0; i < 4; ++i) {
+        futures.push_back(std::async(std::launch::async, [&]() {
+            while (!stop) {
+                session_manager.release_session(
+                  group_id, session_manager.acquire_session(group_id));
+            }
+        }));
+    }
+
+    for (int i = 0; i < 1000; ++i) {
+        auto session_id = get_session_id();
+        if (session_id != session_manager_t::NO_SESSION_ID) {
+            session_manager.invalidate_session(group_id, session_id);
+            EXPECT_NO_THROW(close_session(group_id, session_id));
+        }
+    }
+
+    stop = true;
+    for (auto& f : futures) {
+        EXPECT_NO_THROW(f.get());
+    }
+}
+
+TEST_F(basic_lock_test, test_waiting_locks_when_session_closed)
+{
+    constexpr int number_of_locks = 8;
+
+    hazelcast_client holder(new_client(get_client_config()).get());
+    std::vector<std::shared_ptr<hazelcast::cp::fenced_lock>> locks;
+    std::vector<std::shared_ptr<hazelcast::cp::fenced_lock>> held_locks;
+    for (int i = 0; i < number_of_locks; ++i) {
+        auto name =
+          get_test_name() + "_" + std::to_string(i) + "@cp_test_group";
+        locks.push_back(client_->get_cp_subsystem().get_lock(name).get());
+        held_locks.push_back(holder.get_cp_subsystem().get_lock(name).get());
+        held_locks.back()->lock().get();
+    }
+
+    std::vector<boost::future<int64_t>> futures;
+    for (auto& lock : locks) {
+        futures.push_back(lock->lock_and_get_fence());
+    }
+
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    for (auto& lock : held_locks) {
+        lock->unlock().get();
+    }
+
+    for (int i = 0; i < number_of_locks; ++i) {
+        ASSERT_EQ(boost::future_status::ready,
+                  futures[i].wait_for(boost::chrono::seconds(120)));
+        ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE, futures[i].get());
+        ASSERT_NO_THROW(locks[i]->unlock().get());
+        locks[i]->destroy().get();
+    }
+    holder.shutdown().get();
 }
 
 TEST_F(basic_lock_test, test_destroy)
