@@ -162,13 +162,28 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
 {
     DefaultObjectNamespace objectNamespace(proxy.get_service_name(),
                                            proxy.get_name());
-    std::shared_ptr<ClientProxy> registeredProxy;
+    boost::shared_future<std::shared_ptr<ClientProxy>> registered_future;
     {
         std::lock_guard<std::recursive_mutex> guard(lock_);
         auto it = proxies_.find(objectNamespace);
-        registeredProxy = it == proxies_.end() ? nullptr : it->second.get();
         if (it != proxies_.end()) {
+            registered_future = it->second;
+        }
+    }
+    std::shared_ptr<ClientProxy> registeredProxy;
+    if (registered_future.valid()) {
+        // It may still be created: without the lock, which a creation that
+        // fails needs
+        registeredProxy = registered_future.get();
+
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        auto it = proxies_.find(objectNamespace);
+        if (it != proxies_.end() && it->second.has_value() &&
+            it->second.get() == registeredProxy) {
             proxies_.erase(it);
+        } else {
+            // Another thread destroyed it meanwhile, or the client shuts down
+            registeredProxy.reset();
         }
     }
 

@@ -103,7 +103,8 @@ public:
 
     /**
      * Waits for the proxies that are being created and drops all of them. The
-     * connections have to be closed, which makes the creations end.
+     * connections have to be closed, which makes the calls of the creations
+     * end, and the user executor has to run.
      */
     void clear();
 

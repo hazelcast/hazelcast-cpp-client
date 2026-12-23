@@ -19,6 +19,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <future>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -56,6 +57,9 @@
 #include <hazelcast/client/serialization_config.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
+#include <hazelcast/client/spi/impl/ClientInvocation.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/sequence/CallIdSequence.h>
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
@@ -2070,6 +2074,78 @@ TEST_F(IssueTest, shutdown_should_end_while_a_proxy_is_being_created)
     ASSERT_EQ(boost::future_status::ready,
               shutdown_future.wait_for(boost::chrono::seconds(60)));
     ASSERT_THROW(map.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, shutdown_should_wait_for_a_near_cached_map_being_created)
+{
+    HazelcastServer server(default_server_factory());
+    // The client uses them until it is destroyed
+    boost::latch release(1);
+    boost::latch shut_down(1);
+    auto config = get_config();
+    config.set_executor_pool_size(1);
+    config.add_near_cache_config(config::near_cache_config("near"));
+    auto client = new_client(std::move(config)).get();
+    client.add_lifecycle_listener(lifecycle_listener().on_shutdown(
+      [&shut_down]() { shut_down.try_count_down(); }));
+
+    // The only user thread is busy, so the map is not initialized when the
+    // member has answered
+    spi::ClientContext context(client);
+    context.get_client_execution_service().get_user_executor().submit(
+      [&release]() { release.wait(); });
+    auto map = client.get_map("near");
+    auto call_id = context.get_call_id_sequence()->get_last_call_id();
+    auto answered = [&]() {
+        return !context.get_invocation_service().get_invocation(call_id);
+    };
+    for (int i = 0; i < 600 && !answered(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(answered());
+
+    auto shutdown_future = client.shutdown();
+    // It is fired after the listener service has stopped, which the map needs
+    auto too_early = shut_down.wait_for(boost::chrono::seconds(2));
+    release.count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shutdown_future.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::cv_status::timeout, too_early);
+    ASSERT_NO_THROW(map.get());
+}
+
+TEST_F(IssueTest, shutdown_should_end_while_a_proxy_is_destroyed_and_created)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch disconnected(1);
+    auto client = new_client(get_config()).get();
+    client.add_lifecycle_listener(lifecycle_listener().on_disconnected(
+      [&disconnected]() { disconnected.try_count_down(); }));
+    auto stale_map = client.get_map("my_map").get();
+    stale_map->destroy().get();
+    server.terminate();
+    ASSERT_OPEN_EVENTUALLY(disconnected);
+
+    // Tried again until the shutdown, and the destroy() waits for it
+    auto map = client.get_map("my_map");
+    // Not std::async: the destructor of its future waits
+    auto destroyed = boost::async(boost::launch::async, [stale_map]() {
+        try {
+            stale_map->destroy().get();
+        } catch (const exception::iexception&) {
+            // The map could not be created
+        }
+    });
+    // Too short a time could hide the defect, but not fail the test
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    auto shutdown_future = client.shutdown();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shutdown_future.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(map.get(), exception::hazelcast_client_not_active);
+    ASSERT_EQ(boost::future_status::ready,
+              destroyed.wait_for(boost::chrono::seconds(60)));
 }
 
 TEST_F(IssueTest, testIssue753)
