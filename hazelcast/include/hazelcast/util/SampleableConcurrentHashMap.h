@@ -281,7 +281,10 @@ private:
                         return;
                     }
                 }
-            } while (current_index_ != start_index_);
+                // Another thread may have emptied the map: then the index stays
+                // at zero and never gets to the start again
+            } while (current_index_ != start_index_ &&
+                     internal_map_.size() > 0);
 
             reached_to_end_ = true;
             current_sample_.reset();
