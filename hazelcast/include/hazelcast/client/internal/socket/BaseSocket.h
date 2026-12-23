@@ -99,10 +99,10 @@ public:
 
     /**
      * Blocks the caller until the socket is connected or the attempt failed.
-     * Every step runs in the strand of the socket, where the handler of the
-     * connect timeout closes the socket: a socket is not safe to use from
-     * two threads at once, and closing it there ends the step that is
-     * pending, whichever it is.
+     * Every step runs in the strand of the socket, and so does the handler of
+     * the connect timeout: a socket is not safe to use from two threads at
+     * once. The timeout fails the attempt and closes the socket; the step
+     * that is pending then does nothing when it completes.
      */
     void connect(
       const std::shared_ptr<connection::Connection> connection) override
@@ -330,19 +330,26 @@ protected:
       const std::shared_ptr<connection::Connection>& connection,
       const std::shared_ptr<connect_attempt>& attempt)
     {
-        attempt->timer.expires_after(connect_timeout_);
-        // The handler holds the connection, which owns this socket. It may
-        // run after the attempt finished, when the timer expired just before.
-        attempt->timer.async_wait(boost::asio::bind_executor(
-          socket_strand_,
-          [this, connection, attempt](const boost::system::error_code& ec) {
-              if (ec == boost::asio::error::operation_aborted ||
-                  attempt->finished) {
-                  return;
-              }
-              resolver_.cancel();
-              close();
-          }));
+        // A timeout that the timer cannot represent is no timeout: this is
+        // what the client passes when the connection timeout is not set.
+        if (connect_timeout_ <=
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              (boost::asio::steady_timer::duration::max)())) {
+            attempt->timer.expires_after(connect_timeout_);
+            // The handler holds the connection, which owns this socket. It
+            // may run after the attempt finished, when the timer expired just
+            // before.
+            attempt->timer.async_wait(boost::asio::bind_executor(
+              socket_strand_,
+              [this, connection, attempt](const boost::system::error_code& ec) {
+                  if (ec == boost::asio::error::operation_aborted ||
+                      attempt->finished) {
+                      return;
+                  }
+                  fail_connect(
+                    attempt, boost::asio::error::timed_out, "connect");
+              }));
+        }
 
         resolver_.async_resolve(
           remote_endpoint_.get_host(),
@@ -351,8 +358,11 @@ protected:
             socket_strand_,
             [=](const boost::system::error_code& ec,
                 boost::asio::ip::tcp::resolver::results_type addresses) {
+                if (attempt->finished) {
+                    return;
+                }
                 if (ec) {
-                    fail_connect(attempt, ec);
+                    fail_connect(attempt, ec, "resolve");
                     return;
                 }
                 connect_to(addresses, connection, attempt);
@@ -372,13 +382,19 @@ protected:
             socket_strand_,
             [=](const boost::system::error_code& ec,
                 const boost::asio::ip::tcp::endpoint&) {
+                if (attempt->finished) {
+                    return;
+                }
                 if (ec) {
-                    fail_connect(attempt, ec);
+                    fail_connect(attempt, ec, "connect");
                     return;
                 }
                 post_connect([=](const boost::system::error_code& failure) {
+                    if (attempt->finished) {
+                        return;
+                    }
                     if (failure) {
-                        fail_connect(attempt, failure);
+                        fail_connect(attempt, failure, "handshake");
                         return;
                     }
                     send_protocol_type(connection, attempt);
@@ -404,8 +420,11 @@ protected:
           boost::asio::bind_executor(
             socket_strand_,
             [=](const boost::system::error_code& ec, std::size_t) {
+                if (attempt->finished) {
+                    return;
+                }
                 if (ec) {
-                    fail_connect(attempt, ec);
+                    fail_connect(attempt, ec, "write");
                     return;
                 }
                 try {
@@ -421,10 +440,12 @@ protected:
 
     // Always called from within the socket_strand_
     void fail_connect(const std::shared_ptr<connect_attempt>& attempt,
-                      const boost::system::error_code& ec)
+                      const boost::system::error_code& ec,
+                      const char* step)
     {
         finish_connect(
-          attempt, std::make_exception_ptr(boost::system::system_error(ec)));
+          attempt,
+          std::make_exception_ptr(boost::system::system_error(ec, step)));
     }
 
     // Always called from within the socket_strand_

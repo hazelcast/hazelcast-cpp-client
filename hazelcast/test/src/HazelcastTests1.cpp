@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <atomic>
 #include <list>
 #include <memory>
 #include <ostream>
@@ -1091,6 +1092,7 @@ public:
                   boost::asio::ip::tcp::endpoint(
                     boost::asio::ip::address_v4::loopback(),
                     0))
+      , port_(acceptor_.local_endpoint().port())
     {
         accept_next();
         thread_ = std::thread([this]() { io_.run(); });
@@ -1102,7 +1104,9 @@ public:
         thread_.join();
     }
 
-    int port() const { return acceptor_.local_endpoint().port(); }
+    int port() const { return port_; }
+
+    int accepted() const { return accepted_count_; }
 
 private:
     void accept_next()
@@ -1111,6 +1115,7 @@ private:
         acceptor_.async_accept(accepted_.back(),
                                [this](const boost::system::error_code& ec) {
                                    if (!ec) {
+                                       ++accepted_count_;
                                        accept_next();
                                    }
                                });
@@ -1118,6 +1123,8 @@ private:
 
     boost::asio::io_context io_;
     boost::asio::ip::tcp::acceptor acceptor_;
+    const int port_;
+    std::atomic<int> accepted_count_{ 0 };
     std::list<boost::asio::ip::tcp::socket> accepted_;
     std::thread thread_;
 };
@@ -1136,11 +1143,16 @@ TEST(ssl_connect_test,
     boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12);
     config.get_network_config().get_ssl_config().set_context(std::move(ctx));
 
+    auto start = std::chrono::steady_clock::now();
     auto client = hazelcast::new_client(std::move(config));
 
     ASSERT_EQ(boost::future_status::ready,
               client.wait_for(boost::chrono::seconds(30)));
     ASSERT_THROW(client.get(), exception::illegal_state);
+    // the client reached the handshake, and it was the timeout that ended it
+    ASSERT_GE(server.accepted(), 1);
+    ASSERT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(200));
 }
 
 class mutual_authentication_test : public ssl_test
@@ -1346,6 +1358,23 @@ protected:
 
 #endif
 };
+
+TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    // a single attempt, so that a retry does not hide a failed one
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(0));
+    config.get_network_config().set_connection_timeout(
+      std::chrono::milliseconds(0));
+
+    auto client = new_client(std::move(config)).get();
+
+    ASSERT_TRUE(client.get_lifecycle_service().is_running());
+    client.shutdown().get();
+}
 
 TEST_F(ClientConnectionTest, testTcpSocketTimeoutToOutsideNetwork)
 {
