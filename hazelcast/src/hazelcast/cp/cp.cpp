@@ -1357,21 +1357,22 @@ session_semaphore::drain_permits()
                                                      session_id,
                                                      DRAIN_SESSION_ACQ_COUNT -
                                                        (std::max)(count, 0));
-                    return boost::make_optional(count);
+                    return std::make_pair(count, true);
                 } catch (client::exception::session_expired&) {
                     session_manager_.invalidate_session(group_id_, session_id);
-                    return boost::optional<int32_t>();
+                    return std::make_pair(int32_t(0), false);
                 }
             });
     });
 
+    // the number of permits, and whether the session was open
     return do_drain_once().then(boost::launch::sync,
-                                [=](boost::future<boost::optional<int32_t>> f) {
-                                    auto count = f.get();
-                                    while (!count) {
-                                        count = do_drain_once().get();
+                                [=](boost::future<std::pair<int32_t, bool>> f) {
+                                    auto result = f.get();
+                                    while (!result.second) {
+                                        result = do_drain_once().get();
                                     }
-                                    return *count;
+                                    return result.first;
                                 });
 }
 
