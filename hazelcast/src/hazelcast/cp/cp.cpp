@@ -1300,17 +1300,21 @@ session_semaphore::release(int32_t permits)
     }
 
     auto thread_id = get_thread_id();
+    // Without a policy it could run on a thread that outlives the client
     return do_release(permits, thread_id, session_id)
-      .then([=, self = shared_from_this()](boost::future<void> f) {
-          try {
-              f.get();
-              session_manager_.release_session(group_id_, session_id, permits);
-          } catch (client::exception::session_expired&) {
-              session_manager_.invalidate_session(group_id_, session_id);
-              session_manager_.release_session(group_id_, session_id, permits);
-              throw_illegal_state_exception(std::current_exception());
-          }
-      });
+      .then(boost::launch::sync,
+            [=, self = shared_from_this()](boost::future<void> f) {
+                try {
+                    f.get();
+                    session_manager_.release_session(
+                      group_id_, session_id, permits);
+                } catch (client::exception::session_expired&) {
+                    session_manager_.invalidate_session(group_id_, session_id);
+                    session_manager_.release_session(
+                      group_id_, session_id, permits);
+                    throw_illegal_state_exception(std::current_exception());
+                }
+            });
 }
 
 void
