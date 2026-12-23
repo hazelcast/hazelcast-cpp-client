@@ -17,6 +17,7 @@
 #pragma once
 
 #include <string>
+#include <memory>
 #include <condition_variable>
 #include <boost/thread/future.hpp>
 
@@ -44,7 +45,11 @@ struct HAZELCAST_API raft_group_id
     bool operator!=(const raft_group_id& rhs) const;
 };
 
-class HAZELCAST_API cp_proxy : public client::proxy::ProxyImpl
+// The continuations of a call hold the proxy: the application can drop it while
+// the call waits.
+class HAZELCAST_API cp_proxy
+  : public client::proxy::ProxyImpl
+  , public std::enable_shared_from_this<cp_proxy>
 {
 public:
     cp_proxy(const std::string& service_name,

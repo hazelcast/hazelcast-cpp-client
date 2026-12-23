@@ -555,6 +555,15 @@ TEST_F(basic_latch_test, test_multiple_destroy)
     ASSERT_NO_THROW(cp_structure_->destroy().get());
 }
 
+TEST_F(basic_latch_test, test_count_down_keeps_the_latch)
+{
+    ASSERT_TRUE(cp_structure_->try_set_count(1).get());
+    auto counted_down = cp_structure_->count_down();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_NO_THROW(counted_down.get());
+    ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
 TEST_F(basic_latch_test, test_try_wait)
 {
     cp_structure_->try_set_count(1).get();
@@ -1446,6 +1455,18 @@ TEST_F(basic_sessionless_semaphore_test, test_destroy)
                  exception::distributed_object_destroyed);
 }
 
+TEST_F(basic_sessionless_semaphore_test, test_waiting_acquire_keeps_semaphore)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto acquired = cp_structure_->acquire();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    // from this thread it would cancel the waiting call
+    std::async([=]() { cp_structure_->increase_permits(1).get(); }).get();
+    ASSERT_EQ(boost::future_status::ready,
+              acquired.wait_for(boost::chrono::seconds(120)));
+    ASSERT_NO_THROW(acquired.get());
+}
+
 TEST_F(basic_sessionless_semaphore_test, test_acquire_on_multiple_proxies)
 {
     hazelcast_client client2(
@@ -1928,6 +1949,51 @@ TEST_F(basic_session_semaphore_test, test_waiting_acquire_when_session_closed)
               acquired.wait_for(boost::chrono::seconds(120)));
     ASSERT_TRUE(acquired.get());
     ASSERT_EQ(2, get_acquire_count());
+    other.shutdown().get();
+}
+
+TEST_F(basic_session_semaphore_test, test_calls_keep_the_semaphore)
+{
+    ASSERT_TRUE(cp_structure_->init(3).get());
+    ASSERT_NO_THROW(cp_structure_->acquire().get());
+
+    auto released = cp_structure_->release();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_NO_THROW(released.get());
+    auto increased = cp_structure_->increase_permits(1);
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_NO_THROW(increased.get());
+    auto drained = cp_structure_->drain_permits();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_EQ(4, drained.get());
+    ASSERT_EQ(4, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_waiting_acquire_of_dropped_semaphore)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto semaphore = get_cp_structure(cp_structure_->get_name());
+    auto acquired = semaphore->try_acquire_for(std::chrono::minutes(5), 2);
+    ASSERT_GT(semaphore.use_count(), 1);
+    std::weak_ptr<hazelcast::cp::counting_semaphore> dropped = semaphore;
+    semaphore.reset();
+
+    // the call sends its request once more
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    // from this thread it would cancel the waiting call
+    hazelcast_client other(new_client(get_client_config()).get());
+    auto other_semaphore =
+      other.get_cp_subsystem().get_semaphore(cp_structure_->get_name()).get();
+    ASSERT_NO_THROW(other_semaphore->increase_permits(2).get());
+
+    ASSERT_EQ(boost::future_status::ready,
+              acquired.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(acquired.get());
+    ASSERT_EQ(2, get_acquire_count());
+    // the future holds the continuations, and they hold the semaphore
+    acquired = boost::future<bool>();
+    ASSERT_TRUE_EVENTUALLY(dropped.expired());
     other.shutdown().get();
 }
 

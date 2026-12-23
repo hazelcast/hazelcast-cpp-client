@@ -447,17 +447,19 @@ latch::count_down()
 {
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
-    return get_round().then(boost::launch::sync, [=](boost::future<int32_t> f) {
-        auto round = f.get();
-        for (;;) {
-            try {
-                count_down(round, invocation_uid);
-                return;
-            } catch (client::exception::operation_timeout&) {
-                // I can retry safely because my retry would be idempotent...
-            }
-        }
-    });
+    return get_round().then(
+      boost::launch::sync,
+      [=, self = shared_from_this()](boost::future<int32_t> f) {
+          auto round = f.get();
+          for (;;) {
+              try {
+                  count_down(round, invocation_uid);
+                  return;
+              } catch (client::exception::operation_timeout&) {
+                  // I can retry safely because my retry would be idempotent...
+              }
+          }
+      });
 }
 
 boost::future<bool>
@@ -1104,7 +1106,8 @@ sessionless_semaphore::do_try_acquire(int32_t permits,
       ->invoke()
       .then(
         boost::launch::sync,
-        [=](boost::future<client::protocol::ClientMessage> f) {
+        [=, self = shared_from_this()](
+          boost::future<client::protocol::ClientMessage> f) {
             try {
                 return f.get().get_first_fixed_sized_field<bool>();
             } catch (client::exception::wait_key_cancelled&) {
@@ -1226,7 +1229,7 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
         return (std::max)(timeout - elapsed, milliseconds::zero());
     };
 
-    auto do_try_acquire_once = ([=]() {
+    auto do_try_acquire_once = ([=, self = shared_from_this()]() {
         auto time_left = get_time_left();
         auto session_id = session_manager_.acquire_session(group_id_, permits);
         auto request =
@@ -1298,7 +1301,7 @@ session_semaphore::release(int32_t permits)
 
     auto thread_id = get_thread_id();
     return do_release(permits, thread_id, session_id)
-      .then([=](boost::future<void> f) {
+      .then([=, self = shared_from_this()](boost::future<void> f) {
           try {
               f.get();
               session_manager_.release_session(group_id_, session_id, permits);
@@ -1338,7 +1341,7 @@ session_semaphore::drain_permits()
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
 
-    auto do_drain_once = ([=]() {
+    auto do_drain_once = ([=, self = shared_from_this()]() {
         auto session_id =
           session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
         auto request = client::protocol::codec::semaphore_drain_encode(
@@ -1390,7 +1393,8 @@ session_semaphore::do_change_permits(int32_t delta)
              context_, request, object_name_)
       ->invoke()
       .then(boost::launch::sync,
-            [=](boost::future<client::protocol::ClientMessage> f) {
+            [=, self = shared_from_this()](
+              boost::future<client::protocol::ClientMessage> f) {
                 try {
                     f.get();
                     session_manager_.release_session(group_id_, session_id);
