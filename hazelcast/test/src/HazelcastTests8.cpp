@@ -2033,6 +2033,26 @@ TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
     ASSERT_FALSE(hz.get_lifecycle_service().is_running());
 }
 
+TEST_F(IssueTest, shutdown_should_keep_a_proxy_until_its_calls_have_failed)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    // The application keeps no handle of the queue
+    std::weak_ptr<iqueue> queue = client.get_queue("never-offered-to").get();
+    auto proxy_was_alive = queue.lock()->take<int>().then(
+      boost::launch::sync, [queue](boost::future<boost::optional<int>> f) {
+          EXPECT_THROW(f.get(), exception::hazelcast_client_not_active);
+          return !queue.expired();
+      });
+    ASSERT_FALSE(proxy_was_alive.is_ready());
+
+    client.shutdown().get();
+
+    ASSERT_TRUE(proxy_was_alive.is_ready());
+    ASSERT_TRUE(proxy_was_alive.get());
+    ASSERT_TRUE(queue.expired());
+}
+
 TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
 {
     HazelcastServer server(default_server_factory());
