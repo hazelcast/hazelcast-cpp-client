@@ -1972,6 +1972,9 @@ TEST_F(IssueTest, near_cached_maps_should_be_created_with_one_free_user_thread)
     config.add_near_cache_config(config::near_cache_config("near_map"));
     config.add_near_cache_config(config::near_cache_config("near_replicated"));
     auto client = new_client(std::move(config)).get();
+    // The client cannot be destroyed while its thread waits
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
     spi::ClientContext context(client);
     context.get_client_execution_service().get_user_executor().submit(
       [&release]() { release.wait(); });
@@ -1983,7 +1986,7 @@ TEST_F(IssueTest, near_cached_maps_should_be_created_with_one_free_user_thread)
     auto map_status = map.wait_for(boost::chrono::seconds(60));
     auto replicated_map_status =
       replicated_map.wait_for(boost::chrono::seconds(60));
-    release.count_down();
+    release.try_count_down();
 
     ASSERT_EQ(boost::future_status::ready,
               client.shutdown().wait_for(boost::chrono::seconds(60)));
@@ -2002,6 +2005,9 @@ TEST_F(IssueTest, listener_should_be_added_and_removed_with_no_free_user_thread)
     config.set_executor_pool_size(1);
     auto client = new_client(std::move(config)).get();
     auto map = client.get_map("my_map").get();
+    // The client cannot be destroyed while its thread waits
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [&release](void*) { release.try_count_down(); });
     spi::ClientContext context(client);
     context.get_client_execution_service().get_user_executor().submit(
       [&release]() { release.wait(); });
@@ -2009,7 +2015,7 @@ TEST_F(IssueTest, listener_should_be_added_and_removed_with_no_free_user_thread)
     auto added = map->add_entry_listener(entry_listener(), false);
     auto added_status = added.wait_for(boost::chrono::seconds(60));
     if (added_status != boost::future_status::ready) {
-        release.count_down();
+        release.try_count_down();
     }
     auto removed = map->remove_entry_listener(added.get());
     auto removed_status = removed.wait_for(boost::chrono::seconds(60));
@@ -2020,6 +2026,26 @@ TEST_F(IssueTest, listener_should_be_added_and_removed_with_no_free_user_thread)
     ASSERT_EQ(boost::future_status::ready, added_status);
     ASSERT_EQ(boost::future_status::ready, removed_status);
     ASSERT_TRUE(removed.get());
+}
+
+TEST_F(IssueTest, listener_should_be_removed_at_the_limit_of_concurrent_calls)
+{
+    HazelcastServer server(default_server_factory());
+    auto config = get_config();
+    config.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("my_map").get();
+    auto queue = client.get_queue("never-offered-to").get();
+    auto id = map->add_entry_listener(entry_listener(), false).get();
+
+    // The one call that is allowed, it does not end before the shutdown
+    auto take = queue->take<int>();
+    auto removed = map->remove_entry_listener(id);
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(removed.get());
+    client.shutdown().get();
 }
 
 TEST_F(IssueTest, issue_888)
