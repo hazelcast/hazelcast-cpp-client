@@ -19,6 +19,8 @@
 #include <cmath>
 #include <iostream>
 #include <atomic>
+#include <future>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -1112,6 +1114,22 @@ public:
 
     int accepted() const { return accepted_count_; }
 
+    // Returns when the connections accepted so far are closed.
+    void close_accepted()
+    {
+        std::promise<void> done;
+        boost::asio::post(io_, [this, &done]() {
+            // the last one waits for the next connection
+            for (auto s = accepted_.begin(); s != std::prev(accepted_.end());
+                 ++s) {
+                boost::system::error_code ignored;
+                s->close(ignored);
+            }
+            done.set_value();
+        });
+        done.get_future().get();
+    }
+
 private:
     void accept_next()
     {
@@ -1180,6 +1198,98 @@ TEST(ssl_connect_test,
                                 return msg.find(timed_out) != std::string::npos;
                             }),
               2);
+}
+
+// Connects a socket to a peer that does not answer the handshake. The test
+// runs the io context of the socket itself, so that it decides when the
+// completion of a step runs.
+class ssl_socket_connect_test : public ::testing::Test
+{
+protected:
+    ssl_socket_connect_test()
+      : work_(boost::asio::make_work_guard(io_))
+      , resolver_(io_)
+      , ssl_context_(boost::asio::ssl::context::tlsv12)
+      , socket_(io_,
+                ssl_context_,
+                address("127.0.0.1", server_.port()),
+                options_,
+                timeout_,
+                resolver_)
+    {
+        // a connect that fails does not use the connection
+        outcome_ = std::async(std::launch::async,
+                              [this]() { socket_.connect(nullptr); });
+    }
+
+    // Runs what is left of the connect and returns the error it failed with.
+    boost::system::error_code run_until_the_connect_failed()
+    {
+        work_.reset();
+        io_.run_for(std::chrono::seconds(30));
+        // the connecting thread returns after the io context finished
+        if (outcome_.wait_for(std::chrono::seconds(30)) !=
+            std::future_status::ready) {
+            ADD_FAILURE() << "the connect did not end";
+            return {};
+        }
+        try {
+            outcome_.get();
+            ADD_FAILURE() << "the connect did not fail";
+        } catch (const boost::system::system_error& e) {
+            return e.code();
+        }
+        return {};
+    }
+
+    silent_tcp_server server_;
+    std::chrono::milliseconds timeout_{ 200 };
+    // Before the io context, which is then destroyed first: it drops the
+    // steps that are pending, and that ends a connect a failed test left.
+    std::future<void> outcome_;
+    boost::asio::io_context io_;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type>
+      work_;
+    boost::asio::ip::tcp::resolver resolver_;
+    boost::asio::ssl::context ssl_context_;
+    config::socket_options options_;
+    internal::socket::SSLSocket socket_;
+};
+
+TEST_F(ssl_socket_connect_test,
+       the_connect_timeout_starts_when_the_address_is_resolved)
+{
+    // the step that starts the lookup, and nothing after it
+    ASSERT_EQ(1U, io_.run_one_for(std::chrono::seconds(30)));
+    // the answer of the lookup waits for longer than the timeout
+    std::this_thread::sleep_for(2 * timeout_);
+
+    const auto resolved = std::chrono::steady_clock::now();
+    ASSERT_EQ(boost::asio::error::timed_out, run_until_the_connect_failed());
+    ASSERT_GE(std::chrono::steady_clock::now() - resolved, timeout_);
+}
+
+TEST_F(ssl_socket_connect_test,
+       a_step_that_fails_when_the_timeout_expired_fails_the_attempt_once)
+{
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (server_.accepted() < 1 &&
+           std::chrono::steady_clock::now() < deadline) {
+        io_.run_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(1, server_.accepted());
+    // the handshake starts
+    io_.poll();
+    // Both become due while the io context does not run: the handshake fails
+    // and the timeout expires.
+    server_.close_accepted();
+    std::this_thread::sleep_for(2 * timeout_);
+
+    boost::system::error_code failure;
+    // an attempt that is finished twice throws in the io context
+    ASSERT_NO_THROW(failure = run_until_the_connect_failed());
+    ASSERT_TRUE(failure);
 }
 
 class mutual_authentication_test : public ssl_test
