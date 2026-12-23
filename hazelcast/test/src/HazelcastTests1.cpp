@@ -1660,6 +1660,37 @@ TEST_F(SocketInterceptorTest,
     ASSERT_EQ(boost::future_status::ready,
               hz.shutdown().wait_for(boost::chrono::seconds(60)));
 }
+
+TEST_F(SocketInterceptorTest, client_should_work_if_a_lifecycle_listener_throws)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto fail = [calls]() {
+        return [calls]() {
+            ++*calls;
+            throw std::runtime_error("listener");
+        };
+    };
+    config.add_listener(lifecycle_listener()
+                          .on_starting(fail())
+                          .on_started(fail())
+                          .on_connected(fail())
+                          .on_shutting_down(fail())
+                          .on_shutdown(fail()));
+    auto started = hazelcast::new_client(std::move(config));
+    ASSERT_EQ(boost::future_status::ready,
+              started.wait_for(boost::chrono::seconds(60)));
+    auto hz = started.get();
+
+    auto map = hz.get_map("my_map");
+    EXPECT_EQ(boost::future_status::ready,
+              map.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(map.get());
+    ASSERT_EQ(5, *calls);
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast

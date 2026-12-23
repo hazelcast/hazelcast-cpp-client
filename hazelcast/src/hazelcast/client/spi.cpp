@@ -525,7 +525,20 @@ lifecycle_service::fire_lifecycle_event(const lifecycle_event& lifecycle_event)
     }
 
     for (auto& item : listeners_) {
-        fire_one(item.second);
+        // What a listener throws must not end what the client is doing, such
+        // as to connect or to shut down
+        try {
+            fire_one(item.second);
+        } catch (const std::exception& e) {
+            HZ_LOG(lg,
+                   warning,
+                   (boost::format("A lifecycle listener threw an exception: "
+                                  "%1%") %
+                    e.what())
+                     .str());
+        } catch (...) {
+            HZ_LOG(lg, warning, "A lifecycle listener threw an exception");
+        }
     }
 }
 
