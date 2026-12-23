@@ -943,7 +943,7 @@ TEST_F(ClientMapNearCacheTest, testGetAllBesideGetsAndPutsReturnsTheValues)
     std::atomic<bool> stop{ false };
     std::atomic<int> wrong{ 0 };
     auto run = [&](std::function<void(int)> call) {
-        return std::thread([&stop, &wrong, call]() {
+        return std::thread([&, call]() {
             for (int i = 0; !stop; i = (i + 1) % size) {
                 try {
                     call(i);
