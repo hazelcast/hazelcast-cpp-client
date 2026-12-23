@@ -2555,6 +2555,31 @@ TEST(HzThreadPoolTest, submit_after_close_runs_the_work)
     ASSERT_TRUE(ran);
 }
 
+TEST(HzThreadPoolTest, submit_after_waits_for_the_delay)
+{
+    util::hz_thread_pool pool(1);
+    boost::latch done(1);
+    auto start = std::chrono::steady_clock::now();
+
+    pool.submit_after(std::chrono::milliseconds(50),
+                      [&done]() { done.count_down(); });
+
+    ASSERT_OPEN_EVENTUALLY(done);
+    ASSERT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(50));
+}
+
+TEST(HzThreadPoolTest, close_waits_for_delayed_work)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<bool> ran{ false };
+    pool.submit_after(std::chrono::milliseconds(200), [&ran]() { ran = true; });
+
+    pool.close();
+
+    ASSERT_TRUE(ran);
+}
+
 // The race is not forced: many rounds make it likely, not certain.
 TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
 {
@@ -2568,6 +2593,8 @@ TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
             started.count_down();
             for (int i = 0; i < WORK_COUNT; ++i) {
                 pool.submit([&ran]() { ++ran; });
+                pool.submit_after(std::chrono::milliseconds(0),
+                                  [&ran]() { ++ran; });
             }
         });
 
@@ -2575,7 +2602,7 @@ TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
         pool.close();
         submitter.join();
 
-        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
+        ASSERT_EQ(2 * WORK_COUNT, ran.load()) << "round " << round;
     }
 }
 

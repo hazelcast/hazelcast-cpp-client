@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <shared_mutex>
 
 #include <boost/asio/thread_pool.hpp>
@@ -38,6 +39,10 @@ public:
     /** Runs the closure on the calling thread if the pool is closed. */
     void submit(boost::executors::work&& closure);
 
+    /** Runs the closure after the delay, or like submit() on a closed pool. */
+    void submit_after(const std::chrono::milliseconds& delay,
+                      boost::executors::work&& closure);
+
     bool try_executing_one();
 
     boost::asio::thread_pool::executor_type get_executor() const;
@@ -45,7 +50,8 @@ public:
 private:
     std::unique_ptr<boost::asio::thread_pool> pool_;
     std::atomic<bool> closed_{ false };
-    // a closed pool never runs new work, so submit() must not race close()
+    // a closed pool never runs new work, so handing it over must not race
+    // close()
     std::shared_timed_mutex close_mutex_;
 };
 } // namespace util

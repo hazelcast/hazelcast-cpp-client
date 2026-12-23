@@ -2209,8 +2209,8 @@ ClientInvocation::execute()
             << (invoke_count_ - MAX_FAST_INVOCATION_COUNT),
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_pause_)
             .count());
-        retry_timer_ = execution_service_->schedule(
-          command, std::chrono::milliseconds(delayMillis));
+        execution_service_->schedule(command,
+                                     std::chrono::milliseconds(delayMillis));
     }
 }
 

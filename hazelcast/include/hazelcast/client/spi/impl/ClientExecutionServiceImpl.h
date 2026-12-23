@@ -53,11 +53,9 @@ public:
     }
 
     template<typename CompletionToken>
-    std::shared_ptr<boost::asio::steady_timer> schedule(
-      CompletionToken token,
-      const std::chrono::milliseconds& delay)
+    void schedule(CompletionToken token, const std::chrono::milliseconds& delay)
     {
-        return schedule_with_repetition(token, delay, std::chrono::seconds(0));
+        internal_executor_->submit_after(delay, token);
     }
 
     template<typename CompletionToken>
@@ -72,7 +70,7 @@ public:
     }
 
     /**
-     * Cancels a timer returned by schedule() or schedule_with_repetition().
+     * Cancels a timer returned by schedule_with_repetition().
      * Use it instead of the timer's own cancel(): a repeating timer is armed
      * again on the thread pool, and a timer is not safe to use from two
      * threads at once.

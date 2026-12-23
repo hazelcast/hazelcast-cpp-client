@@ -36,6 +36,7 @@
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/classification.hpp>
 
+#include <boost/asio/steady_timer.hpp>
 #ifdef HZ_BUILD_WITH_SSL
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/basic_resolver.hpp>
@@ -1273,6 +1274,28 @@ hz_thread_pool::submit(boost::executors::work&& closure)
         std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
         if (!closed_) {
             boost::asio::post(*pool_, closure);
+            return;
+        }
+    }
+    closure();
+}
+
+void
+hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
+                             boost::executors::work&& closure)
+{
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            auto timer =
+              std::make_shared<boost::asio::steady_timer>(*pool_, delay);
+            // the handler owns the timer: destroying a timer cancels it
+            timer->async_wait(
+              [timer, closure](boost::system::error_code ec) mutable {
+                  if (!ec) {
+                      closure();
+                  }
+              });
             return;
         }
     }

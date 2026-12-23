@@ -2095,6 +2095,19 @@ TEST_F(IssueTest, execute_after_shutdown_runs_the_work)
     ASSERT_TRUE(ran);
 }
 
+TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().schedule(
+      [&ran]() { ran = true; }, std::chrono::milliseconds(1));
+
+    ASSERT_TRUE(ran);
+}
+
 TEST_F(IssueTest, testIssue753)
 {
     HazelcastServer server(default_server_factory());
