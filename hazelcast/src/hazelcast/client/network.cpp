@@ -1108,12 +1108,22 @@ ClientConnectionManagerImpl::connect(const address& addr)
       *io_resolvers_[idx]);
     connection->connect();
 
-    // call the interceptor from user thread
-    socket_interceptor_.connect_(connection->get_socket());
+    try {
+        // call the interceptor from user thread
+        socket_interceptor_.connect_(connection->get_socket());
 
-    auto result = authenticate_on_cluster(connection);
+        auto result = authenticate_on_cluster(connection);
 
-    return on_authenticated(connection, result);
+        return on_authenticated(connection, result);
+    } catch (...) {
+        // The pending read keeps the connection open. The shutdown closes only
+        // the connections that are registered when it begins.
+        if (!client_.get_lifecycle_service().is_running() ||
+            !active_connection_ids_.get(connection->get_connection_id())) {
+            connection->close("The connection attempt failed");
+        }
+        throw;
+    }
 }
 
 address
