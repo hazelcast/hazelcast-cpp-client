@@ -590,8 +590,9 @@ fenced_lock::lock_and_get_fence()
               return result;
           }
           // iterate in the user thread
-          for (result = do_lock_once().get(); result == INVALID_FENCE;) {
-          }
+          do {
+              result = do_lock_once().get();
+          } while (result == INVALID_FENCE);
           return result;
       });
 }
@@ -728,6 +729,9 @@ fenced_lock::try_lock_and_get_fence()
 boost::future<int64_t>
 fenced_lock::try_lock_and_get_fence(std::chrono::milliseconds timeout)
 {
+    // the server takes a negative timeout as no limit
+    timeout = (std::max)(timeout, std::chrono::milliseconds::zero());
+
     auto thread_id = util::get_current_thread_id();
     auto invocation_uid = get_context().random_uuid();
 

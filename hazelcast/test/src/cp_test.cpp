@@ -590,6 +590,34 @@ protected:
         ASSERT_EQ(1, cp_structure_->get_lock_count().get());
     }
 
+    // Another client holds the lock, so the call waits and its session can be
+    // closed. The call has to send its request once more each time.
+    void test_waiting_call_when_session_closed_twice(
+      std::function<boost::future<int64_t>()> call)
+    {
+        hazelcast_client holder(new_client(get_client_config()).get());
+        auto held_lock =
+          holder.get_cp_subsystem().get_lock(cp_structure_->get_name()).get();
+        held_lock->lock().get();
+
+        auto fence = call();
+        auto session_id = get_session_id();
+        close_session(cp_structure_->get_group_id(), session_id);
+
+        ASSERT_TRUE_EVENTUALLY(get_session_id() !=
+                                 session_manager_t::NO_SESSION_ID &&
+                               get_session_id() != session_id);
+        close_session(cp_structure_->get_group_id(), get_session_id());
+
+        held_lock->unlock().get();
+
+        ASSERT_EQ(boost::future_status::ready,
+                  fence.wait_for(boost::chrono::seconds(120)));
+        ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
+        ASSERT_TRUE(cp_structure_->is_locked_by_current_thread().get());
+        holder.shutdown().get();
+    }
+
     void test_when_session_closed(std::function<void()> f)
     {
         auto fence = cp_structure_->lock_and_get_fence().get();
@@ -840,6 +868,24 @@ TEST_F(basic_lock_test, test_try_lock_long_timeout_when_locked_by_other)
 {
     try_lock(std::chrono::milliseconds(
       LOCK_SERVICE_WAIT_TIMEOUT_TASK_UPPER_BOUND_MILLIS + 1));
+}
+
+TEST_F(basic_lock_test, test_try_lock_negative_timeout_when_locked_by_other)
+{
+    std::async([=]() { cp_structure_->lock().get(); }).get();
+
+    auto fence =
+      cp_structure_->try_lock_and_get_fence(std::chrono::milliseconds(-1));
+
+    ASSERT_EQ(boost::future_status::ready,
+              fence.wait_for(boost::chrono::seconds(30)));
+    ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
+}
+
+TEST_F(basic_lock_test, test_waiting_lock_when_session_closed_twice)
+{
+    test_waiting_call_when_session_closed_twice(
+      [=]() { return cp_structure_->lock_and_get_fence(); });
 }
 
 TEST_F(basic_lock_test, test_reentrant_lock_fails_when_session_closed)
