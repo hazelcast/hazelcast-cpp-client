@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <utility>
 
 #include <boost/asio.hpp>
 #include <boost/format.hpp>
@@ -326,6 +327,38 @@ protected:
         bool finished{ false };
     };
 
+    /**
+     * The handler of a step of the attempt or of its timer. It does nothing
+     * once the attempt finished: the timeout ends an attempt while a step is
+     * pending, and a step ends one whose timer has just expired.
+     */
+    template<typename Handler>
+    struct unless_finished_handler
+    {
+        std::shared_ptr<connect_attempt> attempt;
+        Handler handler;
+
+        // Callable only with what the handler takes, which is how boost::asio
+        // tells handlers apart.
+        template<typename... Args>
+        auto operator()(Args&&... args)
+          -> decltype(handler(std::forward<Args>(args)...))
+        {
+            if (attempt->finished) {
+                return;
+            }
+            handler(std::forward<Args>(args)...);
+        }
+    };
+
+    template<typename Handler>
+    static unless_finished_handler<Handler> unless_finished(
+      const std::shared_ptr<connect_attempt>& attempt,
+      Handler handler)
+    {
+        return { attempt, std::move(handler) };
+    }
+
     // Always called from within the socket_strand_
     void start_connect(
       const std::shared_ptr<connection::Connection>& connection,
@@ -364,17 +397,15 @@ protected:
             return;
         }
         attempt->timer.expires_after(connect_timeout_);
-        // The handler holds the connection, which owns this socket. It may
-        // run after the attempt finished, when the timer expired just before.
+        // The handler holds the connection, which owns this socket. A timer
+        // is cancelled only when its attempt finished.
         attempt->timer.async_wait(boost::asio::bind_executor(
           socket_strand_,
-          [this, connection, attempt](const boost::system::error_code& ec) {
-              if (ec == boost::asio::error::operation_aborted ||
-                  attempt->finished) {
-                  return;
-              }
-              fail_connect(attempt, boost::asio::error::timed_out, "connect");
-          }));
+          unless_finished(
+            attempt,
+            [this, connection, attempt](const boost::system::error_code&) {
+                fail_connect(attempt, boost::asio::error::timed_out, "connect");
+            })));
     }
 
     // Always called from within the socket_strand_
@@ -388,26 +419,23 @@ protected:
           addresses,
           boost::asio::bind_executor(
             socket_strand_,
-            [=](const boost::system::error_code& ec,
-                const boost::asio::ip::tcp::endpoint&) {
-                if (attempt->finished) {
-                    return;
-                }
-                if (ec) {
-                    fail_connect(attempt, ec, "connect");
-                    return;
-                }
-                post_connect([=](const boost::system::error_code& failure) {
-                    if (attempt->finished) {
-                        return;
-                    }
-                    if (failure) {
-                        fail_connect(attempt, failure, "handshake");
-                        return;
-                    }
-                    send_protocol_type(connection, attempt);
-                });
-            }));
+            unless_finished(
+              attempt,
+              [=](const boost::system::error_code& ec,
+                  const boost::asio::ip::tcp::endpoint&) {
+                  if (ec) {
+                      fail_connect(attempt, ec, "connect");
+                      return;
+                  }
+                  post_connect(unless_finished(
+                    attempt, [=](const boost::system::error_code& failure) {
+                        if (failure) {
+                            fail_connect(attempt, failure, "handshake");
+                            return;
+                        }
+                        send_protocol_type(connection, attempt);
+                    }));
+              })));
     }
 
     // Always called from within the socket_strand_
@@ -427,23 +455,21 @@ protected:
           boost::asio::buffer(PROTOCOL_TYPE_BYTES, 3),
           boost::asio::bind_executor(
             socket_strand_,
-            [=](const boost::system::error_code& ec, std::size_t) {
-                if (attempt->finished) {
-                    return;
-                }
-                if (ec) {
-                    fail_connect(attempt, ec, "write");
-                    return;
-                }
-                try {
-                    socket_.lowest_layer().native_non_blocking(true);
-                } catch (...) {
-                    finish_connect(attempt, std::current_exception());
-                    return;
-                }
-                do_read(connection);
-                finish_connect(attempt);
-            }));
+            unless_finished(
+              attempt, [=](const boost::system::error_code& ec, std::size_t) {
+                  if (ec) {
+                      fail_connect(attempt, ec, "write");
+                      return;
+                  }
+                  try {
+                      socket_.lowest_layer().native_non_blocking(true);
+                  } catch (...) {
+                      finish_connect(attempt, std::current_exception());
+                      return;
+                  }
+                  do_read(connection);
+                  finish_connect(attempt);
+              })));
     }
 
     // Always called from within the socket_strand_

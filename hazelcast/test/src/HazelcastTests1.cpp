@@ -1114,20 +1114,21 @@ public:
 
     int accepted() const { return accepted_count_; }
 
-    // Returns when the connections accepted so far are closed.
-    void close_accepted()
+    // Returns true when the connections accepted so far are closed.
+    bool close_accepted()
     {
-        std::promise<void> done;
-        boost::asio::post(io_, [this, &done]() {
+        auto done = std::make_shared<std::promise<void>>();
+        boost::asio::post(io_, [this, done]() {
             // the last one waits for the next connection
             for (auto s = accepted_.begin(); s != std::prev(accepted_.end());
                  ++s) {
                 boost::system::error_code ignored;
                 s->close(ignored);
             }
-            done.set_value();
+            done->set_value();
         });
-        done.get_future().get();
+        return done->get_future().wait_for(std::chrono::seconds(30)) ==
+               std::future_status::ready;
     }
 
 private:
@@ -1282,8 +1283,10 @@ TEST_F(ssl_socket_connect_test,
     // the handshake starts
     io_.poll();
     // Both become due while the io context does not run: the handshake fails
-    // and the timeout expires.
-    server_.close_accepted();
+    // and the timeout expires. On a host so slow that the timeout expired
+    // before this point, the attempt has failed already and the test passes
+    // without the two meeting.
+    ASSERT_TRUE(server_.close_accepted());
     std::this_thread::sleep_for(2 * timeout_);
 
     boost::system::error_code failure;
