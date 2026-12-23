@@ -148,22 +148,25 @@ protected:
         try {
             auto future = imap::get_internal(*key);
             if (marked) {
+                // The client may drop its proxies before the call completes
+                auto self = this->shared_from_this();
                 return future.then(
                   boost::launch::sync,
-                  [=](boost::future<boost::optional<serialization::pimpl::data>>
-                        f) {
+                  [self, key](
+                    boost::future<boost::optional<serialization::pimpl::data>>
+                      f) {
                       boost::optional<serialization::pimpl::data> data;
                       try {
                           data = f.get();
                       } catch (...) {
-                          reset_to_unmarked_state(key);
+                          self->reset_to_unmarked_state(key);
                           throw;
                       }
                       auto cachedValue =
                         data
                           ? std::make_shared<serialization::pimpl::data>(*data)
                           : internal::nearcache::NearCache<K, V>::NULL_OBJECT;
-                      try_to_put_near_cache(key, cachedValue);
+                      self->try_to_put_near_cache(key, cachedValue);
                       return data;
                   });
             }
@@ -387,11 +390,15 @@ protected:
 
         // The keys are of one partition and share its mark
         auto key_of_mark = remaining_keys.front();
-        bool marked =
-          invalidate_on_change_ && key_state_marker_->try_mark(key_of_mark);
+        bool marked = key_state_marker_->try_mark(key_of_mark);
         try {
-            return imap::get_all_internal(partition_id, remaining_keys)
-              .then(boost::launch::sync, [=](boost::future<EntryVector> f) {
+            auto future = imap::get_all_internal(partition_id, remaining_keys);
+            // As in get_internal
+            auto self = this->shared_from_this();
+            return future.then(
+              boost::launch::sync,
+              [self, result, marked, key_of_mark](
+                boost::future<EntryVector> f) {
                   EntryVector all_entries;
                   std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
                   try {
@@ -399,11 +406,11 @@ protected:
                       for (auto& entry : f.get()) {
                           // As in get_internal: without the mark an
                           // invalidation could go unnoticed
-                          if (marked || !invalidate_on_change_) {
+                          if (marked) {
                               keys.push_back(
                                 std::make_shared<serialization::pimpl::data>(
                                   entry.first));
-                              near_cache_->put(
+                              self->near_cache_->put(
                                 keys.back(),
                                 std::make_shared<serialization::pimpl::data>(
                                   entry.second));
@@ -412,12 +419,12 @@ protected:
                       }
                   } catch (...) {
                       if (marked) {
-                          reset_to_unmarked_state(key_of_mark, keys);
+                          self->reset_to_unmarked_state(key_of_mark, keys);
                       }
                       throw;
                   }
                   if (marked) {
-                      reset_to_unmarked_state(key_of_mark, keys);
+                      self->reset_to_unmarked_state(key_of_mark, keys);
                   }
                   return all_entries;
               });
