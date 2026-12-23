@@ -656,6 +656,30 @@ HazelcastServer* RingbufferTest::instance = nullptr;
 hazelcast_client* RingbufferTest::client = nullptr;
 hazelcast_client* RingbufferTest::client2 = nullptr;
 
+TEST_F(RingbufferTest, first_calls_of_several_threads)
+{
+    // The first call of a proxy asks for the capacity
+    for (int round = 0; round < 20; ++round) {
+        auto rb =
+          client->get_ringbuffer(get_test_name() + std::to_string(round)).get();
+        rb->add(1).get();
+        std::atomic<bool> start{ false };
+        std::vector<boost::future<int32_t>> counts;
+        for (int i = 0; i < 8; ++i) {
+            counts.push_back(boost::async(boost::launch::async, [&start, rb]() {
+                while (!start) {
+                }
+                return rb->read_many(0, 1, 10).get().read_count();
+            }));
+        }
+        start = true;
+        for (auto& count : counts) {
+            EXPECT_EQ(1, count.get());
+        }
+        rb->destroy().get();
+    }
+}
+
 TEST_F(RingbufferTest, testAPI)
 {
     std::shared_ptr<ringbuffer> rb =

@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <mutex>
+
 #include "hazelcast/client/protocol/codec/codecs.h"
 #include "hazelcast/client/proxy/PartitionSpecificClientProxy.h"
 #include "hazelcast/util/Preconditions.h"
@@ -90,6 +92,8 @@ public:
      */
     boost::shared_future<int64_t> capacity()
     {
+        // Two threads may make the first call at the same time
+        std::lock_guard<std::mutex> guard(buffer_capacity_mutex_);
         if (!buffer_capacity_.valid()) {
             auto request =
               protocol::codec::ringbuffer_capacity_encode(get_name());
@@ -226,8 +230,9 @@ protected:
              "max_count (%1%) should be equal or larger than min_count(%2%)") %
            max_count % min_count)
             .str());
+        int64_t capacity = 0;
         try {
-            capacity().get();
+            capacity = this->capacity().get();
         } catch (exception::iexception&) {
             // in case of exception return the exception via future to behave
             // consistently to member
@@ -241,7 +246,6 @@ protected:
             }
         }
 
-        auto capacity = buffer_capacity_.get();
         util::Preconditions::check_true(
           max_count <= capacity,
           (boost::format("the max_count(%1%) should be smaller than or equal "
@@ -258,6 +262,7 @@ protected:
     }
 
 private:
+    std::mutex buffer_capacity_mutex_;
     boost::shared_future<int64_t> buffer_capacity_;
 
     static void check_sequence(int64_t sequence)
