@@ -3387,6 +3387,7 @@ TEST_F(ClientTxnTest, an_operation_fails_when_the_connection_is_lost)
 
     // Not sent to the other member, which would not know the transaction
     ASSERT_THROW(queue->offer(1).get(), exception::io);
+    ASSERT_THROW(queue->destroy().get(), exception::io);
 }
 
 TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
