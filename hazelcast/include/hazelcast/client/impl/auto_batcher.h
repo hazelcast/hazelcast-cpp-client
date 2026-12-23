@@ -42,8 +42,8 @@ namespace impl {
  * This is the C++ analogue of com.hazelcast.flakeidgen.impl.AutoBatcher. The
  * Java client's {@code AutoBatcher.newId()} is synchronous: it holds a lock
  * across a blocking batch fetch and loops until it has an ID. The C++ client
- * exposes an async API, so the equivalent guarantees are achieved without
- * blocking the caller or an IO thread:
+ * exposes an async API: the caller sends the request for a batch, and nothing
+ * waits for the response:
  *
  *  - lock-free fast path while the current batch has IDs;
  *  - single-flight batch fetch: concurrent callers that hit an exhausted

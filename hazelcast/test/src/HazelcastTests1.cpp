@@ -2691,6 +2691,57 @@ TEST(AutoBatcherTest, waiting_callers_should_share_a_fetch_and_its_failure)
     ASSERT_EQ(2, calls);
 }
 
+TEST(AutoBatcherTest, new_id_should_fail_after_the_executor_was_closed)
+{
+    util::hz_thread_pool pool(1);
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(600000), pool, [](int32_t) {
+          return boost::make_exceptional_future<impl::id_batch>(
+            std::runtime_error("expected"));
+      });
+    pool.close();
+    auto id = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(id.get(), std::runtime_error);
+}
+
+TEST(AutoBatcherTest, supplier_that_throws_should_fail_the_id)
+{
+    util::hz_thread_pool pool(1);
+    int calls = 0;
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      pool,
+      [&calls](int32_t size) -> boost::future<impl::id_batch> {
+          if (++calls == 1) {
+              throw std::runtime_error("expected");
+          }
+          return boost::make_ready_future(impl::id_batch(5, 1, size));
+      });
+    boost::future<int64_t> failed;
+    ASSERT_NO_THROW(failed = batcher.new_id());
+    ASSERT_THROW(failed.get(), std::runtime_error);
+    ASSERT_EQ(5, batcher.new_id().get());
+}
+
+TEST(AutoBatcherTest, batch_without_ids_should_be_fetched_again)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<int> calls{ 0 };
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(600000), pool, [&calls](int32_t size) {
+          return boost::make_ready_future(
+            impl::id_batch(5, 1, ++calls < 3 ? 0 : size));
+      });
+    auto id = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(5, id.get());
+    ASSERT_EQ(3, calls);
+}
+
 TEST(FlakeIdBatchTest, getters)
 {
     impl::id_batch b(5, 7, 9);
