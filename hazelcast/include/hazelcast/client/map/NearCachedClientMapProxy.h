@@ -63,10 +63,6 @@ public:
     }
 
 protected:
-    typedef std::unordered_map<std::shared_ptr<serialization::pimpl::data>,
-                               bool>
-      MARKER_MAP;
-
     void on_initialize() override
     {
         imap::on_initialize();
@@ -364,61 +360,62 @@ protected:
       int partition_id,
       const std::vector<serialization::pimpl::data>& partition_keys) override
     {
-        auto markers = std::make_shared<MARKER_MAP>();
+        EntryVector result;
+        std::vector<serialization::pimpl::data> remaining_keys;
+        for (auto& key : partition_keys) {
+            auto cached = near_cache_->get(
+              std::make_shared<serialization::pimpl::data>(key));
+            if (cached &&
+                internal::nearcache::NearCache<K, V>::NULL_OBJECT != cached) {
+                result.emplace_back(key, *cached);
+            } else {
+                remaining_keys.push_back(key);
+            }
+        }
+
+        if (remaining_keys.empty()) {
+            return boost::make_ready_future(result);
+        }
+
+        // The keys are of one partition and share its mark
+        auto key_of_mark = remaining_keys.front();
+        bool marked =
+          invalidate_on_change_ && key_state_marker_->try_mark(key_of_mark);
         try {
-            EntryVector result;
-            std::vector<serialization::pimpl::data> remainingKeys;
-            for (auto& key : partition_keys) {
-                auto key_data =
-                  std::make_shared<serialization::pimpl::data>(key);
-                auto cached = near_cache_->get(key_data);
-                if (cached &&
-                    internal::nearcache::NearCache<K, V>::NULL_OBJECT !=
-                      cached) {
-                    result.push_back(
-                      std::make_pair(std::move(*key_data), *cached));
-                } else {
-                    if (invalidate_on_change_) {
-                        (*markers)[key_data] =
-                          key_state_marker_->try_mark(*key_data);
-                    }
-                    remainingKeys.push_back(std::move(*key_data));
-                }
-            }
-
-            if (remainingKeys.empty()) {
-                return boost::make_ready_future(result);
-            }
-
-            return imap::get_all_internal(partition_id, remainingKeys)
+            return imap::get_all_internal(partition_id, remaining_keys)
               .then(boost::launch::sync, [=](boost::future<EntryVector> f) {
-                  EntryVector allEntries(result);
-                  for (auto& entry : f.get()) {
-                      auto key = std::make_shared<serialization::pimpl::data>(
-                        std::move(entry.first));
-                      auto value = std::make_shared<serialization::pimpl::data>(
-                        std::move(entry.second));
-                      bool marked = false;
-                      auto foundEntry = markers->find(key);
-                      if (foundEntry != markers->end()) {
-                          marked = foundEntry->second;
-                          markers->erase(foundEntry);
+                  EntryVector all_entries(result);
+                  std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
+                  try {
+                      for (auto& entry : f.get()) {
+                          // As in get_internal: without the mark an
+                          // invalidation could go unnoticed
+                          if (marked || !invalidate_on_change_) {
+                              keys.push_back(
+                                std::make_shared<serialization::pimpl::data>(
+                                  entry.first));
+                              near_cache_->put(
+                                keys.back(),
+                                std::make_shared<serialization::pimpl::data>(
+                                  entry.second));
+                          }
+                          all_entries.push_back(std::move(entry));
                       }
-
+                  } catch (...) {
                       if (marked) {
-                          try_to_put_near_cache(key, value);
-                      } else {
-                          near_cache_->put(key, value);
+                          reset_to_unmarked_state(key_of_mark, keys);
                       }
-                      allEntries.push_back(
-                        std::make_pair(std::move(*key), std::move(*value)));
+                      throw;
                   }
-
-                  unmark_remaining_marked_keys(*markers);
-                  return allEntries;
+                  if (marked) {
+                      reset_to_unmarked_state(key_of_mark, keys);
+                  }
+                  return all_entries;
               });
         } catch (exception::iexception&) {
-            unmark_remaining_marked_keys(*markers);
+            if (marked) {
+                key_state_marker_->force_unmark(key_of_mark);
+            }
             throw;
         }
     }
@@ -600,15 +597,18 @@ private:
         key_state_marker_->force_unmark(*key);
     }
 
-    void unmark_remaining_marked_keys(MARKER_MAP& markers)
+    /// @param keys what was put into the near cache under the mark
+    void reset_to_unmarked_state(
+      const serialization::pimpl::data& key_of_mark,
+      const std::vector<std::shared_ptr<serialization::pimpl::data>>& keys)
     {
-        for (MARKER_MAP::const_iterator it = markers.begin();
-             it != markers.end();
-             ++it) {
-            if (it->second) {
-                key_state_marker_->force_unmark(*it->first);
-            }
+        if (key_state_marker_->try_unmark(key_of_mark)) {
+            return;
         }
+        for (const auto& key : keys) {
+            invalidate_near_cache(key);
+        }
+        key_state_marker_->force_unmark(key_of_mark);
     }
 
     void try_to_put_near_cache(

@@ -907,6 +907,77 @@ TEST_F(ClientMapNearCacheTest, testGetAllPopulatesNearCache)
     assert_that_owned_entry_count_equals(*map, size);
 }
 
+TEST_F(ClientMapNearCacheTest, testGetFindsWhatGetAllPutIntoNearCache)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+
+    std::unordered_set<int> keys;
+    int size = 1000;
+    for (int i = 0; i < size; i++) {
+        map->put(i, 2 * i).get();
+        keys.insert(i);
+    }
+
+    ASSERT_EQ(static_cast<size_t>(size),
+              (map->get_all<int, int>(keys).get().size()));
+
+    for (int i = 0; i < size; i++) {
+        auto value = map->get<int, int>(i).get();
+        ASSERT_TRUE(value.has_value());
+        ASSERT_EQ(2 * i, *value);
+    }
+    ASSERT_EQ(size, get_near_cache_stats(*map)->get_hits());
+}
+
+TEST_F(ClientMapNearCacheTest, testGetAllBesideGetsAndPutsReturnsTheValues)
+{
+    auto map = get_near_cached_map_from_client(new_near_cache_config());
+    const int size = 100;
+    std::unordered_set<int> keys;
+    for (int i = 0; i < size; ++i) {
+        map->put(i, 2 * i).get();
+        keys.insert(i);
+    }
+
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    // Every put writes the value that is there: it only invalidates
+    std::thread writer([&]() {
+        for (int i = 0; !stop; i = (i + 1) % size) {
+            map->put(i, 2 * i).get();
+        }
+    });
+    std::thread reader([&]() {
+        for (int i = 0; !stop; i = (i + 1) % size) {
+            if ((map->get<int, int>(i).get() != boost::make_optional(2 * i))) {
+                ++wrong;
+            }
+        }
+    });
+    for (int round = 0; round < 500; ++round) {
+        try {
+            auto entries = map->get_all<int, int>(keys).get();
+            if (entries.size() != keys.size()) {
+                ++wrong;
+            }
+            for (const auto& entry : entries) {
+                if (entry.second != 2 * entry.first) {
+                    ++wrong;
+                }
+            }
+        } catch (std::exception& e) {
+            ADD_FAILURE() << e.what();
+            break;
+        }
+    }
+    stop = true;
+    writer.join();
+    reader.join();
+
+    ASSERT_EQ(0, wrong);
+}
+
 TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
 {
     auto map = get_near_cached_map_from_client(new_near_cache_config());
