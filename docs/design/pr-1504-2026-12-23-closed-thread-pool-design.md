@@ -1,6 +1,7 @@
 # Work handed to a closed thread pool
 
-**PR:** [#1504](https://github.com/hazelcast/hazelcast-cpp-client/pull/1504)
+**PR:** [#1504](https://github.com/hazelcast/hazelcast-cpp-client/pull/1504) \
+**Ticket:** [CTT-1681](https://hazelcast.atlassian.net/browse/CTT-1681)
 
 **Rule:** if a caller waits for a piece of work, hand that work over with
 `hz_thread_pool::submit()` or `submit_after()`. Never post it straight to the pool's
@@ -50,7 +51,8 @@ rejecting it. See the key decisions.
 
 ## Design
 
-One call checks the pool and hands the work over, under a lock. The work always runs.
+One call checks the pool and hands the work over, under a lock. The work runs on the
+pool or on the calling thread.
 
 ```mermaid
 flowchart TD
@@ -72,8 +74,9 @@ flowchart TD
 - `close()` holds it alone, only to mark the pool closed. It then releases the lock and waits
   for the work that is already in the pool, timers included. That work may use the pool too.
 - Work that runs on the calling thread runs after the lock is released.
-- The destructor stops the workers before the lock goes away, because running work may still
-  use it.
+- The destructor marks the pool closed and ends all work before the lock goes away. A pool
+  destroyed without `close()` drops its queued work and timers, as before. The client closes
+  its pools first.
 
 ### The callers
 
@@ -120,5 +123,6 @@ they must not run after shutdown.
   waits for a backup ack when the client shuts down can still hang. Java fails all remaining
   invocations in `ClientInvocationServiceImpl.shutdown()`, the C++ client does not. The problem
   is older than this change. It was found by reading the code, not by a test.
+  Tracked in [CTT-1682](https://hazelcast.atlassian.net/browse/CTT-1682).
 - **New code can bypass the rule.** Nothing stops a direct post to the executor. Reviews have to
   catch it.

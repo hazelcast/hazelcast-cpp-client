@@ -2633,7 +2633,20 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
     ASSERT_TRUE(finished);
 }
 
-// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, destroying_the_pool_does_not_wait_for_delayed_work)
+{
+    auto start = std::chrono::steady_clock::now();
+    {
+        util::hz_thread_pool pool(1);
+        pool.submit_after(std::chrono::seconds(30), []() {});
+    }
+
+    ASSERT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(15));
+}
+
+// The race is not forced: many rounds make it likely, not certain. It fails on
+// macOS only: a destroyed lock still works with libstdc++.
 TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_is_destroyed)
 {
     constexpr int ROUNDS = 2000;
@@ -2649,6 +2662,26 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_is_destroyed)
         });
         started.wait();
     }
+}
+
+TEST(HzThreadPoolTest, queued_work_can_use_the_pool_while_it_is_destroyed)
+{
+    boost::future<void> result;
+    {
+        util::hz_thread_pool pool(1);
+        // keeps the only thread busy, so the task stays queued
+        pool.submit([]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        });
+        boost::packaged_task<void()> queued([]() {});
+        result = queued.get_future().then(
+          pool, [](boost::future<void> f) { f.get(); });
+        pool.submit(std::move(queued));
+    }
+
+    ASSERT_EQ(boost::future_status::ready,
+              result.wait_for(boost::chrono::seconds(30)));
+    ASSERT_THROW(result.get(), boost::broken_promise);
 }
 
 // With one ID per batch some callers lose the race for it and must retry. The
