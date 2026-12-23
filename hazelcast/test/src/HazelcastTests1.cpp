@@ -3437,6 +3437,81 @@ namespace client {
 class hazelcast_client;
 
 namespace test {
+/**
+ * With more than one member, only the one on which a transaction was started
+ * knows it.
+ */
+class ClientTxnOnTwoMembersTest : public ClientTest
+{
+protected:
+    ClientTxnOnTwoMembersTest()
+      : first_(default_server_factory())
+      , second_(default_server_factory())
+      , client_(get_new_client())
+    {
+    }
+
+    void SetUp() override
+    {
+        ASSERT_EQ_EVENTUALLY(2U,
+                             spi::ClientContext(client_)
+                               .get_connection_manager()
+                               .get_active_connections()
+                               .size());
+    }
+
+    ~ClientTxnOnTwoMembersTest() override { client_.shutdown().get(); }
+
+    HazelcastServer first_;
+    HazelcastServer second_;
+    hazelcast_client client_;
+};
+
+TEST_F(ClientTxnOnTwoMembersTest, every_structure_takes_part_in_a_transaction)
+{
+    const int transactions = 4;
+    for (int i = 0; i < transactions; ++i) {
+        auto context = client_.new_transaction_context();
+        context.begin_transaction().get();
+
+        auto map = context.get_map("txn-map");
+        ASSERT_FALSE((map->get<int, int>(i).get().has_value()));
+        ASSERT_FALSE((map->put<int, int>(i, i).get().has_value()));
+        ASSERT_EQ(i, (map->get<int, int>(i).get().value()));
+        ASSERT_EQ(static_cast<size_t>(i + 1), map->key_set<int>().get().size());
+
+        auto multi_map = context.get_multi_map("txn-multi-map");
+        ASSERT_TRUE((multi_map->put<int, int>(i, i).get()));
+        ASSERT_EQ((std::vector<int>{ i }), (multi_map->get<int, int>(i).get()));
+
+        ASSERT_TRUE(context.get_set("txn-set")->add(i).get());
+        ASSERT_TRUE(context.get_list("txn-list")->add(i).get());
+
+        auto queue = context.get_queue("txn-queue");
+        ASSERT_TRUE(queue->offer(i).get());
+        ASSERT_EQ(i, queue->poll<int>().get().value());
+
+        context.commit_transaction().get();
+    }
+
+    ASSERT_EQ(transactions, client_.get_map("txn-map").get()->size().get());
+    ASSERT_EQ(transactions,
+              client_.get_multi_map("txn-multi-map").get()->size().get());
+    ASSERT_EQ(transactions, client_.get_set("txn-set").get()->size().get());
+    ASSERT_EQ(transactions, client_.get_list("txn-list").get()->size().get());
+}
+
+TEST_F(ClientTxnOnTwoMembersTest, a_rollback_undoes_the_changes)
+{
+    auto context = client_.new_transaction_context();
+    context.begin_transaction().get();
+    context.get_map("txn-map")->put<int, int>(1, 1).get();
+
+    context.rollback_transaction().get();
+
+    ASSERT_EQ(0, client_.get_map("txn-map").get()->size().get());
+}
+
 class ClientTxnListTest : public ClientTest
 {
 public:
