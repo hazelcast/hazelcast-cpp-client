@@ -94,7 +94,8 @@ public:
     {
         // Two threads may make the first call at the same time
         std::lock_guard<std::mutex> guard(buffer_capacity_mutex_);
-        if (!buffer_capacity_.valid()) {
+        // A call that failed is not the answer for all later ones
+        if (!buffer_capacity_.valid() || buffer_capacity_.has_exception()) {
             auto request =
               protocol::codec::ringbuffer_capacity_encode(get_name());
             buffer_capacity_ =
