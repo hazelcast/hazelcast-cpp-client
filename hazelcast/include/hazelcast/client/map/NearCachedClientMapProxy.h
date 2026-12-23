@@ -141,8 +141,11 @@ protected:
         auto cached = near_cache_->get(key);
         if (cached) {
             if (internal::nearcache::NearCache<K, V>::NULL_OBJECT == cached) {
-                return boost::make_ready_future(
-                  boost::optional<serialization::pimpl::data>());
+                // not make_ready_future(), see then_optional()
+                boost::promise<boost::optional<serialization::pimpl::data>>
+                  promise;
+                promise.emplace();
+                return promise.get_future();
             }
             return boost::make_ready_future(boost::make_optional(*cached));
         }
@@ -152,8 +155,8 @@ protected:
         try {
             auto future = imap::get_internal(*key);
             if (marked) {
-                return future.then(
-                  boost::launch::sync,
+                return then_optional(
+                  std::move(future),
                   [=](boost::future<boost::optional<serialization::pimpl::data>>
                         f) {
                       auto data = f.get();

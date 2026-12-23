@@ -237,29 +237,28 @@ protected:
         }
         auto request =
           protocol::codec::replicatedmap_get_encode(get_name(), *sharedKey);
-        return invoke_and_get_future<
-                 boost::optional<serialization::pimpl::data>>(request, key)
-          .then(
-            boost::launch::sync,
-            [=](boost::future<boost::optional<serialization::pimpl::data>> f) {
-                try {
-                    auto response = f.get();
-                    if (!response) {
-                        return boost::optional<serialization::pimpl::data>();
-                    }
+        return then_optional(
+          invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
+            request, key),
+          [=](boost::future<boost::optional<serialization::pimpl::data>> f) {
+              try {
+                  auto response = f.get();
+                  if (!response) {
+                      return boost::optional<serialization::pimpl::data>();
+                  }
 
-                    auto sharedValue =
-                      std::make_shared<serialization::pimpl::data>(
-                        std::move(*response));
-                    if (near_cache_) {
-                        near_cache_->put(sharedKey, sharedValue);
-                    }
-                    return boost::make_optional(*sharedValue);
-                } catch (...) {
-                    invalidate(sharedKey);
-                    throw;
-                }
-            });
+                  auto sharedValue =
+                    std::make_shared<serialization::pimpl::data>(
+                      std::move(*response));
+                  if (near_cache_) {
+                      near_cache_->put(sharedKey, sharedValue);
+                  }
+                  return boost::make_optional(*sharedValue);
+              } catch (...) {
+                  invalidate(sharedKey);
+                  throw;
+              }
+          });
     }
 
     std::shared_ptr<serialization::pimpl::data> get_cached_data(

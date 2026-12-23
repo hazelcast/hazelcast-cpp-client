@@ -2137,8 +2137,9 @@ IMapImpl::submit_to_key_data(const serialization::pimpl::data& key,
 {
     auto request = protocol::codec::map_submittokey_encode(
       get_name(), processor, key, util::get_current_thread_id());
-    return invoke_on_partition(request, get_partition_id(key))
-      .then(boost::launch::sync, [](boost::future<protocol::ClientMessage> f) {
+    return then_optional(
+      invoke_on_partition(request, get_partition_id(key)),
+      [](boost::future<protocol::ClientMessage> f) {
           auto msg = f.get();
           msg.skip_frame();
           return msg.get_nullable<serialization::pimpl::data>();
