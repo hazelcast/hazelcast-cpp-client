@@ -14,15 +14,19 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <atomic>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <ostream>
+#include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <boost/algorithm/string.hpp>
@@ -1133,7 +1137,20 @@ TEST(ssl_connect_test,
      a_handshake_that_gets_no_answer_ends_at_the_connect_timeout)
 {
     silent_tcp_server server;
+    // shared, because the client may still log after a wait below failed
+    auto log =
+      std::make_shared<std::pair<std::mutex, std::vector<std::string>>>();
     client_config config;
+    config.get_logger_config().handler([log](const std::string&,
+                                             const std::string&,
+                                             logger::level,
+                                             const std::string& msg) {
+        std::lock_guard<std::mutex> g{ log->first };
+        log->second.push_back(msg);
+    });
+    // One io thread, so that the second attempt needs the thread that ran the
+    // one that timed out.
+    config.set_property(client_properties::IO_THREAD_COUNT, "1");
     config.get_connection_strategy_config()
       .get_retry_config()
       .set_cluster_connect_timeout(std::chrono::seconds(1));
@@ -1143,16 +1160,26 @@ TEST(ssl_connect_test,
     boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12);
     config.get_network_config().get_ssl_config().set_context(std::move(ctx));
 
-    auto start = std::chrono::steady_clock::now();
     auto client = hazelcast::new_client(std::move(config));
 
     ASSERT_EQ(boost::future_status::ready,
               client.wait_for(boost::chrono::seconds(30)));
     ASSERT_THROW(client.get(), exception::illegal_state);
-    // the client reached the handshake, and it was the timeout that ended it
-    ASSERT_GE(server.accepted(), 1);
-    ASSERT_GE(std::chrono::steady_clock::now() - start,
-              std::chrono::milliseconds(200));
+    // more than one attempt reached the handshake, and it was the connect
+    // timeout that ended them
+    ASSERT_GE(server.accepted(), 2);
+    const std::string timed_out =
+      boost::system::system_error(
+        boost::asio::error::make_error_code(boost::asio::error::timed_out),
+        "connect")
+        .what();
+    std::lock_guard<std::mutex> g{ log->first };
+    ASSERT_GE(std::count_if(log->second.begin(),
+                            log->second.end(),
+                            [&](const std::string& msg) {
+                                return msg.find(timed_out) != std::string::npos;
+                            }),
+              2);
 }
 
 class mutual_authentication_test : public ssl_test
@@ -1363,7 +1390,7 @@ TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
 {
     HazelcastServer instance(default_server_factory());
     client_config config = get_config();
-    // a single attempt, so that a retry does not hide a failed one
+    // no retry once a millisecond passed, so that none hides a failed attempt
     config.get_connection_strategy_config()
       .get_retry_config()
       .set_cluster_connect_timeout(std::chrono::seconds(0));
