@@ -683,6 +683,9 @@ TEST_F(RingbufferTest, first_calls_of_several_threads)
     }
 }
 
+static_assert(std::is_copy_constructible<ringbuffer>::value,
+              "a program may copy a ringbuffer");
+
 TEST_F(RingbufferTest, add_with_overflow_policy)
 {
     using hazelcast::client::rb::overflow_policy;

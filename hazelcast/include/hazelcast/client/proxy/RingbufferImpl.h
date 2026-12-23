@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <memory>
 #include <mutex>
 
 #include "hazelcast/client/protocol/codec/codecs.h"
@@ -93,7 +94,7 @@ public:
     boost::shared_future<int64_t> capacity()
     {
         // Two threads may make the first call at the same time
-        std::lock_guard<std::mutex> guard(buffer_capacity_mutex_);
+        std::lock_guard<std::mutex> guard(*buffer_capacity_mutex_);
         // A call that failed is not the answer for all later ones
         if (!buffer_capacity_.valid() || buffer_capacity_.has_exception()) {
             auto request =
@@ -263,7 +264,11 @@ protected:
     }
 
 private:
-    std::mutex buffer_capacity_mutex_;
+    /// Shared by the copies, a mutex of its own would make this class not
+    /// copyable
+    std::shared_ptr<std::mutex> buffer_capacity_mutex_{
+        std::make_shared<std::mutex>()
+    };
     boost::shared_future<int64_t> buffer_capacity_;
 
     static void check_sequence(int64_t sequence)
