@@ -203,6 +203,9 @@ public:
          */
         std::chrono::milliseconds timeout() const;
 
+        /**
+         * It might block in case of the current page is empty.
+         */
         friend HAZELCAST_API bool operator==(const row_iterator_sync&,
                                              const row_iterator_sync&);
         friend HAZELCAST_API bool operator!=(const row_iterator_sync&,
@@ -244,6 +247,8 @@ public:
         friend class sql_result;
         row_iterator_sync(page_iterator_sync&&);
         row_iterator_sync() = default;
+
+        void skip_empty_pages() const;
 
         mutable page_iterator_sync iterator_;
         std::size_t row_idx_;

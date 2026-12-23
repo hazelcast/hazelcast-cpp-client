@@ -1143,6 +1143,36 @@ TEST_P(SqlTest, test_execute_with_params)
                  assert_entries_equal<int>{ expecteds });
 }
 
+TEST_P(SqlTest, test_execute_without_rows)
+{
+    create_mapping();
+    (void)populate_map(map);
+
+    auto result =
+      client.get_sql()
+        .execute(
+          (boost::format("SELECT * FROM %1% WHERE this <> this") % map_name)
+            .str())
+        .get();
+
+    for_each_row(result, assert_row_count{ 0 });
+}
+
+TEST_P(SqlTest, test_streaming_sql_query_without_rows)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    // the first page of a streaming query is empty, but it is not the last one
+    auto result =
+      client.get_sql()
+        .execute("SELECT * FROM TABLE(generate_stream(100)) LIMIT 0")
+        .get();
+
+    for_each_row(result, assert_row_count{ 0 });
+}
+
 TEST_F(SqlTest, test_execute_with_mismatched_params_when_sql_has_more)
 {
     create_mapping();

@@ -853,12 +853,20 @@ sql_result::row_iterator_sync::timeout() const
     return iterator_.timeout();
 }
 
+void
+sql_result::row_iterator_sync::skip_empty_pages() const
+{
+    // only the first row of a page can be missing
+    while (row_idx_ == 0 && iterator_ != page_iterator_sync{} &&
+           iterator_->rows().empty()) {
+        ++iterator_;
+    }
+}
+
 const sql_page::sql_row&
 sql_result::row_iterator_sync::operator*() const
 {
-    while (iterator_->rows().empty()) {
-        ++iterator_;
-    }
+    skip_empty_pages();
 
     return iterator_->rows().at(row_idx_);
 }
@@ -887,6 +895,10 @@ bool
 operator==(const sql_result::row_iterator_sync& x,
            const sql_result::row_iterator_sync& y)
 {
+    // an empty first page does not tell if there is a row
+    x.skip_empty_pages();
+    y.skip_empty_pages();
+
     return x.iterator_ == y.iterator_;
 }
 
