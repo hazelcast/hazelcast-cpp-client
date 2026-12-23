@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <ostream>
 #include <thread>
@@ -1078,6 +1079,68 @@ TEST_F(ssl_test, connect_without_any_certificate_if_no_verify_none)
     boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12);
     config.get_network_config().get_ssl_config().set_context(std::move(ctx));
     start_and_verify_client(std::move(config));
+}
+
+// Accepts TCP connections and never sends a byte, so a TLS handshake with it
+// gets no answer.
+class silent_tcp_server
+{
+public:
+    silent_tcp_server()
+      : acceptor_(io_,
+                  boost::asio::ip::tcp::endpoint(
+                    boost::asio::ip::address_v4::loopback(),
+                    0))
+    {
+        accept_next();
+        thread_ = std::thread([this]() { io_.run(); });
+    }
+
+    ~silent_tcp_server()
+    {
+        io_.stop();
+        thread_.join();
+    }
+
+    int port() const { return acceptor_.local_endpoint().port(); }
+
+private:
+    void accept_next()
+    {
+        accepted_.emplace_back(io_);
+        acceptor_.async_accept(accepted_.back(),
+                               [this](const boost::system::error_code& ec) {
+                                   if (!ec) {
+                                       accept_next();
+                                   }
+                               });
+    }
+
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    std::list<boost::asio::ip::tcp::socket> accepted_;
+    std::thread thread_;
+};
+
+TEST(ssl_connect_test,
+     a_handshake_that_gets_no_answer_ends_at_the_connect_timeout)
+{
+    silent_tcp_server server;
+    client_config config;
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(1));
+    config.get_network_config()
+      .add_address(address("127.0.0.1", server.port()))
+      .set_connection_timeout(std::chrono::milliseconds(200));
+    boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12);
+    config.get_network_config().get_ssl_config().set_context(std::move(ctx));
+
+    auto client = hazelcast::new_client(std::move(config));
+
+    ASSERT_EQ(boost::future_status::ready,
+              client.wait_for(boost::chrono::seconds(30)));
+    ASSERT_THROW(client.get(), exception::illegal_state);
 }
 
 class mutual_authentication_test : public ssl_test

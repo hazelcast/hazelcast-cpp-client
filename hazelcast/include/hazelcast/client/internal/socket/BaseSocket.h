@@ -15,6 +15,10 @@
  */
 #pragma once
 
+#include <functional>
+#include <future>
+#include <memory>
+
 #include <boost/asio.hpp>
 #include <boost/format.hpp>
 #include <boost/lockfree/queue.hpp>
@@ -93,43 +97,29 @@ public:
     }
 #endif // HZ_BUILD_WITH_SSL
 
+    /**
+     * Blocks the caller until the socket is connected or the attempt failed.
+     * Every step runs in the strand of the socket, where the handler of the
+     * connect timeout closes the socket: a socket is not safe to use from
+     * two threads at once, and closing it there ends the step that is
+     * pending, whichever it is.
+     */
     void connect(
       const std::shared_ptr<connection::Connection> connection) override
     {
-        boost::asio::steady_timer connectTimer(io_);
-        connectTimer.expires_after(connect_timeout_);
-        connectTimer.async_wait([=](const boost::system::error_code& ec) {
-            if (ec == boost::asio::error::operation_aborted) {
-                return;
+        auto attempt = std::make_shared<connect_attempt>(io_);
+        auto outcome = attempt->outcome.get_future();
+        boost::asio::post(socket_strand_, [this, connection, attempt]() {
+            try {
+                start_connect(connection, attempt);
+            } catch (...) {
+                finish_connect(attempt, std::current_exception());
             }
-            resolver_.cancel();
-            close();
-            return;
         });
-        try {
-            auto addresses =
-              resolver_
-                .async_resolve(remote_endpoint_.get_host(),
-                               std::to_string(remote_endpoint_.get_port()),
-                               boost::asio::use_future)
-                .get();
-            boost::asio::async_connect(
-              socket_.lowest_layer(), addresses, boost::asio::use_future)
-              .get();
-            post_connect();
-            connectTimer.cancel();
-            set_socket_options(socket_options_);
-            static constexpr const char* PROTOCOL_TYPE_BYTES = "CP2";
-            boost::asio::write(socket_,
-                               boost::asio::buffer(PROTOCOL_TYPE_BYTES, 3));
-        } catch (...) {
-            connectTimer.cancel();
-            close();
-            throw;
-        }
-
-        socket_.lowest_layer().native_non_blocking(true);
-        do_read(std::move(connection));
+        // Only the steps hold the attempt from here on, so that its promise
+        // breaks and the caller wakes up if the io context drops them.
+        attempt.reset();
+        outcome.get();
     }
 
     void enqueue_write(const std::shared_ptr<connection::Connection> connection,
@@ -323,6 +313,134 @@ protected:
             }));
     }
 
+    struct connect_attempt
+    {
+        explicit connect_attempt(boost::asio::io_context& io)
+          : timer(io)
+        {
+        }
+
+        boost::asio::steady_timer timer;
+        std::promise<void> outcome;
+        bool finished{ false };
+    };
+
+    // Always called from within the socket_strand_
+    void start_connect(
+      const std::shared_ptr<connection::Connection>& connection,
+      const std::shared_ptr<connect_attempt>& attempt)
+    {
+        attempt->timer.expires_after(connect_timeout_);
+        // The handler holds the connection, which owns this socket. It may
+        // run after the attempt finished, when the timer expired just before.
+        attempt->timer.async_wait(boost::asio::bind_executor(
+          socket_strand_,
+          [this, connection, attempt](const boost::system::error_code& ec) {
+              if (ec == boost::asio::error::operation_aborted ||
+                  attempt->finished) {
+                  return;
+              }
+              resolver_.cancel();
+              close();
+          }));
+
+        resolver_.async_resolve(
+          remote_endpoint_.get_host(),
+          std::to_string(remote_endpoint_.get_port()),
+          boost::asio::bind_executor(
+            socket_strand_,
+            [=](const boost::system::error_code& ec,
+                boost::asio::ip::tcp::resolver::results_type addresses) {
+                if (ec) {
+                    fail_connect(attempt, ec);
+                    return;
+                }
+                connect_to(addresses, connection, attempt);
+            }));
+    }
+
+    // Always called from within the socket_strand_
+    void connect_to(
+      const boost::asio::ip::tcp::resolver::results_type& addresses,
+      const std::shared_ptr<connection::Connection>& connection,
+      const std::shared_ptr<connect_attempt>& attempt)
+    {
+        boost::asio::async_connect(
+          socket_.lowest_layer(),
+          addresses,
+          boost::asio::bind_executor(
+            socket_strand_,
+            [=](const boost::system::error_code& ec,
+                const boost::asio::ip::tcp::endpoint&) {
+                if (ec) {
+                    fail_connect(attempt, ec);
+                    return;
+                }
+                post_connect([=](const boost::system::error_code& failure) {
+                    if (failure) {
+                        fail_connect(attempt, failure);
+                        return;
+                    }
+                    send_protocol_type(connection, attempt);
+                });
+            }));
+    }
+
+    // Always called from within the socket_strand_
+    void send_protocol_type(
+      const std::shared_ptr<connection::Connection>& connection,
+      const std::shared_ptr<connect_attempt>& attempt)
+    {
+        static constexpr const char* PROTOCOL_TYPE_BYTES = "CP2";
+        try {
+            set_socket_options(socket_options_);
+        } catch (...) {
+            finish_connect(attempt, std::current_exception());
+            return;
+        }
+        boost::asio::async_write(
+          socket_,
+          boost::asio::buffer(PROTOCOL_TYPE_BYTES, 3),
+          boost::asio::bind_executor(
+            socket_strand_,
+            [=](const boost::system::error_code& ec, std::size_t) {
+                if (ec) {
+                    fail_connect(attempt, ec);
+                    return;
+                }
+                try {
+                    socket_.lowest_layer().native_non_blocking(true);
+                } catch (...) {
+                    finish_connect(attempt, std::current_exception());
+                    return;
+                }
+                do_read(connection);
+                finish_connect(attempt);
+            }));
+    }
+
+    // Always called from within the socket_strand_
+    void fail_connect(const std::shared_ptr<connect_attempt>& attempt,
+                      const boost::system::error_code& ec)
+    {
+        finish_connect(
+          attempt, std::make_exception_ptr(boost::system::system_error(ec)));
+    }
+
+    // Always called from within the socket_strand_
+    void finish_connect(const std::shared_ptr<connect_attempt>& attempt,
+                        std::exception_ptr failure = nullptr)
+    {
+        attempt->finished = true;
+        attempt->timer.cancel();
+        if (failure) {
+            close();
+            attempt->outcome.set_exception(failure);
+            return;
+        }
+        attempt->outcome.set_value();
+    }
+
     // Always called from within the socket_strand_
     void fail_queued_writes()
     {
@@ -336,7 +454,16 @@ protected:
         drain_batch_.clear();
     }
 
-    virtual void post_connect() {}
+    /**
+     * What a kind of socket does once it is connected and before the client
+     * sends anything. Called from within the socket_strand_; calls done in it
+     * too.
+     */
+    virtual void post_connect(
+      std::function<void(const boost::system::error_code&)> done)
+    {
+        done(boost::system::error_code());
+    }
 
     client::config::socket_options& socket_options_;
     address remote_endpoint_;
