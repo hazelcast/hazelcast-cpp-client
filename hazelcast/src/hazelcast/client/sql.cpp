@@ -880,7 +880,11 @@ sql_result::row_iterator_sync::operator->() const
 sql_result::row_iterator_sync&
 sql_result::row_iterator_sync::operator++()
 {
-    ++row_idx_;
+    // An empty page has no row to leave. If the next page does not arrive in
+    // time, the iterator stays as it was.
+    if (iterator_ != page_iterator_sync{} && !iterator_->rows().empty()) {
+        ++row_idx_;
+    }
 
     while (iterator_ != page_iterator_sync{} &&
            row_idx_ >= iterator_->rows().size()) {

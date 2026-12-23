@@ -1173,6 +1173,41 @@ TEST_P(SqlTest, test_streaming_sql_query_without_rows)
     for_each_row(result, assert_row_count{ 0 });
 }
 
+TEST_P(SqlTest, test_streaming_sql_query_with_limit)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    // the first page is empty, the rows come later
+    auto result =
+      client.get_sql()
+        .execute("SELECT * FROM TABLE(generate_stream(100)) LIMIT 25")
+        .get();
+
+    for_each_row(result, assert_row_count{ 25 });
+}
+
+TEST_F(SqlTest, row_iterator_sync_can_be_used_after_a_timeout)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    // the first page is empty and the first row comes after a second
+    auto result =
+      client.get_sql().execute("SELECT * FROM TABLE(generate_stream(1))").get();
+    auto it = result->begin(std::chrono::milliseconds{ 1 });
+
+    ASSERT_THROW((void)(it == result->end()),
+                 hazelcast::client::exception::no_such_element);
+    ASSERT_THROW(++it, hazelcast::client::exception::no_such_element);
+
+    it.set_timeout(std::chrono::seconds{ 60 });
+    ASSERT_TRUE(it != result->end());
+    EXPECT_EQ(0, it->get_object<int64_t>(0).value());
+}
+
 TEST_F(SqlTest, test_execute_with_mismatched_params_when_sql_has_more)
 {
     create_mapping();

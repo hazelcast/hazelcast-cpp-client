@@ -204,10 +204,20 @@ public:
         std::chrono::milliseconds timeout() const;
 
         /**
-         * It might block in case of the current page is empty.
+         * Waits for the next page if the current page is empty.
+         *
+         * @throws exception::no_such_element if the operation is timedout.
+         * @throws hazelcast_sql_exception if the page cannot be fetched.
          */
         friend HAZELCAST_API bool operator==(const row_iterator_sync&,
                                              const row_iterator_sync&);
+
+        /**
+         * Waits for the next page if the current page is empty.
+         *
+         * @throws exception::no_such_element if the operation is timedout.
+         * @throws hazelcast_sql_exception if the page cannot be fetched.
+         */
         friend HAZELCAST_API bool operator!=(const row_iterator_sync&,
                                              const row_iterator_sync&);
 
