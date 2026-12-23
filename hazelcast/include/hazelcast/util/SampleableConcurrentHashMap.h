@@ -237,7 +237,8 @@ private:
           , internal_map_(sampleable_map)
         {
             size_t mapSize = internal_map_.size();
-            start_index_ = (int)(random_number_ % mapSize);
+            // Another thread may have emptied the map
+            start_index_ = mapSize == 0 ? 0 : (int)(random_number_ % mapSize);
             if (start_index_ < 0) {
                 start_index_ = 0;
             }
