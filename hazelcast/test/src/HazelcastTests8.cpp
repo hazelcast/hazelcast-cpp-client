@@ -2053,6 +2053,25 @@ TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
     ASSERT_TRUE(client_alive.expired());
 }
 
+TEST_F(IssueTest, shutdown_should_end_while_a_proxy_is_being_created)
+{
+    HazelcastServer server(default_server_factory());
+    boost::latch disconnected(1);
+    auto client = new_client(get_config()).get();
+    client.add_lifecycle_listener(lifecycle_listener().on_disconnected(
+      [&disconnected]() { disconnected.try_count_down(); }));
+    server.terminate();
+    ASSERT_OPEN_EVENTUALLY(disconnected);
+
+    // Tried again until the shutdown, since there is no connection
+    auto map = client.get_map("my_map");
+    auto shutdown_future = client.shutdown();
+
+    ASSERT_EQ(boost::future_status::ready,
+              shutdown_future.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(map.get(), exception::hazelcast_client_not_active);
+}
+
 TEST_F(IssueTest, testIssue753)
 {
     HazelcastServer server(default_server_factory());

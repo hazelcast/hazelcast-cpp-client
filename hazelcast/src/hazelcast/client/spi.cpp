@@ -104,10 +104,17 @@ ProxyManager::init()
 void
 ProxyManager::destroy()
 {
-    std::lock_guard<std::recursive_mutex> guard(lock_);
-    for (auto& p : proxies_) {
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies = proxies_;
+    }
+    for (auto& p : proxies) {
+        if (!p.second.is_ready()) {
+            // Still being created, there is nothing to shut down
+            continue;
+        }
         try {
-            auto proxy = p.second.get();
             p.second.get()->on_shutdown();
         } catch (std::exception& se) {
             auto& lg = client_.get_logger();
@@ -120,7 +127,20 @@ ProxyManager::destroy()
                          se.what()));
         }
     }
-    proxies_.clear();
+}
+
+void
+ProxyManager::clear()
+{
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies.swap(proxies_);
+    }
+    // Without the lock, which a creation that fails needs
+    for (auto& p : proxies) {
+        p.second.wait();
+    }
 }
 
 boost::future<void>
@@ -406,6 +426,7 @@ lifecycle_service::shutdown()
         client_context_.get_clientstatistics().shutdown();
         client_context_.get_proxy_manager().destroy();
         client_context_.get_connection_manager().shutdown();
+        client_context_.get_proxy_manager().clear();
         client_context_.get_client_cluster_service().shutdown();
         client_context_.get_invocation_service().shutdown();
         client_context_.get_client_listener_service().shutdown();

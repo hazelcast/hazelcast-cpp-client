@@ -95,7 +95,17 @@ public:
 
     void init();
 
+    /**
+     * Shuts the proxies down. It does not wait for the ones that are being
+     * created: a member that does not answer could keep it waiting for ever.
+     */
     void destroy();
+
+    /**
+     * Waits for the proxies that are being created and drops all of them. The
+     * connections have to be closed, which makes the creations end.
+     */
+    void clear();
 
 private:
     boost::future<void> initialize(
