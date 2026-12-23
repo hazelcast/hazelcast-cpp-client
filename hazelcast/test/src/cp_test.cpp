@@ -1468,6 +1468,12 @@ protected:
     {
         return client_->get_cp_subsystem().get_semaphore(name).get();
     }
+
+    int64_t get_acquire_count()
+    {
+        return get_session_manager().get_session_acquire_count(
+          cp_structure_->get_group_id(), get_session_id());
+    }
 };
 
 TEST_F(basic_session_semaphore_test, create_proxy_on_metadata_cp_group)
@@ -1856,6 +1862,71 @@ TEST_F(basic_session_semaphore_test,
     ASSERT_THROW(cp_structure_->try_acquire(-5).get(),
                  exception::illegal_argument);
     ASSERT_EQ(0, cp_structure_->available_permits().get());
+}
+
+TEST_F(basic_session_semaphore_test,
+       test_failed_try_acquire_does_not_acquire_session)
+{
+    ASSERT_TRUE(cp_structure_->init(2).get());
+    ASSERT_FALSE(cp_structure_->try_acquire(3).get());
+    ASSERT_NE(session_manager_t::NO_SESSION_ID, get_session_id());
+    ASSERT_EQ(0, get_acquire_count());
+
+    ASSERT_TRUE(cp_structure_->try_acquire(2).get());
+    ASSERT_EQ(2, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test,
+       test_change_of_permits_does_not_acquire_session)
+{
+    ASSERT_NO_THROW(cp_structure_->increase_permits(5).get());
+    ASSERT_NE(session_manager_t::NO_SESSION_ID, get_session_id());
+    ASSERT_EQ(0, get_acquire_count());
+
+    ASSERT_NO_THROW(cp_structure_->reduce_permits(3).get());
+    ASSERT_EQ(0, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_drain_of_negative_permits)
+{
+    ASSERT_TRUE(cp_structure_->init(1).get());
+    ASSERT_TRUE(cp_structure_->try_acquire().get());
+    ASSERT_NO_THROW(cp_structure_->reduce_permits(1).get());
+
+    auto drained = cp_structure_->drain_permits();
+    ASSERT_EQ(boost::future_status::ready,
+              drained.wait_for(boost::chrono::seconds(30)));
+    ASSERT_EQ(-1, drained.get());
+    ASSERT_EQ(1, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_drain_when_session_closed)
+{
+    ASSERT_TRUE(cp_structure_->init(5).get());
+    ASSERT_TRUE(cp_structure_->try_acquire().get());
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    ASSERT_EQ(5, cp_structure_->drain_permits().get());
+    ASSERT_EQ(5, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_waiting_acquire_when_session_closed)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto acquired = cp_structure_->try_acquire_for(std::chrono::minutes(5), 2);
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    // from this thread it would cancel the waiting call
+    hazelcast_client other(new_client(get_client_config()).get());
+    auto semaphore =
+      other.get_cp_subsystem().get_semaphore(cp_structure_->get_name()).get();
+    ASSERT_NO_THROW(semaphore->increase_permits(2).get());
+
+    ASSERT_EQ(boost::future_status::ready,
+              acquired.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(acquired.get());
+    ASSERT_EQ(2, get_acquire_count());
+    other.shutdown().get();
 }
 
 TEST_F(basic_session_semaphore_test, test_destroy)
