@@ -414,6 +414,34 @@ TEST_F(basic_atomic_ref_test, test_create_after_destroy)
                  exception::distributed_object_destroyed);
 }
 
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(basic_atomic_ref_test, test_get_of_dropped_reference)
+{
+    client_->shutdown().get();
+    auto config = get_client_config();
+    config.set_executor_pool_size(1);
+    client_.reset(new hazelcast_client(new_client(std::move(config)).get()));
+    cp_structure_ = get_cp_structure(cp_structure_->get_name());
+    ASSERT_NO_THROW(cp_structure_->set(std::string("value")).get());
+    auto reference = get_cp_structure(cp_structure_->get_name());
+
+    // The response has to wait until the reference is gone
+    auto release = std::make_shared<boost::latch>(1);
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [release](void*) { release->try_count_down(); });
+    spi::ClientContext(*client_)
+      .get_client_execution_service()
+      .get_user_executor()
+      .submit([release]() { release->wait(); });
+    auto value = reference->get<std::string>();
+    reference.reset();
+    release->count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              value.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ("value", value.get().value());
+}
+
 TEST_F(basic_atomic_ref_test, test_multiple_destroy)
 {
     ASSERT_NO_THROW(cp_structure_->destroy().get());

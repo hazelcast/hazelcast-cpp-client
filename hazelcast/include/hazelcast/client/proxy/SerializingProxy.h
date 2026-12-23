@@ -203,10 +203,13 @@ protected:
     inline boost::future<boost::optional<T>> to_object(
       boost::future<boost::optional<serialization::pimpl::data>> f)
     {
+        // The proxy of a CP data structure can be gone when the call ends
+        auto& service = serialization_service_;
         return f.then(
           boost::launch::sync,
-          [this](boost::future<boost::optional<serialization::pimpl::data>> f) {
-              return to_object<T>(f.get().get_ptr());
+          [&service](
+            boost::future<boost::optional<serialization::pimpl::data>> f) {
+              return service.template to_object<T>(f.get().get_ptr());
           });
     }
 
