@@ -1132,15 +1132,6 @@ auto_batcher::block::next()
     return id_batch_.get_base() + index * id_batch_.get_increment();
 }
 
-bool
-auto_batcher::block::usable() const
-{
-    if (invalid_since_ <= std::chrono::steady_clock::now()) {
-        return false;
-    }
-    return num_returned_.load() < id_batch_.get_batch_size();
-}
-
 auto_batcher::auto_batcher(int32_t batch_size,
                            std::chrono::milliseconds validity,
                            util::hz_thread_pool& executor,
@@ -1187,6 +1178,7 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
     // Slow path: elect a single fetcher; concurrent callers coalesce onto
     // one outstanding batch request (single-flight, no thundering herd).
     boost::shared_future<boost::shared_ptr<block>> fetch;
+    boost::shared_ptr<boost::promise<boost::shared_ptr<block>>> fetched;
     uint64_t gen;
     {
         std::lock_guard<std::mutex> g(mutex_);
@@ -1206,27 +1198,9 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
             gen = fetch_generation_;
         } else {
             gen = ++fetch_generation_;
-            int32_t size = batch_size_;
-            std::chrono::milliseconds validity = validity_;
-            id_batch_supplier supplier = supplier_;
-            // The winner fetches (and retries) on the user executor, so the
-            // caller thread and IO threads are never blocked. The blocking
-            // for(;;) mirrors Java's AutoBatcher loop.
-            fetch_in_progress_ =
-              boost::async(
-                executor_,
-                [this, size, validity, supplier]() -> boost::shared_ptr<block> {
-                    for (;;) {
-                        id_batch batch = supplier(size).get();
-                        auto nb =
-                          boost::make_shared<block>(std::move(batch), validity);
-                        if (nb->usable()) {
-                            block_.store(nb);
-                            return nb;
-                        }
-                    }
-                })
-                .share();
+            fetched =
+              boost::make_shared<boost::promise<boost::shared_ptr<block>>>();
+            fetch_in_progress_ = fetched->get_future().share();
         }
         fetch = fetch_in_progress_;
     }
@@ -1265,6 +1239,35 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
           boost::asio::post(executor_.get_executor(),
                             [this, p]() { try_get_id(p); });
       });
+
+    if (fetched) {
+        fetch_batch(fetched);
+    }
+}
+
+void
+auto_batcher::fetch_batch(
+  const boost::shared_ptr<boost::promise<boost::shared_ptr<block>>>& fetched)
+{
+    // Never wait here: the response needs a thread of the user executor, and
+    // all of them could be waiting.
+    try {
+        supplier_(batch_size_)
+          .then(boost::launch::sync,
+                [this, fetched](boost::future<id_batch> f) {
+                    boost::shared_ptr<block> nb;
+                    try {
+                        nb = boost::make_shared<block>(f.get(), validity_);
+                    } catch (...) {
+                        fetched->set_exception(boost::current_exception());
+                        return;
+                    }
+                    block_.store(nb);
+                    fetched->set_value(nb);
+                });
+    } catch (...) {
+        fetched->set_exception(boost::current_exception());
+    }
 }
 
 } // namespace impl

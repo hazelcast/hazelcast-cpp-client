@@ -48,9 +48,7 @@ namespace impl {
  *  - lock-free fast path while the current batch has IDs;
  *  - single-flight batch fetch: concurrent callers that hit an exhausted
  *    batch coalesce onto one outstanding request (no thundering herd);
- *  - the remote caller thread that fetches the batch range and its retry loop
- *    run on the user executor, so the caller thread and IO threads are
- *    never blocked;
+ *  - no thread waits for the batch: a continuation of the request installs it;
  *  - Always returns a valid id (different from INT64_MIN)
  *
  * The batch supplier is injected, mirroring Java's IdBatchSupplier "separate
@@ -85,13 +83,6 @@ private:
          */
         int64_t next();
 
-        /**
-         * Non-consuming check: true if the block is not expired and still has
-         * at least one unreturned ID. Used by the fetch loop to decide
-         * whether a freshly fetched batch is worth installing.
-         */
-        bool usable() const;
-
     private:
         id_batch id_batch_;
         std::chrono::steady_clock::time_point invalid_since_;
@@ -110,6 +101,11 @@ private:
      * the executor thread's stack under contention (issue #1491).
      */
     void try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p);
+
+    /// Requests a batch, installs it when it arrives and completes the promise.
+    void fetch_batch(
+      const boost::shared_ptr<boost::promise<boost::shared_ptr<block>>>&
+        fetched);
 
     const int32_t batch_size_;
     const std::chrono::milliseconds validity_;

@@ -2633,6 +2633,64 @@ TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
     }
 }
 
+// The response of a batch request needs a thread of the user executor.
+TEST(AutoBatcherTest, fetch_should_leave_the_only_user_thread_to_the_response)
+{
+    util::hz_thread_pool pool(1);
+    boost::promise<impl::id_batch> response;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(600000), pool, [&response](int32_t) {
+          return response.get_future();
+      });
+
+    auto id = batcher.new_id();
+    std::atomic<bool> responded{ false };
+    auto respond = [&response, &responded]() {
+        if (!responded.exchange(true)) {
+            response.set_value(impl::id_batch(5, 1, 3));
+        }
+    };
+    pool.submit(respond);
+    auto status = id.wait_for(boost::chrono::seconds(60));
+    // Releases the thread if it waits for the response
+    respond();
+    pool.close();
+
+    ASSERT_EQ(boost::future_status::ready, status);
+    ASSERT_EQ(5, id.get());
+}
+
+TEST(AutoBatcherTest, waiting_callers_should_share_a_fetch_and_its_failure)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<int> calls{ 0 };
+    boost::promise<impl::id_batch> failure;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(600000), pool, [&](int32_t size) {
+          return ++calls == 1
+                   ? failure.get_future()
+                   : boost::make_ready_future(impl::id_batch(5, 1, size));
+      });
+
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+    failure.set_exception(std::runtime_error("expected"));
+
+    ASSERT_EQ(boost::future_status::ready,
+              first.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              second.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(first.get(), std::runtime_error);
+    ASSERT_THROW(second.get(), std::runtime_error);
+    ASSERT_EQ(1, calls);
+
+    auto third = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              third.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(5, third.get());
+    ASSERT_EQ(2, calls);
+}
+
 TEST(FlakeIdBatchTest, getters)
 {
     impl::id_batch b(5, 7, 9);
