@@ -776,6 +776,18 @@ ClientInvocationServiceImpl::shutdown()
     if (response_handler_) {
         response_handler_->shutdown();
     }
+
+    // The connections are closed and the response threads have ended. What is
+    // still registered, such as a call that waits for the ack of a backup,
+    // would get no response any more.
+    std::vector<std::shared_ptr<ClientInvocation>> left;
+    invocations_.cvisit_all(
+      [&](const auto& entry) { left.push_back(entry.second); });
+    for (auto& invocation : left) {
+        invocation->notify_exception_with_owned_permission(
+          std::make_exception_ptr(exception::hazelcast_client_not_active(
+            "ClientInvocationServiceImpl::shutdown", "Client is shut down")));
+    }
 }
 
 std::chrono::milliseconds

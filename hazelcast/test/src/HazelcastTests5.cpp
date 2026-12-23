@@ -4343,6 +4343,33 @@ TEST_F(
     client.shutdown().get();
 }
 
+TEST_F(client_invocation_test, shutdown_fails_a_call_that_waits_for_a_backup)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    // The member does not answer, since nothing is offered to the queue
+    auto request = protocol::codec::queue_take_encode("never-offered-to");
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "queue", 0);
+    auto result = invocation->invoke();
+
+    // The response of the primary. A response has its number of backups where a
+    // request has the partition id. The ack of the backup never arrives.
+    auto response = std::make_shared<protocol::ClientMessage>(
+      protocol::codec::client_ping_encode());
+    response->set_correlation_id(
+      invocation->get_client_message()->get_correlation_id());
+    response->set_partition_id(1);
+    ASSERT_EQ(1, response->get_number_of_backups());
+    invocation->notify(response);
+    ASSERT_FALSE(result.is_ready());
+
+    client.shutdown().get();
+
+    ASSERT_TRUE(result.is_ready());
+    ASSERT_THROW(result.get(), exception::hazelcast_client_not_active);
+}
+
 } // namespace test
 } // namespace client
 } // namespace hazelcast
