@@ -338,8 +338,8 @@ protected:
         std::shared_ptr<connect_attempt> attempt;
         Handler handler;
 
-        // Callable only with what the handler takes, which is how boost::asio
-        // tells handlers apart.
+        // Callable only with what the handler takes: boost::asio::async_connect
+        // tests whether its last argument can be called as a connect condition.
         template<typename... Args>
         auto operator()(Args&&... args)
           -> decltype(handler(std::forward<Args>(args)...))
