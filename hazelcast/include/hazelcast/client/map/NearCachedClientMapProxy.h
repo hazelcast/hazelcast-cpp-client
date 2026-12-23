@@ -152,7 +152,13 @@ protected:
                   boost::launch::sync,
                   [=](boost::future<boost::optional<serialization::pimpl::data>>
                         f) {
-                      auto data = f.get();
+                      boost::optional<serialization::pimpl::data> data;
+                      try {
+                          data = f.get();
+                      } catch (...) {
+                          reset_to_unmarked_state(key);
+                          throw;
+                      }
                       auto cachedValue =
                         data
                           ? std::make_shared<serialization::pimpl::data>(*data)
@@ -163,7 +169,9 @@ protected:
             }
             return future;
         } catch (exception::iexception&) {
-            reset_to_unmarked_state(key);
+            if (marked) {
+                reset_to_unmarked_state(key);
+            }
             throw;
         }
     }
@@ -384,9 +392,10 @@ protected:
         try {
             return imap::get_all_internal(partition_id, remaining_keys)
               .then(boost::launch::sync, [=](boost::future<EntryVector> f) {
-                  EntryVector all_entries(result);
+                  EntryVector all_entries;
                   std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
                   try {
+                      all_entries = result;
                       for (auto& entry : f.get()) {
                           // As in get_internal: without the mark an
                           // invalidation could go unnoticed
