@@ -292,15 +292,16 @@ to_optional_string(boost::future<int> f)
 TEST(OptionalFutureTest, an_empty_optional_is_a_value)
 {
     for (int i : { 0, 1 }) {
+        auto expected = boost::make_optional(i != 0, std::to_string(i));
         auto ready = to_optional_string(boost::make_ready_future(i));
-        ASSERT_EQ(i != 0, ready.get().has_value());
+        ASSERT_EQ(expected, ready.get());
 
         boost::promise<int> promise;
         auto shared = to_optional_string(promise.get_future()).share();
         ASSERT_FALSE(shared.is_ready());
         promise.set_value(i);
         ASSERT_TRUE(shared.is_ready());
-        ASSERT_EQ(i != 0, shared.get().has_value());
+        ASSERT_EQ(expected, shared.get());
     }
 }
 
