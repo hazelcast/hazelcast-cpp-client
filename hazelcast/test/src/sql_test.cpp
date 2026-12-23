@@ -1083,6 +1083,48 @@ TEST_F(SqlTest, sql_result_public_apis_should_throw_after_close)
     EXPECT_THROW_FN(execution_2(), sql::hazelcast_sql_exception, handler);
 }
 
+TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    std::shared_ptr<sql::sql_result> result;
+    std::shared_ptr<sql::sql_result> open_result;
+    std::shared_ptr<sql::sql_page> page;
+
+    {
+        auto short_lived = new_client(get_config()).get();
+        auto& service = short_lived.get_sql();
+
+        result =
+          service.execute("SELECT * FROM TABLE(generate_stream(100))").get();
+        open_result =
+          service.execute("SELECT * FROM TABLE(generate_stream(100))").get();
+        page = service.execute("SELECT CAST('foo' AS OBJECT), 'bar'")
+                 .get()
+                 ->iterator()
+                 .next()
+                 .get();
+    }
+    // the client is destroyed at this point
+
+    auto& row = page->rows().at(0);
+    EXPECT_THROW(row.get_object<std::string>(0),
+                 exception::hazelcast_client_not_active);
+    EXPECT_EQ("bar", row.get_object<std::string>(1).value());
+
+    auto it = result->iterator();
+    // the first page came with the result
+    EXPECT_NO_THROW(it.next().get());
+    EXPECT_THROW(it.next().get(), sql::hazelcast_sql_exception);
+
+    EXPECT_NO_THROW(result->close().get());
+
+    // the destructor closes the result
+    open_result.reset();
+}
+
 TEST_F(SqlTest, statement_with_params)
 {
     // `SELECT` query without FROM clause is not supported before 5,0,0

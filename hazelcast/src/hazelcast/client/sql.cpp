@@ -105,10 +105,14 @@ sql_service::execute(const sql_statement& statement)
     std::weak_ptr<std::atomic<int32_t>> statement_par_arg_index_weak_ptr =
       statement_par_arg_index_ptr;
 
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client =
+      client_context_.get_hazelcast_client_implementation();
+
     auto sql_query = statement.sql();
     return invocation->invoke().then(
       boost::launch::sync,
       [this,
+       client,
        query_conn,
        qid,
        cursor_buffer_size,
@@ -121,6 +125,7 @@ sql_service::execute(const sql_statement& statement)
               return handle_execute_response(sql_query,
                                              arg_index,
                                              response,
+                                             client,
                                              query_conn,
                                              qid,
                                              cursor_buffer_size,
@@ -241,6 +246,7 @@ sql_service::handle_execute_response(
   const std::string& sql_query,
   const int32_t original_partition_argument_index,
   protocol::ClientMessage& msg,
+  std::weak_ptr<client::impl::hazelcast_client_instance_impl> client,
   std::shared_ptr<connection::Connection> connection,
   impl::query_id id,
   int32_t cursor_buffer_size,
@@ -271,7 +277,8 @@ sql_service::handle_execute_response(
     }
 
     return std::shared_ptr<sql_result>(
-      new sql_result(&client_context_,
+      new sql_result(std::move(client),
+                     &client_context_,
                      this,
                      std::move(connection),
                      id,
@@ -737,16 +744,22 @@ query_utils::member_of_same_larger_version_group(
 
 } // namespace impl
 
-sql_result::sql_result(spi::ClientContext* client_context,
-                       sql_service* service,
-                       std::shared_ptr<connection::Connection> connection,
-                       impl::query_id id,
-                       int64_t update_count,
-                       std::shared_ptr<sql_row_metadata> row_metadata,
-                       std::shared_ptr<sql_page> first_page,
-                       int32_t cursor_buffer_size)
-  : client_context_(client_context)
+sql_result::sql_result(
+  std::weak_ptr<client::impl::hazelcast_client_instance_impl> client,
+  spi::ClientContext* client_context,
+  sql_service* service,
+  std::shared_ptr<connection::Connection> connection,
+  impl::query_id id,
+  int64_t update_count,
+  std::shared_ptr<sql_row_metadata> row_metadata,
+  std::shared_ptr<sql_page> first_page,
+  int32_t cursor_buffer_size)
+  : client_(std::move(client))
+  , client_context_(client_context)
   , service_(service)
+  , serialization_service_(&client_context->get_serialization_service())
+  , connection_manager_(
+      client_context->get_connection_manager().shared_from_this())
   , connection_(std::move(connection))
   , query_id_(id)
   , update_count_(update_count)
@@ -759,8 +772,7 @@ sql_result::sql_result(spi::ClientContext* client_context,
     if (row_metadata_) {
         assert(first_page_);
         first_page_->row_metadata(row_metadata_);
-        first_page_->serialization_service(
-          &client_context_->get_serialization_service());
+        first_page_->serialization_service(serialization_service_, client_);
         update_count_ = -1;
     } else {
         closed_ = true;
@@ -831,7 +843,7 @@ sql_result::check_closed() const
           std::make_exception_ptr(exception::query(
             static_cast<int32_t>(impl::sql_error_code::CANCELLED_BY_USER),
             "Query was cancelled by the user")),
-          service_->client_id());
+          connection_manager_->get_client_uuid());
     }
 }
 
@@ -916,6 +928,12 @@ sql_result::close()
         first_page_.reset();
     };
 
+    if (client_.expired()) {
+        // the member closed the query when the client disconnected
+        release_resources();
+        return boost::make_ready_future();
+    }
+
     try {
         auto f = service_->close(connection_, query_id_);
 
@@ -938,6 +956,19 @@ sql_result::fetch_page()
     std::lock_guard<std::mutex> guard{ mtx_ };
 
     check_closed();
+
+    if (client_.expired()) {
+        return boost::make_exceptional_future<std::shared_ptr<sql_page>>(
+          hazelcast_sql_exception(
+            "sql_result::fetch_page",
+            connection_manager_->get_client_uuid(),
+            static_cast<int32_t>(impl::sql_error_code::GENERIC),
+            std::string("The client is destroyed"),
+            boost::none,
+            std::make_exception_ptr(exception::hazelcast_client_not_active(
+              "sql_result::fetch_page", "The client is destroyed"))));
+    }
+
     return service_->fetch_page(query_id_, cursor_buffer_size_, connection_);
 }
 
@@ -958,12 +989,14 @@ sql_result::~sql_result()
         close().get();
     } catch (...) {
         // ignore
-        HZ_LOG(client_context_->get_logger(),
-               info,
-               (boost::format("[sql_result::~sql_result()] Exception while "
-                              "closing the query result. Query id: %1%") %
-                query_id_)
-                 .str());
+        if (!client_.expired()) {
+            HZ_LOG(client_context_->get_logger(),
+                   info,
+                   (boost::format("[sql_result::~sql_result()] Exception while "
+                                  "closing the query result. Query id: %1%") %
+                    query_id_)
+                     .str());
+        }
     }
 }
 
@@ -972,7 +1005,7 @@ sql_result::page_iterator::page_iterator(std::shared_ptr<sql_result> result,
   : in_progress_{ std::make_shared<std::atomic<bool>>(false) }
   , last_{ std::make_shared<std::atomic<bool>>(false) }
   , row_metadata_{ result->row_metadata_ }
-  , serialization_(&result->client_context_->get_serialization_service())
+  , serialization_(result->serialization_service_)
   , result_{ std::move(result) }
   , first_page_(std::move(first_page))
 {
@@ -986,7 +1019,7 @@ sql_result::page_iterator::next()
     if (first_page_) {
         auto page = std::move(first_page_);
 
-        page->serialization_service(serialization_);
+        page->serialization_service(serialization_, result_->client_);
         page->row_metadata(row_metadata_);
         *last_ = page->last();
 
@@ -1024,7 +1057,8 @@ sql_result::page_iterator::next()
               auto page = page_f.get();
 
               result->check_closed();
-              page->serialization_service(serialization_service);
+              page->serialization_service(serialization_service,
+                                          result->client_);
               page->row_metadata(std::move(row_metadata));
 
               auto last = last_w.lock();
@@ -1204,7 +1238,8 @@ sql_page::sql_page(std::vector<sql_column_type> column_types,
   : page_data_{ new page_data{ std::move(column_types),
                                std::move(columns),
                                std::move(row_metadata),
-                               nullptr } }
+                               nullptr,
+                               {} } }
   , last_(last)
 {
 }
@@ -1256,9 +1291,12 @@ sql_page::row_metadata(std::shared_ptr<sql_row_metadata> row_meta)
 }
 
 void
-sql_page::serialization_service(serialization::pimpl::SerializationService* ss)
+sql_page::serialization_service(
+  serialization::pimpl::SerializationService* ss,
+  std::weak_ptr<client::impl::hazelcast_client_instance_impl> client)
 {
     page_data_->serialization_service_ = ss;
+    page_data_->client_ = std::move(client);
 }
 
 sql_row_metadata::sql_row_metadata(std::vector<sql_column_metadata> columns)

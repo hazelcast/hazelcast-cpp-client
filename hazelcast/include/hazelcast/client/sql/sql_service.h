@@ -172,6 +172,7 @@ private:
       const std::string& sql_query,
       const int32_t original_partition_argument_index,
       protocol::ClientMessage& msg,
+      std::weak_ptr<client::impl::hazelcast_client_instance_impl> client,
       std::shared_ptr<connection::Connection> connection,
       impl::query_id id,
       int32_t cursor_buffer_size,
