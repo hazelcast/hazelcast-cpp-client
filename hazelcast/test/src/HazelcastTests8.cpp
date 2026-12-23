@@ -1865,7 +1865,7 @@ IssueTest::IssueTest()
           } else {
               // The received event should be the addition of key value: 2, 20
               ASSERT_EQ(20, event.get_value().get<int>().value());
-              this->latch2_.count_down();
+              this->latch2_.try_count_down();
           }
       })
       .on_updated([this](entry_event&& event) {
@@ -1928,11 +1928,16 @@ TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
     ASSERT_TRUE(server.shutdown());
     HazelcastServer server2(default_server_factory());
 
-    // Put a 2nd entry to the map
-    (void)map->put(2, 20).get();
-
-    // Verify that the 2nd entry is received by the listener
-    ASSERT_OPEN_EVENTUALLY(latch2_);
+    // Verify that the listener receives a 2nd entry. The client registers it
+    // again after it has connected, and an entry that is put earlier sends no
+    // event, so put it until the event comes.
+    auto received = boost::cv_status::timeout;
+    for (int i = 0; i < 1200 && received == boost::cv_status::timeout; ++i) {
+        map->delete_entry(2).get();
+        map->put(2, 20).get();
+        received = latch2_.wait_for(boost::chrono::milliseconds(100));
+    }
+    ASSERT_EQ(boost::cv_status::no_timeout, received);
 
     // Shut down the server
     ASSERT_TRUE(server2.shutdown());
