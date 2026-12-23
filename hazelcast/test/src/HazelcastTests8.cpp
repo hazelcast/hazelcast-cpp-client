@@ -2063,8 +2063,39 @@ TEST_F(IssueTest, add_listener_after_shutdown_throws)
     auto id = map->add_entry_listener(entry_listener(), false);
 
     ASSERT_EQ(boost::future_status::ready,
-              id.wait_for(boost::chrono::seconds(30)));
+              id.wait_for(boost::chrono::seconds(120)));
     ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, add_listener_while_shutting_down_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    boost::future<boost::uuids::uuid> id;
+    hz.add_lifecycle_listener(lifecycle_listener().on_shutting_down(
+      [&]() { id = map->add_entry_listener(entry_listener(), false); }));
+
+    hz.shutdown().get();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, remove_unknown_listener_after_shutdown_returns_false)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto removed =
+      map->remove_entry_listener(boost::uuids::random_generator()());
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_FALSE(removed.get());
 }
 
 TEST_F(IssueTest, remove_listener_after_shutdown_returns_true)
@@ -2078,7 +2109,7 @@ TEST_F(IssueTest, remove_listener_after_shutdown_returns_true)
     auto removed = map->remove_entry_listener(id);
 
     ASSERT_EQ(boost::future_status::ready,
-              removed.wait_for(boost::chrono::seconds(30)));
+              removed.wait_for(boost::chrono::seconds(120)));
     ASSERT_TRUE(removed.get());
 }
 

@@ -88,7 +88,8 @@ flowchart TD
   [`listener_service_impl`](../../hazelcast/include/hazelcast/client/spi/impl/listener/listener_service_impl.h)
   adds and removes listeners through `submit()`. Adding one throws
   `hazelcast_client_not_active` as soon as the shutdown starts. Java still accepts one until its
-  executor closes.
+  executor closes. The client's own backup listener follows the same rule, so creating a client
+  fails with this error if the client shuts down while it starts.
 - **ID batches.**
   [`auto_batcher`](../../hazelcast/include/hazelcast/client/impl/auto_batcher.h) retries
   through `submit()`.

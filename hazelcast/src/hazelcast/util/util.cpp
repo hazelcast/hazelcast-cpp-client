@@ -1251,12 +1251,9 @@ hz_thread_pool::hz_thread_pool(size_t num_threads)
 
 hz_thread_pool::~hz_thread_pool()
 {
-    {
-        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
-        closed_ = true;
-    }
     // Running work, and queued work while it is dropped, may still use the
     // members. End both before the members go away.
+    closed_ = true;
     pool_->stop();
     pool_->join();
     pool_.reset();
