@@ -49,14 +49,17 @@ protected:
 
     /**
      * Sends the request to the member on which the transaction was started.
-     * The other members do not know the transaction.
+     * The other members do not know the transaction. Hides the function of the
+     * base class, which lets the load balancer choose the member.
      */
+    boost::future<protocol::ClientMessage> invoke(
+      protocol::ClientMessage& request);
+
+    /// Like invoke, and decodes the response
     template<typename T>
     boost::future<T> invoke_and_get_future(protocol::ClientMessage& request)
     {
-        return decode_response(
-          invoke_on_connection(request, context_.get_connection()),
-          static_cast<T*>(nullptr));
+        return decode_response(invoke(request), static_cast<T*>(nullptr));
     }
 
     const std::string service_name_;

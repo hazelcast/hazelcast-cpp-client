@@ -3369,6 +3369,26 @@ TEST_F(ClientTxnTest, testTxnRollbackOnServerCrash)
     ASSERT_EQ(0, q->size().get());
 }
 
+TEST_F(ClientTxnTest, an_operation_fails_when_the_connection_is_lost)
+{
+    auto connections = [this]() {
+        return spi::ClientContext(*client_)
+          .get_connection_manager()
+          .get_active_connections()
+          .size();
+    };
+    ASSERT_EQ_EVENTUALLY(2U, connections());
+    auto context = client_->new_transaction_context();
+    context.begin_transaction().get();
+    auto queue = context.get_queue(random_string());
+
+    server_->shutdown();
+    ASSERT_EQ_EVENTUALLY(1U, connections());
+
+    // Not sent to the other member, which would not know the transaction
+    ASSERT_THROW(queue->offer(1).get(), exception::io);
+}
+
 TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
 {
     client_config clientConfig = get_config();
@@ -3487,18 +3507,47 @@ TEST_F(ClientTxnOnTwoMembersTest, every_structure_takes_part_in_a_transaction)
         ASSERT_TRUE(context.get_set("txn-set")->add(i).get());
         ASSERT_TRUE(context.get_list("txn-list")->add(i).get());
 
-        auto queue = context.get_queue("txn-queue");
-        ASSERT_TRUE(queue->offer(i).get());
-        ASSERT_EQ(i, queue->poll<int>().get().value());
+        ASSERT_TRUE(context.get_queue("txn-queue")->offer(i).get());
+        auto polled_queue = context.get_queue("txn-polled-queue");
+        ASSERT_TRUE(polled_queue->offer(i).get());
+        ASSERT_EQ(i, polled_queue->poll<int>().get().value());
 
         context.commit_transaction().get();
     }
 
-    ASSERT_EQ(transactions, client_.get_map("txn-map").get()->size().get());
-    ASSERT_EQ(transactions,
-              client_.get_multi_map("txn-multi-map").get()->size().get());
-    ASSERT_EQ(transactions, client_.get_set("txn-set").get()->size().get());
-    ASSERT_EQ(transactions, client_.get_list("txn-list").get()->size().get());
+    auto map = client_.get_map("txn-map").get();
+    auto multi_map = client_.get_multi_map("txn-multi-map").get();
+    auto set = client_.get_set("txn-set").get();
+    auto list = client_.get_list("txn-list").get();
+    auto queue = client_.get_queue("txn-queue").get();
+    for (int i = 0; i < transactions; ++i) {
+        ASSERT_EQ(i, (map->get<int, int>(i).get().value()));
+        ASSERT_EQ((std::vector<int>{ i }), (multi_map->get<int, int>(i).get()));
+        ASSERT_TRUE(set->contains(i).get());
+        ASSERT_EQ(i, list->get<int>(i).get().value());
+        ASSERT_EQ(i, queue->poll<int>().get().value());
+    }
+    ASSERT_TRUE(queue->is_empty().get());
+}
+
+// These two do not decode a response, so they have a way of their own
+TEST_F(ClientTxnOnTwoMembersTest, map_set_and_delete_entry_take_part)
+{
+    auto map = client_.get_map("txn-map").get();
+    map->put<int, int>(0, 0).get();
+    map->put<int, int>(1, 1).get();
+
+    for (int i = 0; i < 2; ++i) {
+        auto context = client_.new_transaction_context();
+        context.begin_transaction().get();
+        auto txn_map = context.get_map("txn-map");
+        txn_map->set<int, int>(i + 10, i).get();
+        txn_map->delete_entry<int>(i).get();
+        context.commit_transaction().get();
+
+        ASSERT_EQ(i, (map->get<int, int>(i + 10).get().value()));
+        ASSERT_FALSE((map->contains_key<int>(i).get()));
+    }
 }
 
 TEST_F(ClientTxnOnTwoMembersTest, a_rollback_undoes_the_changes)
