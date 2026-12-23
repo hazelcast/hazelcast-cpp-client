@@ -32,6 +32,8 @@ public:
 
     explicit hz_thread_pool(size_t num_threads);
 
+    ~hz_thread_pool();
+
     void close();
 
     bool closed();

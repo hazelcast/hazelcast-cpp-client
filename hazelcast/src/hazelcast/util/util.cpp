@@ -1249,6 +1249,13 @@ hz_thread_pool::hz_thread_pool(size_t num_threads)
 {
 }
 
+hz_thread_pool::~hz_thread_pool()
+{
+    // running work may still use the members, so end it before they go away
+    pool_->stop();
+    pool_->join();
+}
+
 void
 hz_thread_pool::close()
 {

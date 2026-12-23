@@ -2544,7 +2544,7 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     return ids;
 }
 
-TEST(HzThreadPoolTest, submit_after_close_runs_the_work)
+TEST(HzThreadPoolTest, submit_on_a_closed_pool_runs_the_work)
 {
     util::hz_thread_pool pool(1);
     pool.close();
@@ -2631,6 +2631,24 @@ TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
     }
 
     ASSERT_TRUE(finished);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_is_destroyed)
+{
+    constexpr int ROUNDS = 2000;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        boost::latch started(1);
+        util::hz_thread_pool pool(1);
+        pool.submit([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit([]() {});
+            }
+        });
+        started.wait();
+    }
 }
 
 // With one ID per batch some callers lose the race for it and must retry. The
