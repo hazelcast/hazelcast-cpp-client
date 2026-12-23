@@ -3,6 +3,7 @@
 #include <limits>
 #include <future>
 #include <set>
+#include <thread>
 #include <boost/algorithm/string.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
@@ -2579,8 +2580,53 @@ TEST_F(query_utils_test, members_that_differ_in_the_minor_are_two_groups)
     // the newer one of two groups of the same size
     EXPECT_EQ((std::set<boost::uuids::uuid>{ c.get_uuid() }),
               chosen_from({ b, c }));
-    EXPECT_THROW(chosen_from({ a, c, member_with({ 5, 8, 0 }) }),
-                 exception::runtime);
+}
+
+TEST_F(query_utils_test, the_newer_group_and_lite_members_in_any_order)
+{
+    auto a = member_with({ 5, 7, 0 });
+    auto b = member_with({ 5, 7, 1 });
+    auto lite = member_with({ 5, 7, 0 }, true);
+
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid(), b.get_uuid() }),
+              chosen_from({ lite, a, b }));
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid() }),
+              chosen_from({ a, member_with({ 5, 6, 9 }) }));
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid() }),
+              chosen_from({ member_with({ 4, 7, 0 }), a }));
+    EXPECT_FALSE(
+      sql::impl::query_utils::member_of_same_larger_version_group({ lite }));
+}
+
+TEST_F(query_utils_test, three_minor_versions_are_an_error_that_names_them)
+{
+    try {
+        chosen_from({ member_with({ 5, 6, 3 }),
+                      member_with({ 5, 7, 0 }),
+                      member_with({ 5, 8, 1 }) });
+        FAIL() << "should have thrown";
+    } catch (const exception::runtime& e) {
+        EXPECT_EQ(
+          "More than 2 distinct member versions found: 5.6.3, 5.7.0, 5.8.1",
+          e.get_message());
+    }
+}
+
+TEST_F(query_utils_test, new_threads_do_not_all_choose_the_same_member)
+{
+    const std::vector<member> members{ member_with({ 5, 7, 0 }),
+                                       member_with({ 5, 7, 0 }),
+                                       member_with({ 5, 7, 0 }) };
+    std::set<boost::uuids::uuid> chosen;
+    for (int i = 0; i < 100; ++i) {
+        std::thread([&] {
+            chosen.insert(
+              sql::impl::query_utils::member_of_same_larger_version_group(
+                members)
+                ->get_uuid());
+        }).join();
+    }
+    EXPECT_LT(1U, chosen.size());
 }
 
 } // namespace test
