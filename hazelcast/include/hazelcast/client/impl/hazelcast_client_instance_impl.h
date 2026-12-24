@@ -32,6 +32,7 @@
 #include "hazelcast/cp/cp_impl.h"
 #include "hazelcast/client/sql/sql_service.h"
 #include "hazelcast/client/serialization/pimpl/compact/compact.h"
+#include "hazelcast/util/lifetime_guard.h"
 
 namespace hazelcast {
 class logger;
@@ -217,6 +218,9 @@ private:
     client_config client_config_;
     client_properties client_properties_;
     spi::ClientContext client_context_;
+    /// Closed by the shutdown, for the threads that it does not wait for
+    std::shared_ptr<util::lifetime_guard> lifetime_guard_ =
+      std::make_shared<util::lifetime_guard>();
     serialization::pimpl::default_schema_service schema_service_;
     serialization::pimpl::SerializationService serialization_service_;
     std::shared_ptr<connection::ClientConnectionManagerImpl>
