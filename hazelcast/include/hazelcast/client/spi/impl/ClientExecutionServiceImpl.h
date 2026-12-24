@@ -88,6 +88,8 @@ public:
     util::hz_thread_pool& get_user_executor();
     util::hz_thread_pool& get_schema_replication_executor();
 
+    bool running_in_this_thread() const;
+
 private:
     std::unique_ptr<util::hz_thread_pool> internal_executor_;
     std::unique_ptr<util::hz_thread_pool> user_executor_;

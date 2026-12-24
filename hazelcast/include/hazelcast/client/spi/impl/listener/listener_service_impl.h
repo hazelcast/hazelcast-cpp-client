@@ -69,6 +69,8 @@ public:
 
     boost::future<bool> deregister_listener(boost::uuids::uuid registration_id);
 
+    bool running_in_this_thread() const;
+
     void handle_client_message(
       std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
       const std::shared_ptr<protocol::ClientMessage>& event_message);

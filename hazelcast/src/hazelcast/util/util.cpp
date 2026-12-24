@@ -1280,6 +1280,12 @@ hz_thread_pool::get_executor() const
 {
     return pool_->get_executor();
 }
+
+bool
+hz_thread_pool::running_in_this_thread() const
+{
+    return pool_->get_executor().running_in_this_thread();
+}
 } // namespace util
 } // namespace hazelcast
 
