@@ -56,6 +56,8 @@
 #include <hazelcast/client/serialization_config.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/sequence/CallIdSequence.h>
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
@@ -2063,6 +2065,26 @@ protected:
 
     void release_the_user_threads() { release_->count_down(); }
 
+    int64_t last_call_id()
+    {
+        return spi::ClientContext(client_)
+          .get_call_id_sequence()
+          ->get_last_call_id();
+    }
+
+    /**
+     * Waits until the member has answered the calls after the given one. A
+     * destroy() that follows could overtake them at the member otherwise.
+     */
+    void wait_for_the_answers_since(int64_t call_id)
+    {
+        spi::ClientContext context(client_);
+        auto& service = context.get_invocation_service();
+        for (auto last = last_call_id(); call_id < last; ++call_id) {
+            ASSERT_TRUE_EVENTUALLY(!service.get_invocation(call_id + 1));
+        }
+    }
+
     template<typename T>
     static void expect_a_result(boost::future<T>& f)
     {
@@ -2083,8 +2105,10 @@ TEST_F(destroyed_object_test, stays_while_its_calls_use_it)
     auto generator = client_.get_flake_id_generator("generator").get();
     keep_the_user_threads_busy();
 
+    auto before = last_call_id();
     auto value = counter->get();
     auto sum = counter->add_and_get(1);
+    wait_for_the_answers_since(before);
     auto id = generator->new_id();
     auto counter_destroyed = counter->destroy();
     auto generator_destroyed = generator->destroy();
@@ -2122,14 +2146,16 @@ TEST_F(destroyed_object_test, is_not_needed_to_deserialize_a_result)
     boost::future<rb::read_result_set> items;
     {
         auto map = client_.get_map("map").get();
+        auto queue = client_.get_queue("queue").get();
+        auto ringbuffer = client_.get_ringbuffer("ringbuffer").get();
+        auto before = last_call_id();
         value = map->get<int, std::string>(1);
         values = map->values<std::string>();
-        destroyed.push_back(map->destroy());
-        auto queue = client_.get_queue("queue").get();
         element = queue->poll<std::string>();
-        destroyed.push_back(queue->destroy());
-        auto ringbuffer = client_.get_ringbuffer("ringbuffer").get();
         items = ringbuffer->read_many(0, 1, 1);
+        wait_for_the_answers_since(before);
+        destroyed.push_back(map->destroy());
+        destroyed.push_back(queue->destroy());
         destroyed.push_back(ringbuffer->destroy());
     }
     release_the_user_threads();
@@ -2146,7 +2172,9 @@ TEST_F(destroyed_object_test, replicated_map_puts_a_value_into_its_near_cache)
     map->put<int, std::string>(1, "value").get();
     keep_the_user_threads_busy();
 
+    auto before = last_call_id();
     auto value = map->get<int, std::string>(1);
+    wait_for_the_answers_since(before);
     auto destroyed = map->destroy();
     std::weak_ptr<replicated_map> weak_map = map;
     map.reset();
@@ -2170,9 +2198,11 @@ TEST_F(destroyed_object_test, is_not_needed_to_read_a_page)
     auto for_entries = map->new_paging_predicate<int, std::string>(3);
     keep_the_user_threads_busy();
 
+    auto before = last_call_id();
     auto keys = map->key_set(for_keys);
     auto values = map->values(for_values);
     auto entries = map->entry_set(for_entries);
+    wait_for_the_answers_since(before);
     auto destroyed = map->destroy();
     map.reset();
     release_the_user_threads();
