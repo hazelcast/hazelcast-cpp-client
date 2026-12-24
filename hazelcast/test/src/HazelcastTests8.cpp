@@ -1930,7 +1930,8 @@ TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
 
     // Verify that the listener receives a 2nd entry. The client registers it
     // again after it has connected, and an entry that is put earlier sends no
-    // event, so put it until the event comes.
+    // event, so put it until the event comes. Only a new key sends an added
+    // event, so delete it first.
     auto received = boost::cv_status::timeout;
     for (int i = 0; i < 1200 && received == boost::cv_status::timeout; ++i) {
         map->delete_entry(2).get();
