@@ -545,6 +545,7 @@ constexpr int address::ID;
 
 address::address()
   : host_("localhost")
+  , port_(0)
   , type_(IPV4)
   , scope_id_(0)
 {

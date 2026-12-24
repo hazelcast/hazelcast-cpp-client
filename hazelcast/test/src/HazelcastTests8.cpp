@@ -2631,6 +2631,36 @@ namespace hazelcast {
 namespace client {
 namespace test {
 
+TEST(MemberTest, every_constructor_should_set_the_address_and_the_uuid)
+{
+    // Not zero, so that a field that is not set shows. The uuid can show it
+    // only with Boost before 1.86, which the nightly builds use.
+    alignas(member) unsigned char memory[sizeof(member)];
+    auto fill = [&memory]() {
+        // volatile: the compiler may drop other writes before a placement new
+        volatile unsigned char* bytes = memory;
+        for (size_t i = 0; i < sizeof(memory); ++i) {
+            bytes[i] = 0xAB;
+        }
+    };
+    auto check = [&fill](member* m, int port, boost::uuids::uuid uuid) {
+        EXPECT_EQ(address("localhost", port), m->get_address());
+        EXPECT_EQ(uuid, m->get_uuid());
+        m->~member();
+        fill();
+    };
+    boost::uuids::uuid nil{};
+    boost::uuids::uuid uuid{};
+    uuid.data[0] = 1;
+    address with_port("localhost", 5701);
+
+    fill();
+    check(new (memory) member(), 0, nil);
+    check(new (memory) member(with_port), 5701, nil);
+    check(new (memory) member(uuid), 0, uuid);
+    check(new (memory) member(with_port, uuid, false, {}, {}), 5701, uuid);
+}
+
 TEST(hot_restart_test, test_membership_events)
 {
     HazelcastServerFactory server_factory(
