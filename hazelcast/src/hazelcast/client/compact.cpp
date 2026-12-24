@@ -3641,7 +3641,7 @@ default_schema_service::get(int64_t schemaId)
 
     auto invocation = spi::impl::ClientInvocation::create(
       context_, request_message, SERVICE_NAME);
-    auto message = invocation->invoke().get();
+    auto message = invocation->invoke_for_client().get();
 
     message.skip_frame();
     auto sch = message.get_nullable<schema>();
@@ -3668,7 +3668,7 @@ default_schema_service::replicate_schema_in_cluster(schema s)
         auto invocation =
           spi::impl::ClientInvocation::create(context_, message, SERVICE_NAME);
 
-        auto response = invocation->invoke().get();
+        auto response = invocation->invoke_for_client().get();
         auto replicated_member_uuids = send_schema_response_decode(response);
         auto members = context_.get_cluster().get_members();
 
@@ -3813,7 +3813,7 @@ default_schema_service::replicate_all_schemas()
     auto invocation =
       spi::impl::ClientInvocation::create(context_, message, SERVICE_NAME);
 
-    invocation->invoke_urgent().get();
+    invocation->invoke_for_client(true).get();
 }
 
 compact_stream_serializer::compact_stream_serializer(

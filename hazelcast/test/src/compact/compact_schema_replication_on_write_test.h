@@ -53,6 +53,26 @@ TEST_F(CompactSchemaReplicationOnWrite, imap_put)
     ASSERT_EQ(check_schema_on_backend(schema_child), true);
 }
 
+TEST_F(CompactSchemaReplicationOnWrite, needs_no_user_thread)
+{
+    auto writer = connect(1);
+    auto busy = keep_user_thread_busy(writer);
+
+    auto schema = get_schema<nested_type>();
+    auto replication = boost::async(boost::launch::async, [writer, schema]() {
+        spi::ClientContext(writer)
+          .get_schema_service()
+          .replicate_schema_in_cluster(schema);
+    });
+    auto status = replication.wait_for(boost::chrono::seconds(60));
+    busy.reset();
+
+    ASSERT_EQ(boost::future_status::ready, status);
+    replication.get();
+    ASSERT_TRUE(check_schema_on_backend(schema));
+    writer.shutdown().get();
+}
+
 } // namespace compact
 } // namespace test
 } // namespace client

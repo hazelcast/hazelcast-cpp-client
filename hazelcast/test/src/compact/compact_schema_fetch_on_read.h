@@ -112,6 +112,28 @@ TEST_F(CompactSchemaFetchOnRead, imap_get)
     EXPECT_EQ(a_t->nested.y, 101);
 }
 
+TEST_F(CompactSchemaFetchOnRead, needs_no_second_user_thread)
+{
+    put_record_with_rc();
+    auto reader = connect(1);
+    auto map = reader.get_map(map_name_).get();
+    // The response waits for the only user thread, which then reads the value
+    auto busy = keep_user_thread_busy(reader);
+
+    auto value = map->get<std::string, sample_compact_type>(key_);
+    busy.reset();
+
+    if (value.wait_for(boost::chrono::seconds(60)) !=
+        boost::future_status::ready) {
+        // The shutdown would wait for the blocked thread for ever, so this
+        // client is never shut down
+        new hazelcast_client(reader);
+        FAIL() << "the fetch of the schema waits for a second user thread";
+    }
+    ASSERT_EQ(100, value.get()->x);
+    reader.shutdown().get();
+}
+
 TEST_F(CompactSchemaFetchOnRead, ensure_schema_is_cached)
 {
     put_record_with_rc();

@@ -115,6 +115,17 @@ public:
 
     boost::future<protocol::ClientMessage> invoke();
 
+    /**
+     * For the calls that a thread of the client waits for itself. The future
+     * completes on the thread that handles the response, and needs no thread of
+     * the user executor: all of them can be waiting for the caller. Nothing
+     * that blocks may continue it.
+     *
+     * @param urgent sends it as invoke_urgent() does, else as invoke()
+     */
+    boost::future<protocol::ClientMessage> invoke_for_client(
+      bool urgent = false);
+
     boost::future<protocol::ClientMessage> invoke_urgent();
 
     void run();
