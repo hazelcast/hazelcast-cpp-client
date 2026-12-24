@@ -2038,8 +2038,17 @@ TEST_F(IssueTest, listener_should_be_removed_at_the_limit_of_concurrent_calls)
     auto queue = client.get_queue("never-offered-to").get();
     auto id = map->add_entry_listener(entry_listener(), false).get();
 
-    // The one call that is allowed, it does not end before the shutdown
-    auto take = queue->take<int>();
+    // The one call that is allowed, it does not end before the shutdown. A call
+    // that the client makes for itself can have the place for a moment.
+    boost::future<boost::optional<int>> take;
+    for (int i = 0; i < 6000 && !take.valid(); ++i) {
+        try {
+            take = queue->take<int>();
+        } catch (const exception::hazelcast_overload&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    ASSERT_TRUE(take.valid());
     auto removed = map->remove_entry_listener(id);
 
     ASSERT_EQ(boost::future_status::ready,
