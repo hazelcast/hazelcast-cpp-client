@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 
@@ -35,6 +36,7 @@
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/classification.hpp>
 
+#include <boost/asio/steady_timer.hpp>
 #ifdef HZ_BUILD_WITH_SSL
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/basic_resolver.hpp>
@@ -43,6 +45,8 @@
 #include <boost/system/system_error.hpp>
 #endif // HZ_BUILD_WITH_SSL
 
+#include "hazelcast/util/read_section.h"
+#include "hazelcast/util/striped_counter.h"
 #include "hazelcast/util/IOUtil.h"
 #include "hazelcast/util/AddressUtil.h"
 #include "hazelcast/util/HashUtil.h"
@@ -363,7 +367,12 @@ namespace util {
 int
 HashUtil::hash_to_index(int hash, int length)
 {
-    Preconditions::check_positive(length, "mod must be larger than 0");
+    // Not Preconditions::check_positive: its message argument would allocate a
+    // string on every call, and this runs for every keyed operation.
+    if (length <= 0) {
+        throw client::exception::illegal_argument(
+          "Preconditions::checkPositive", "mod must be larger than 0");
+    }
 
     if (hash == INT_MIN) {
         hash = 0;
@@ -393,7 +402,10 @@ namespace util {
 int64_t
 get_current_thread_id()
 {
-    return std::hash<std::thread::id>{}(std::this_thread::get_id());
+    // Asked for with every request that carries the id of its thread
+    static thread_local const int64_t id =
+      std::hash<std::thread::id>{}(std::this_thread::get_id());
+    return id;
 }
 
 void
@@ -447,12 +459,243 @@ git_date_to_hazelcast_log_date(std::string& date)
     }
 }
 
+constexpr std::size_t striped_counter::STRIPES;
+
+std::size_t
+striped_counter::stripe_of_this_thread()
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe = next_stripe.fetch_add(1) % STRIPES;
+    return stripe;
+}
+
+struct read_section::reader
+{
+    /// Odd while the thread is in a section; changes with every section
+    std::atomic<std::uint64_t> state{ 0 };
+    /// The nested sections; used by the thread only
+    int depth{ 0 };
+    std::atomic<bool> has_thread{ true };
+    reader* next{ nullptr };
+    /// No cache line is shared with another reader, nor fetched together with
+    /// the one of another reader
+    char padding[128];
+};
+
+namespace {
+/// All readers. They are never freed; a new thread takes the one of a thread
+/// which has ended.
+std::atomic<read_section::reader*> first_reader{ nullptr };
+
+read_section::reader*
+take_reader()
+{
+    for (auto* each = first_reader.load(std::memory_order_acquire); each;
+         each = each->next) {
+        bool taken = false;
+        if (!each->has_thread.load(std::memory_order_relaxed) &&
+            each->has_thread.compare_exchange_strong(
+              taken, true, std::memory_order_acquire)) {
+            return each;
+        }
+    }
+    auto* added = new read_section::reader;
+    added->next = first_reader.load(std::memory_order_relaxed);
+    // seq_cst: a thread which does not see this reader removed its object
+    // before the first section of the reader begins
+    while (!first_reader.compare_exchange_weak(
+      added->next, added, std::memory_order_seq_cst)) {
+    }
+    return added;
+}
+
+thread_local read_section::reader* reader_of_this_thread = nullptr;
+/// The thread is ending: another object of it may still read
+thread_local bool reader_returned = false;
+
+void
+return_reader()
+{
+    if (auto* reader = reader_of_this_thread) {
+        reader_of_this_thread = nullptr;
+        reader->has_thread.store(false, std::memory_order_release);
+    }
+}
+
+struct reader_return
+{
+    ~reader_return()
+    {
+        reader_returned = true;
+        return_reader();
+    }
+};
+
+BOOST_NOINLINE read_section::reader&
+new_reader_of_this_thread()
+{
+    if (!reader_returned) {
+        static thread_local reader_return at_thread_exit;
+        (void)at_thread_exit;
+    }
+    reader_of_this_thread = take_reader();
+    return *reader_of_this_thread;
+}
+} // namespace
+
+read_section::read_section()
+  : reader_(reader_of_this_thread ? *reader_of_this_thread
+                                  : new_reader_of_this_thread())
+{
+    if (reader_.depth++ == 0) {
+        // seq_cst, like the loads of the pointers that follow
+        reader_.state.exchange(reader_.state.load(std::memory_order_relaxed) +
+                                 1,
+                               std::memory_order_seq_cst);
+    }
+}
+
+read_section::~read_section()
+{
+    if (--reader_.depth == 0) {
+        reader_.state.store(reader_.state.load(std::memory_order_relaxed) + 1,
+                            std::memory_order_release);
+        if (reader_returned) {
+            // Another object of the ending thread reads: nothing returns the
+            // reader after this section
+            return_reader();
+        }
+    }
+}
+
+removed_objects::~removed_objects()
+{
+    free_all(added_);
+    free_all(waiting_);
+    free_all(unused_);
+}
+
+void
+removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
+{
+    object* freed = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        removed->next_removed_ = added_;
+        added_ = removed.release();
+
+        ++unchecked_;
+        if (has_many_objects) {
+            find_unused();
+            std::swap(freed, unused_);
+        } else {
+            if (!unused_ && unchecked_ * READERS_PER_REMOVAL >= readers_) {
+                find_unused();
+            }
+            for (int i = 0; i < FREED_PER_REMOVAL && unused_; ++i) {
+                auto* taken = unused_;
+                unused_ = taken->next_removed_;
+                taken->next_removed_ = freed;
+                freed = taken;
+            }
+        }
+    }
+    // Without the mutex: a destructor may take long
+    free_all(freed);
+}
+
+void
+removed_objects::find_unused()
+{
+    unchecked_ = 0;
+    sections_.erase(
+      std::remove_if(sections_.begin(),
+                     sections_.end(),
+                     [](const std::pair<const read_section::reader*,
+                                        std::uint64_t>& section) {
+                         return section.first->state.load(
+                                  std::memory_order_seq_cst) != section.second;
+                     }),
+      sections_.end());
+    if (!sections_.empty()) {
+        return;
+    }
+    move_all(waiting_, unused_);
+    if (find_open_sections()) {
+        std::swap(added_, waiting_);
+        if (sections_.empty()) {
+            move_all(waiting_, unused_);
+        }
+    }
+}
+
+void
+removed_objects::move_all(object*& from, object*& to)
+{
+    if (!to) {
+        std::swap(from, to);
+        return;
+    }
+    if (!from) {
+        return;
+    }
+    auto* last = from;
+    while (last->next_removed_) {
+        last = last->next_removed_;
+    }
+    last->next_removed_ = to;
+    to = from;
+    from = nullptr;
+}
+
+bool
+removed_objects::find_open_sections()
+{
+    readers_ = 0;
+    try {
+        for (auto* each = first_reader.load(std::memory_order_seq_cst); each;
+             each = each->next) {
+            ++readers_;
+            auto state = each->state.load(std::memory_order_seq_cst);
+            if (state % 2) {
+                sections_.emplace_back(each, state);
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        sections_.clear();
+        return false;
+    }
+}
+
+void
+removed_objects::free_all(object* first)
+{
+    while (first) {
+        std::unique_ptr<object> each(first);
+        first = each->next_removed_;
+    }
+}
+
 int64_t
 current_time_millis()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+int64_t
+coarse_time_millis()
+{
+#ifdef CLOCK_REALTIME_COARSE
+    timespec now;
+    if (clock_gettime(CLOCK_REALTIME_COARSE, &now) == 0) {
+        return static_cast<int64_t>(now.tv_sec) * 1000 +
+               now.tv_nsec / (1000 * 1000);
+    }
+#endif
+    return current_time_millis();
 }
 
 int64_t
@@ -1247,12 +1490,24 @@ hz_thread_pool::hz_thread_pool(size_t num_threads)
 {
 }
 
+hz_thread_pool::~hz_thread_pool()
+{
+    // Running work, and queued work while it is dropped, may still use the
+    // members. End both before the members go away.
+    closed_ = true;
+    pool_->stop();
+    pool_->join();
+    pool_.reset();
+}
+
 void
 hz_thread_pool::close()
 {
-    bool expected = false;
-    if (!closed_.compare_exchange_strong(expected, true)) {
-        return;
+    {
+        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
+        if (closed_.exchange(true)) {
+            return;
+        }
     }
     pool_->join();
 }
@@ -1266,7 +1521,36 @@ hz_thread_pool::closed()
 void
 hz_thread_pool::submit(boost::executors::work&& closure)
 {
-    boost::asio::post(*pool_, closure);
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            boost::asio::post(*pool_, closure);
+            return;
+        }
+    }
+    closure();
+}
+
+void
+hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
+                             boost::executors::work&& closure)
+{
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            auto timer =
+              std::make_shared<boost::asio::steady_timer>(*pool_, delay);
+            // the handler owns the timer: destroying a timer cancels it
+            timer->async_wait(
+              [timer, closure](boost::system::error_code ec) mutable {
+                  if (!ec) {
+                      closure();
+                  }
+              });
+            return;
+        }
+    }
+    closure();
 }
 
 bool

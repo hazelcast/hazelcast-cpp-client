@@ -53,7 +53,10 @@ protected:
                             spi::ClientContext* context);
 
 private:
-    boost::future<impl::id_batch> new_id_batch(int32_t size);
+    /// The handlers are called whether or not anybody waits for the batch
+    void fetch_batch(int32_t size,
+                     impl::auto_batcher::batch_handler on_batch,
+                     impl::auto_batcher::exception_handler on_exception);
 
     std::shared_ptr<spi::impl::ClientExecutionServiceImpl> execution_service_;
     impl::auto_batcher batcher_;

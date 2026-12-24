@@ -66,6 +66,13 @@ HAZELCAST_API int64_t
 current_time_millis();
 
 /**
+ * Like current_time_millis, but may be some milliseconds behind where the
+ * system has a clock that is cheaper to read and that much coarser.
+ */
+HAZELCAST_API int64_t
+coarse_time_millis();
+
+/**
  * @return the difference, measured in nanoseconds, between the current time and
  * midnight, January 1, 1970 UTC.
  */

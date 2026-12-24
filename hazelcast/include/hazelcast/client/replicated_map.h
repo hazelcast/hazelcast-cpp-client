@@ -28,6 +28,11 @@
 
 namespace hazelcast {
 namespace client {
+namespace test {
+// Exposed for testing only; granted access to the private event handler.
+class replicated_map_event_test;
+} // namespace test
+
 /**
  * <p>A ReplicatedMap is a map-like data structure with weak consistency
  * and values locally stored on every node of the cluster. </p>
@@ -42,6 +47,7 @@ namespace client {
 class HAZELCAST_API replicated_map : public proxy::ReplicatedMapImpl
 {
     friend class spi::ProxyManager;
+    friend class ::hazelcast::client::test::replicated_map_event_test;
 
 public:
     static constexpr const char* SERVICE_NAME = "hz:impl:replicatedMapService";
@@ -64,7 +70,10 @@ public:
                                           const V& value,
                                           std::chrono::milliseconds ttl)
     {
-        return to_object<R>(put_data(to_data(key), to_data(value), ttl));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        return invoke_change<R>(put_request(key_data, value_data, ttl),
+                                std::move(key_data));
     }
 
     /**
@@ -205,7 +214,8 @@ public:
     template<typename V>
     boost::future<std::vector<V>> values()
     {
-        return to_object_vector<V>(values_data());
+        return invoke_and_get_object_vector<V>(values_request(),
+                                               target_partition_id_);
     }
 
     /**
@@ -222,7 +232,8 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<std::pair<K, V>>> entry_set()
     {
-        return to_entry_object_vector<K, V>(entry_set_data());
+        return invoke_and_get_entry_vector<K, V>(entry_set_request(),
+                                                 target_partition_id_);
     }
 
     /**
@@ -239,7 +250,8 @@ public:
     template<typename K>
     boost::future<std::vector<K>> key_set()
     {
-        return to_object_vector<K>(key_set_data());
+        return invoke_and_get_object_vector<K>(key_set_request(),
+                                               target_partition_id_);
     }
 
     /**
@@ -272,7 +284,21 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        return to_object<V>(get_data(to_data(key)));
+        if (is_near_cached()) {
+            return get_through_near_cache<K, V>(
+              key,
+              [this](const serialization::pimpl::lookup_key& k) {
+                  return find_near_cached(k);
+              },
+              [this](const serialization::pimpl::data& key_data) {
+                  return invoke_and_fill_near_cache<V>(
+                    start_near_cache_fill(key_data),
+                    get_request(key_data),
+                    key_data);
+              });
+        }
+        auto key_data = to_data(key);
+        return invoke_and_get_object<V>(get_request(key_data), key_data);
     }
 
     /**
@@ -296,7 +322,8 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> remove(const K& key)
     {
-        return to_object<V>(remove_data(to_data(key)));
+        auto key_data = to_data(key);
+        return invoke_change<V>(remove_request(key_data), std::move(key_data));
     }
 
 private:
@@ -310,13 +337,13 @@ private:
     {
     public:
         EntryEventHandler(
-          const std::string& instance_name,
+          std::string instance_name,
           spi::impl::ClientClusterServiceImpl& cluster_service,
           serialization::pimpl::SerializationService& serialization_service,
           entry_listener&& listener,
           logger& lg)
           : HANDLER(lg)
-          , instance_name_(instance_name)
+          , instance_name_(std::move(instance_name))
           , cluster_service_(cluster_service)
           , serialization_service_(serialization_service)
           , listener_(std::move(listener))
@@ -365,9 +392,12 @@ private:
           boost::uuids::uuid uuid,
           int32_t number_of_affected_entries)
         {
-            auto member = cluster_service_.get_member(uuid);
+            auto m = cluster_service_.get_member(uuid);
+            if (!m.has_value()) {
+                m = member(uuid);
+            }
             auto mapEventType = static_cast<entry_event::type>(event_type);
-            map_event mapEvent(std::move(member).value(),
+            map_event mapEvent(std::move(m.value()),
                                mapEventType,
                                instance_name_,
                                number_of_affected_entries);
@@ -385,18 +415,18 @@ private:
         {
             typed_data eventKey, val, oldVal, mergingVal;
             if (value) {
-                val = typed_data(std::move(*value), serialization_service_);
+                val = typed_data(this->take(*value), serialization_service_);
             }
             if (old_value) {
                 oldVal =
-                  typed_data(std::move(*old_value), serialization_service_);
+                  typed_data(this->take(*old_value), serialization_service_);
             }
             if (merging_value) {
-                mergingVal =
-                  typed_data(std::move(*merging_value), serialization_service_);
+                mergingVal = typed_data(this->take(*merging_value),
+                                        serialization_service_);
             }
             if (key) {
-                eventKey = typed_data(std::move(*key), serialization_service_);
+                eventKey = typed_data(this->take(*key), serialization_service_);
             }
             auto m = cluster_service_.get_member(uuid);
             if (!m.has_value()) {
@@ -435,7 +465,7 @@ private:
         }
 
     private:
-        const std::string& instance_name_;
+        const std::string instance_name_;
         spi::impl::ClientClusterServiceImpl& cluster_service_;
         serialization::pimpl::SerializationService& serialization_service_;
         entry_listener listener_;

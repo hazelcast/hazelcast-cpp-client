@@ -43,6 +43,10 @@ public:
 
     void init() override;
 
+    bool try_fill(const serialization::pimpl::data& key) override;
+
+    bool is_removed(int partition_hash) const override;
+
 private:
     bool cas_state(const serialization::pimpl::data& key,
                    state expect,

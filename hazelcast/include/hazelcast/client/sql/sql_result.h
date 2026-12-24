@@ -98,6 +98,8 @@ public:
         bool has_next() const;
 
     private:
+        friend class sql_result;
+
         std::shared_ptr<std::atomic<bool>> in_progress_;
         std::shared_ptr<std::atomic<bool>> last_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
@@ -167,6 +169,9 @@ public:
         page_iterator_sync(page_iterator&&, std::chrono::milliseconds timeout);
         page_iterator_sync() = default;
 
+        /// The current page, for a caller that does not keep it
+        const std::shared_ptr<sql_page>& page() const;
+
         struct non_copyables
         {
             explicit non_copyables(page_iterator&&);
@@ -203,8 +208,21 @@ public:
          */
         std::chrono::milliseconds timeout() const;
 
+        /**
+         * Waits for the next page if the current page is empty.
+         *
+         * @throws exception::no_such_element if the operation is timedout.
+         * @throws hazelcast_sql_exception if the page cannot be fetched.
+         */
         friend HAZELCAST_API bool operator==(const row_iterator_sync&,
                                              const row_iterator_sync&);
+
+        /**
+         * Waits for the next page if the current page is empty.
+         *
+         * @throws exception::no_such_element if the operation is timedout.
+         * @throws hazelcast_sql_exception if the page cannot be fetched.
+         */
         friend HAZELCAST_API bool operator!=(const row_iterator_sync&,
                                              const row_iterator_sync&);
 
@@ -244,6 +262,8 @@ public:
         friend class sql_result;
         row_iterator_sync(page_iterator_sync&&);
         row_iterator_sync() = default;
+
+        void skip_empty_pages() const;
 
         mutable page_iterator_sync iterator_;
         std::size_t row_idx_;
@@ -312,8 +332,16 @@ public:
 private:
     friend class sql_service;
 
+    /** The client may be destroyed before the result. No other member that
+     * points into the client may be used when this one is closed. */
+    std::shared_ptr<util::lifetime_guard> client_guard_;
     spi::ClientContext* client_context_;
     sql_service* service_;
+    serialization::pimpl::SerializationService* serialization_service_;
+    /** Owns the io_context that connection_ uses. Declared before it, to be
+     * destroyed after it. */
+    std::shared_ptr<connection::ClientConnectionManagerImpl>
+      connection_manager_;
     std::shared_ptr<connection::Connection> connection_;
     impl::query_id query_id_;
     int64_t update_count_;
@@ -325,6 +353,11 @@ private:
     /** Whether the result is closed. When true, there is no need to send the
      * "cancel" request to the server. */
     std::atomic<bool> closed_;
+
+    /** Whether the last page arrived. The member closes the cursor when it
+     * sends it, so there is no need to send a request to close it. */
+    std::atomic<bool> last_page_received_;
+
     std::mutex mtx_;
 
     int32_t cursor_buffer_size_;
@@ -334,6 +367,7 @@ private:
      *
      * @param client_context The client context object
      * @param service The sql service to be used
+     * @param connection_manager The owner of the connection
      * @param connection The connection used for the sql query
      * @param id The query id of the sql query
      * @param update_count The update count of the sql result
@@ -343,6 +377,8 @@ private:
      */
     sql_result(spi::ClientContext* client_context,
                sql_service* service,
+               std::shared_ptr<connection::ClientConnectionManagerImpl>
+                 connection_manager,
                std::shared_ptr<connection::Connection> connection,
                impl::query_id id,
                int64_t update_count,
@@ -351,7 +387,8 @@ private:
                int32_t cursor_buffer_size);
 
 private:
-    boost::future<std::shared_ptr<sql_page>> fetch_page();
+    boost::future<std::shared_ptr<sql_page>> fetch_page(
+      const page_iterator& iterator);
 
     template<typename T>
     boost::optional<T> to_object(serialization::pimpl::data data)

@@ -14,7 +14,14 @@
  * limitations under the License.
  */
 
+#include <climits>
 #include <utility>
+
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <boost/uuid/uuid_hash.hpp>
 #include <boost/functional/hash.hpp>
@@ -50,6 +57,7 @@
 #include "hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h"
 #include "hazelcast/client/spi/impl/sequence/CallIdFactory.h"
 #include "hazelcast/client/connection/ClientConnectionManagerImpl.h"
+#include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/util/AddressHelper.h"
 #include "hazelcast/util/HashUtil.h"
 #include "hazelcast/util/concurrent/BackoffIdleStrategy.h"
@@ -104,10 +112,17 @@ ProxyManager::init()
 void
 ProxyManager::destroy()
 {
-    std::lock_guard<std::recursive_mutex> guard(lock_);
-    for (auto& p : proxies_) {
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies = proxies_;
+    }
+    for (auto& p : proxies) {
+        if (!p.second.is_ready()) {
+            // Still being created, there is nothing to shut down
+            continue;
+        }
         try {
-            auto proxy = p.second.get();
             p.second.get()->on_shutdown();
         } catch (std::exception& se) {
             auto& lg = client_.get_logger();
@@ -120,7 +135,49 @@ ProxyManager::destroy()
                          se.what()));
         }
     }
-    proxies_.clear();
+}
+
+void
+ProxyManager::clear()
+{
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies.swap(proxies_);
+        ready_proxies_.clear();
+    }
+    // Without the lock, which a creation that fails needs
+    for (auto& p : proxies) {
+        p.second.wait();
+    }
+    std::lock_guard<std::recursive_mutex> guard(lock_);
+    shut_down_proxies_.swap(proxies);
+}
+
+size_t
+ProxyManager::proxy_key_hash::operator()(const proxy_key& key) const
+{
+    std::hash<std::string> hash;
+    auto seed = hash(key.service);
+    boost::hash_combine(seed, hash(key.name));
+    return seed;
+}
+
+size_t
+ProxyManager::proxy_key_hash::operator()(
+  const DefaultObjectNamespace& key) const
+{
+    return (*this)(proxy_key{ key.get_service_name(), key.get_object_name() });
+}
+
+void
+ProxyManager::release_proxies()
+{
+    proxy_map released;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        released.swap(shut_down_proxies_);
+    }
 }
 
 boost::future<void>
@@ -142,13 +199,29 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
 {
     DefaultObjectNamespace objectNamespace(proxy.get_service_name(),
                                            proxy.get_name());
-    std::shared_ptr<ClientProxy> registeredProxy;
+    boost::shared_future<std::shared_ptr<ClientProxy>> registered_future;
     {
         std::lock_guard<std::recursive_mutex> guard(lock_);
         auto it = proxies_.find(objectNamespace);
-        registeredProxy = it == proxies_.end() ? nullptr : it->second.get();
         if (it != proxies_.end()) {
+            registered_future = it->second;
+        }
+    }
+    std::shared_ptr<ClientProxy> registeredProxy;
+    if (registered_future.valid()) {
+        // It may still be created: without the lock, which a creation that
+        // fails needs
+        registeredProxy = registered_future.get();
+
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        auto it = proxies_.find(objectNamespace);
+        if (it != proxies_.end() && it->second.has_value() &&
+            it->second.get() == registeredProxy) {
             proxies_.erase(it);
+            ready_proxies_.remove(objectNamespace);
+        } else {
+            // Another thread destroyed it meanwhile, or the client shuts down
+            registeredProxy.reset();
         }
     }
 
@@ -266,6 +339,55 @@ ClientContext::get_call_id_sequence() const
 {
     return hazelcast_client_.call_id_sequence_;
 }
+
+std::shared_ptr<util::lifetime_guard>
+ClientContext::get_lifetime_guard() const
+{
+    return hazelcast_client_.invocation_anchors_->guard_of_this_thread();
+}
+
+const std::shared_ptr<impl::invocation_anchors>&
+ClientContext::get_invocation_anchors() const
+{
+    return hazelcast_client_.invocation_anchors_;
+}
+
+namespace impl {
+constexpr std::size_t invocation_anchors::STRIPES;
+
+invocation_anchors::invocation_anchors(
+  const std::shared_ptr<ClientExecutionServiceImpl>& execution_service,
+  const std::shared_ptr<sequence::CallIdSequence>& call_id_sequence)
+{
+    for (auto& stripe : stripes_) {
+        stripe = std::make_shared<invocation_anchor>(execution_service,
+                                                     call_id_sequence);
+    }
+}
+
+const std::shared_ptr<invocation_anchor>&
+invocation_anchors::of_this_thread() const
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe = next_stripe.fetch_add(1) % STRIPES;
+    return stripes_[stripe];
+}
+
+std::shared_ptr<util::lifetime_guard>
+invocation_anchors::guard_of_this_thread() const
+{
+    const auto& anchor = of_this_thread();
+    return std::shared_ptr<util::lifetime_guard>(anchor, &anchor->guard);
+}
+
+void
+invocation_anchors::close_guards()
+{
+    for (auto& stripe : stripes_) {
+        stripe->guard.close();
+    }
+}
+} // namespace impl
 
 const protocol::ClientExceptionFactory&
 ClientContext::get_client_exception_factory() const
@@ -406,12 +528,15 @@ lifecycle_service::shutdown()
         client_context_.get_clientstatistics().shutdown();
         client_context_.get_proxy_manager().destroy();
         client_context_.get_connection_manager().shutdown();
+        client_context_.get_proxy_manager().clear();
         client_context_.get_client_cluster_service().shutdown();
         client_context_.get_invocation_service().shutdown();
         client_context_.get_client_listener_service().shutdown();
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
         client_context_.get_client_execution_service().shutdown();
+        // The threads which run what follows a call have ended
+        client_context_.get_proxy_manager().release_proxies();
         client_context_.get_serialization_service().dispose();
         shutdown_completed_latch_.count_down();
     } catch (std::exception& e) {
@@ -525,7 +650,20 @@ lifecycle_service::fire_lifecycle_event(const lifecycle_event& lifecycle_event)
     }
 
     for (auto& item : listeners_) {
-        fire_one(item.second);
+        // What a listener throws must not end what the client is doing, such
+        // as to connect or to shut down
+        try {
+            fire_one(item.second);
+        } catch (const std::exception& e) {
+            HZ_LOG(lg,
+                   warning,
+                   (boost::format("A lifecycle listener threw an exception: "
+                                  "%1%") %
+                    e.what())
+                     .str());
+        } catch (...) {
+            HZ_LOG(lg, warning, "A lifecycle listener threw an exception");
+        }
     }
 }
 
@@ -734,8 +872,19 @@ ClientInvocationServiceImpl::start_response_handler()
     auto& props = client_.get_client_properties();
     int response_thread_count =
       props.get_integer(props.get_response_thread_count());
-    response_handler_ = std::make_unique<ClientResponseHandler>(
-      *this, logger_, response_thread_count);
+    bool dynamic = props.get_boolean(
+      client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                      client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
+    std::chrono::microseconds spin(props.get_integer(
+      client_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
+                      client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT)));
+    response_handler_ =
+      std::make_unique<ClientResponseHandler>(*this,
+                                              logger_,
+                                              response_thread_count,
+                                              dynamic,
+                                              spin,
+                                              concurrency_detection_);
     response_handler_->start();
 }
 
@@ -776,6 +925,17 @@ ClientInvocationServiceImpl::shutdown()
     if (response_handler_) {
         response_handler_->shutdown();
     }
+
+    // The connections are closed and the response threads have ended. What is
+    // still registered, such as a call that waits for the ack of a backup,
+    // would get no response any more, and the future of a call keeps the call.
+    for (auto& entry : invocations_.snapshot()) {
+        entry.second->notify_exception_with_owned_permission(
+          std::make_exception_ptr(boost::enable_current_exception(
+            exception::hazelcast_client_not_active(
+              "ClientInvocationServiceImpl::shutdown",
+              "Client is shut down"))));
+    }
 }
 
 std::chrono::milliseconds
@@ -810,16 +970,16 @@ ClientInvocationServiceImpl::send(
         return false;
     }
 
+    // Fetched once: each fetch counts a reference
+    auto message = ClientInvocation::client_message_of(invocation);
     if (backup_acks_enabled_) {
-        invocation->get_client_message()->add_flag(
-          protocol::ClientMessage::BACKUP_AWARE_FLAG);
+        message->add_flag(protocol::ClientMessage::BACKUP_AWARE_FLAG);
     }
 
     // Register in global map BEFORE writing, using the correlation ID
     // already set by invoke()/invoke_urgent() via CallIdSequence.
     // Mirrors Java: registerInvocation(invocation, connection)
-    auto correlation_id =
-      invocation->get_client_message()->get_correlation_id();
+    auto correlation_id = message->get_correlation_id();
     register_invocation(correlation_id, invocation);
 
     auto handler = invocation->get_event_handler();
@@ -845,16 +1005,18 @@ ClientInvocationServiceImpl::send(
         return true;
     }
 
-    write_to_connection(*connection, invocation);
+    write_to_connection(connection, invocation, std::move(message));
     return true;
 }
 
 void
 ClientInvocationServiceImpl::write_to_connection(
-  connection::Connection& connection,
-  const std::shared_ptr<ClientInvocation>& client_invocation)
+  const std::shared_ptr<connection::Connection>& connection,
+  const std::shared_ptr<ClientInvocation>& client_invocation,
+  std::shared_ptr<protocol::ClientMessage> message)
 {
-    connection.write(client_invocation);
+    connection::Connection::write(
+      connection, client_invocation, std::move(message));
 }
 
 void
@@ -868,22 +1030,25 @@ ClientInvocationServiceImpl::register_invocation(
 bool
 ClientInvocationServiceImpl::deregister_invocation(int64_t correlation_id)
 {
-    return invocations_.erase(correlation_id) > 0;
+    return invocations_.erase(correlation_id);
 }
 
 std::shared_ptr<ClientInvocation>
 ClientInvocationServiceImpl::get_invocation(int64_t correlation_id)
 {
-    std::shared_ptr<ClientInvocation> result;
-    invocations_.visit(correlation_id,
-                       [&result](const auto& pair) { result = pair.second; });
-    return result;
+    return invocations_.get(correlation_id);
 }
 
 spi::ClientContext&
 ClientInvocationServiceImpl::get_client_context()
 {
     return client_;
+}
+
+util::concurrency_detection&
+ClientInvocationServiceImpl::get_concurrency_detection()
+{
+    return concurrency_detection_;
 }
 
 ClientResponseHandler&
@@ -897,15 +1062,12 @@ ClientInvocationServiceImpl::notify_connection_closed(
   const std::shared_ptr<connection::Connection>& connection,
   const std::string& reason)
 {
-    std::vector<std::pair<int64_t, std::shared_ptr<ClientInvocation>>> to_fail;
-    invocations_.cvisit_all([&](const auto& entry) {
-        auto send_conn = entry.second->get_send_connection();
-        if (send_conn && send_conn.get() == connection.get()) {
-            to_fail.push_back(entry);
+    // A call that waits only for its backup must stay registered: the ack is
+    // looked up by the id. The others are removed when they are notified.
+    for (auto& p : invocations_.snapshot()) {
+        if (p.second->get_send_connection() != connection.get()) {
+            continue;
         }
-    });
-    for (auto& p : to_fail) {
-        deregister_invocation(p.first);
         p.second->notify_exception(
           p.first,
           std::make_exception_ptr(boost::enable_current_exception(
@@ -917,9 +1079,10 @@ void
 ClientInvocationServiceImpl::check_backup_timeouts(
   std::chrono::milliseconds backup_timeout)
 {
-    invocations_.erase_if([&](auto& entry) {
-        return entry.second->detect_and_handle_backup_timeout(backup_timeout);
-    });
+    // The calls are visited on a copy: one that ends removes itself
+    for (auto& entry : invocations_.snapshot()) {
+        entry.second->detect_and_handle_backup_timeout(backup_timeout);
+    }
 }
 
 void
@@ -981,14 +1144,23 @@ ClientInvocationServiceImpl::invoke(
 ClientResponseHandler::ClientResponseHandler(
   ClientInvocationServiceImpl& invocation_service,
   logger& lg,
-  int thread_count)
+  int thread_count,
+  bool dynamic,
+  std::chrono::microseconds spin,
+  const util::concurrency_detection& detection)
   : invocation_service_(invocation_service)
   , logger_(lg)
   , thread_count_(thread_count)
+  , dynamic_(dynamic)
+  , detection_(detection)
+  , spin_(spin)
 {
-    util::Preconditions::check_positive(
+    util::Preconditions::check_not_negative(
       thread_count_,
-      client_properties::RESPONSE_THREAD_COUNT + " must be positive");
+      client_properties::RESPONSE_THREAD_COUNT + " must not be negative");
+    util::Preconditions::check_not_negative(
+      static_cast<int>(spin_.count()),
+      client_properties::RESPONSE_THREAD_SPIN_MICROS + " must not be negative");
 }
 
 void
@@ -1022,44 +1194,146 @@ ClientResponseHandler::shutdown()
     queues_.clear();
 }
 
-void
-ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
+bool
+ClientResponseHandler::offloads() const
 {
-    auto correlation_id = message->get_correlation_id();
-    // AbstractCallIdSequence::next() monotonically increases.
-    // if it goes beyond int64_t MAX, it will wrap to negative number.
-    auto index = std::abs(correlation_id) % queues_.size();
-    auto& q = *queues_[index];
+    return !queues_.empty() && (!dynamic_ || detection_.is_detected());
+}
+
+ResponseEntry::ResponseEntry(std::shared_ptr<protocol::ClientMessage> response)
+  : correlation_id(response->get_correlation_id())
+  , message_type(response->get_message_type())
+  , flags(response->get_header_flags())
+  , number_of_backups(response->get_number_of_backups())
+  , message(std::move(response))
+{
+}
+
+void
+ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message)
+{
+    process_response(ResponseEntry{ std::move(message) });
+}
+
+void
+ClientResponseHandler::enqueue(
+  std::vector<std::shared_ptr<protocol::ClientMessage>>& messages)
+{
+    bool awake = false;
+    auto& q = *queues_[pick_queue(awake)];
+    if (dynamic_ && !awake && messages.size() == 1) {
+        // Waking a thread for one response costs this thread as much as
+        // waking the caller, and the response one more thread switch.
+        process(std::move(messages.front()));
+        messages.clear();
+        return;
+    }
+    bool wake = false;
     {
         std::lock_guard<std::mutex> lock(q.mutex);
-        q.entries.push_back(
-          ResponseEntry{ correlation_id, std::move(message) });
+        for (auto& message : messages) {
+            q.entries.emplace_back(std::move(message));
+        }
+        q.pending.store(true, std::memory_order_release);
+        wake = q.sleeping.load(std::memory_order_relaxed);
     }
-    q.cv.notify_one();
+    if (wake) {
+        q.cv.notify_one();
+    }
+    messages.clear();
 }
+
+size_t
+ClientResponseHandler::pick_queue(bool& awake)
+{
+    // A thread which is awake takes the responses without a system call, and
+    // the responses it gets keep it awake. So the first thread that is awake
+    // and has taken what it was given gets them: the client uses as few
+    // threads as keep up, and the others sleep.
+    for (size_t index = 0; index < queues_.size(); ++index) {
+        auto& q = *queues_[index];
+        if (!q.pending.load(std::memory_order_relaxed) &&
+            !q.sleeping.load(std::memory_order_relaxed)) {
+            awake = true;
+            return index;
+        }
+    }
+    for (size_t index = 0; index < queues_.size(); ++index) {
+        if (!queues_[index]->pending.load(std::memory_order_relaxed)) {
+            return index;
+        }
+    }
+    // Every thread has responses waiting
+    return next_queue_.fetch_add(1, std::memory_order_relaxed) % queues_.size();
+}
+
+namespace {
+inline void
+cpu_relax()
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+// A response thread waits awake only if its responses come, on average,
+// closer together than the wait divided by this
+constexpr int SPINS_PER_GAP = 10;
+} // namespace
 
 void
 ClientResponseHandler::run(int thread_index)
 {
     auto& q = *queues_[thread_index];
-    while (running_.load()) {
-        ResponseEntry entry;
+    std::vector<ResponseEntry> batch;
+    // Whether the responses of this thread came close together lately, found
+    // from the number of them over a few milliseconds
+    const std::chrono::nanoseconds window = std::chrono::milliseconds(4);
+    bool close_together = false;
+    int64_t taken = 0;
+    auto window_start = std::chrono::steady_clock::now();
+    while (true) {
+        // Waits awake first, but only while the responses come close
+        // together. A sleeping thread costs its waker a system call and the
+        // response the time to wake it, which is then more than the wait
+        // costs. When the responses come far apart the wait would only use
+        // CPU time.
+        if (close_together) {
+            auto spin_until = std::chrono::steady_clock::now() + spin_;
+            while (!q.pending.load(std::memory_order_acquire) &&
+                   running_.load(std::memory_order_relaxed) &&
+                   std::chrono::steady_clock::now() < spin_until) {
+                cpu_relax();
+            }
+        }
         {
             std::unique_lock<std::mutex> lock(q.mutex);
+            q.sleeping.store(true, std::memory_order_relaxed);
             q.cv.wait(lock,
                       [&]() { return !q.entries.empty() || !running_.load(); });
-            if (!running_.load() && q.entries.empty()) {
+            q.sleeping.store(false, std::memory_order_relaxed);
+            if (q.entries.empty()) {
+                // Not running and nothing left
                 return;
             }
-            entry = std::move(q.entries.front());
-            q.entries.pop_front();
+            // The queue gets back the capacity of the processed batch
+            batch.swap(q.entries);
+            q.pending.store(false, std::memory_order_relaxed);
         }
-        process_response(entry);
-    }
-    // Drain remaining entries on shutdown
-    std::lock_guard<std::mutex> lock(q.mutex);
-    for (auto& e : q.entries) {
-        process_response(e);
+        taken += static_cast<int64_t>(batch.size());
+        auto now = std::chrono::steady_clock::now();
+        auto elapsed = now - window_start;
+        if (elapsed >= window) {
+            close_together = elapsed < taken * (spin_ / SPINS_PER_GAP);
+            taken = 0;
+            window_start = now;
+        }
+        for (auto& entry : batch) {
+            process_response(entry);
+        }
+        batch.clear();
     }
 }
 
@@ -1067,13 +1341,13 @@ void
 ClientResponseHandler::process_response(const ResponseEntry& entry)
 {
     try {
-        auto flags = entry.message->get_header_flags();
+        auto flags = entry.flags;
 
         // Handle backup events first — the header correlation ID belongs to
         // the backup listener registration which may no longer be in the
         // global invocation map.  The source invocation's correlation ID is
         // in the payload.
-        if (entry.message->is_flag_set(
+        if (protocol::ClientMessage::is_flag_set(
               flags, protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
             entry.message->rd_ptr(protocol::ClientMessage::EVENT_HEADER_LEN);
             auto source_correlation_id = entry.message->get<int64_t>();
@@ -1099,7 +1373,7 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
         }
 
         if (protocol::codec::ErrorCodec::EXCEPTION_MESSAGE_TYPE ==
-            entry.message->get_message_type()) {
+            entry.message_type) {
             auto error_holder =
               protocol::codec::ErrorCodec::decode(*entry.message);
             invocation->notify_exception(
@@ -1108,7 +1382,8 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
                 .get_client_exception_factory()
                 .create_exception(error_holder));
         } else {
-            invocation->notify(entry.message);
+            invocation->notify(
+              entry.message, entry.correlation_id, entry.number_of_backups);
         }
     } catch (std::exception& e) {
         HZ_LOG(logger_,
@@ -1670,8 +1945,58 @@ ClientExecutionServiceImpl::shutdown_thread_pool(
     pool->close();
 }
 
+#ifdef __linux__
+void
+sleep_while_equal(std::atomic<std::int32_t>& word, std::int32_t value)
+{
+    syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, value, nullptr, nullptr, 0);
+}
+
+void
+wake_sleepers(std::atomic<std::int32_t>& word)
+{
+    syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+#endif
+
+namespace {
+/// The calls of this thread whose outcome it did not read yet
+thread_local int unread_calls = 0;
+/// The time of its last call, in ns
+thread_local int64_t last_call = 0;
+
+/// After a pause this long the unread calls do not count: the thread may never
+/// read them
+constexpr int64_t PAUSE_NANOS = 100 * 1000;
+} // namespace
+
+bool
+call_pattern::is_one_of_many(int64_t now)
+{
+    if (now - last_call > PAUSE_NANOS) {
+        unread_calls = 0;
+    }
+    last_call = now;
+    return unread_calls++ > 0;
+}
+
+void
+call_pattern::awaited()
+{
+    if (unread_calls > 0) {
+        --unread_calls;
+    }
+}
+
 constexpr int ClientInvocation::MAX_FAST_INVOCATION_COUNT;
 constexpr int ClientInvocation::UNASSIGNED_PARTITION;
+
+namespace {
+// Not a connection: marks an invocation that may be notified but is not sent.
+const char no_connection_marker = 0;
+const auto NO_CONNECTION =
+  reinterpret_cast<const connection::Connection*>(&no_connection_marker);
+} // namespace
 
 ClientInvocation::ClientInvocation(
   spi::ClientContext& client_context,
@@ -1680,49 +2005,93 @@ ClientInvocation::ClientInvocation(
   int partition,
   const std::shared_ptr<connection::Connection>& conn,
   boost::uuids::uuid uuid)
+  : ClientInvocation(shared_part{},
+                     client_context,
+                     protocol::ClientMessage(),
+                     name,
+                     partition,
+                     conn,
+                     uuid)
+{
+    message->set_partition_id(partition_id_);
+    first_message_ = std::move(message);
+}
+
+ClientInvocation::ClientInvocation(
+  spi::ClientContext& client_context,
+  protocol::ClientMessage&& message,
+  const std::string& name,
+  int partition,
+  const std::shared_ptr<connection::Connection>& conn,
+  boost::uuids::uuid uuid)
+  : ClientInvocation(shared_part{},
+                     client_context,
+                     std::move(message),
+                     name,
+                     partition,
+                     conn,
+                     uuid)
+{
+    embedded_message_.set_partition_id(partition_id_);
+}
+
+ClientInvocation::ClientInvocation(
+  shared_part,
+  spi::ClientContext& client_context,
+  protocol::ClientMessage&& embedded_message,
+  const std::string& name,
+  int partition,
+  const std::shared_ptr<connection::Connection>& conn,
+  boost::uuids::uuid uuid)
   : logger_(client_context.get_logger())
   , lifecycle_service_(client_context.get_lifecycle_service())
   , invocation_service_(client_context.get_invocation_service())
-  , execution_service_(
-      client_context.get_client_execution_service().shared_from_this())
+  , anchor_(client_context.get_invocation_anchors()->of_this_thread())
   , schema_service_(client_context.get_schema_service())
-  , call_id_sequence_(client_context.get_call_id_sequence())
+  , embedded_message_(std::move(embedded_message))
   , uuid_(uuid)
   , partition_id_(partition)
   , start_time_(std::chrono::steady_clock::now())
   , retry_pause_(invocation_service_.get_invocation_retry_pause())
   , object_name_(name)
-  , connection_(conn)
+  // The connection's own reference count: the handle given here may be one
+  // of the connection manager's per thread handles, which do not live as
+  // long as the connection.
+  , connection_(conn ? conn->shared_from_this() : nullptr)
   , bound_to_single_connection_(conn != nullptr)
   , invoke_count_(0)
   , urgent_(false)
   , smart_routing_(invocation_service_.is_smart_routing())
 {
-    message->set_partition_id(partition_id_);
-    client_message_ =
-      boost::make_shared<std::shared_ptr<protocol::ClientMessage>>(message);
-    set_send_connection(nullptr);
+    // As set_send_connection(nullptr), without its barriers: no other thread
+    // has the invocation yet
+    send_connection_.store(NO_CONNECTION, std::memory_order_relaxed);
+    invoked_or_exception_set_.store(true, std::memory_order_relaxed);
 }
 
-ClientInvocation::~ClientInvocation() = default;
+ClientInvocation::~ClientInvocation()
+{
+    if (has_result_ && !result_delivered_.load(std::memory_order_relaxed)) {
+        if (auto result = result_.lock()) {
+            result->abandon();
+        }
+    }
+}
 
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke()
 {
-    assert(client_message_.load());
+    assert(get_client_message());
+    get_promise();
 
     auto self = shared_from_this();
 
     auto actual_work = [this]() {
-        // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
-        auto correlation_id = call_id_sequence_->next();
-        client_message_.load()->get()->set_correlation_id(correlation_id);
-        invoke_on_selection();
+        start_invocation();
         return complete_call_id_sequence();
     };
 
-    const auto& schemas =
-      (*(client_message_.load()))->schemas_will_be_replicated();
+    const auto& schemas = current_message().schemas_will_be_replicated();
 
     if (!schemas.empty()) {
 
@@ -1739,17 +2108,147 @@ ClientInvocation::invoke()
     return actual_work();
 }
 
+void
+ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
+                         const boost::shared_ptr<invocation_result>& result,
+                         bool may_block)
+{
+    self->result_ = result;
+    self->has_result_ = true;
+    if (result->is_needed_without_future()) {
+        self->kept_result_ = result;
+    } else {
+        result->set_owner(self);
+    }
+
+    const auto& schemas = self->current_message().schemas_will_be_replicated();
+    if (schemas.empty()) {
+        self->start_invocation(self, may_block);
+        return;
+    }
+
+    self->replicate_schemas(schemas).then(
+      boost::launch::sync, [self](boost::future<void> replication) {
+          try {
+              replication.get();
+              self->start_invocation();
+          } catch (...) {
+              if (auto result = self->result_.lock()) {
+                  result->set_exception(boost::current_exception(), true);
+              }
+          }
+      });
+}
+
+void
+ClientInvocation::start_invocation()
+{
+    start_invocation(shared_from_this());
+}
+
+void
+ClientInvocation::start_invocation(
+  const std::shared_ptr<ClientInvocation>& self,
+  bool may_block)
+{
+    // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.next())
+    auto& call_ids = *anchor_->call_id_sequence;
+    auto correlation_id = may_block ? call_ids.next() : call_ids.force_next();
+    current_message().set_correlation_id(correlation_id);
+    correlation_id_.store(correlation_id);
+    invoke_on_selection(self);
+}
+
+void
+ClientInvocation::hand_over_to(
+  const boost::shared_ptr<invocation_result>& result)
+{
+    if (kept_result_) {
+        result->set_owner(shared_from_this());
+        kept_result_.reset();
+    }
+}
+
+template<typename F>
+void
+ClientInvocation::deliver_to_result(
+  const boost::shared_ptr<invocation_result>& result,
+  F set)
+{
+    if (result_delivered_.exchange(true)) {
+        BOOST_THROW_EXCEPTION(boost::promise_already_satisfied());
+    }
+    hand_over_to(result);
+    // The slot has to be free before the user can see the outcome and start the
+    // next invocation.
+    anchor_->call_id_sequence->complete();
+
+    if (set(false)) {
+        return;
+    }
+    // On this thread if the pool is closed, which must not be asked first: it
+    // can close in between, and a closed pool drops what is posted to it
+    anchor_->execution_service->get_user_executor().submit(
+      [set]() mutable { set(true); });
+}
+
+void
+ClientInvocation::deliver(
+  const std::shared_ptr<protocol::ClientMessage>& response)
+{
+    if (!has_result_) {
+        get_promise().set_value(*response);
+        return;
+    }
+    // Null if the future is gone: then nobody waits for the outcome
+    auto result = result_.lock();
+    deliver_to_result(result, [result, response](bool may_block) {
+        return !result || result->set_value(response, may_block);
+    });
+}
+
+void
+ClientInvocation::deliver(boost::exception_ptr exception)
+{
+    if (!has_result_) {
+        get_promise().set_exception(std::move(exception));
+        return;
+    }
+    auto result = result_.lock();
+    deliver_to_result(result, [result, exception](bool may_block) {
+        return !result || result->set_exception(exception, may_block);
+    });
+}
+
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
-    assert(client_message_.load());
+    send_urgent();
+    return complete_call_id_sequence();
+}
+
+protocol::ClientMessage
+ClientInvocation::invoke_urgent_and_wait()
+{
+    send_urgent();
+    auto response = get_promise().get_future();
+    response.wait();
+    anchor_->call_id_sequence->complete();
+    return response.get();
+}
+
+void
+ClientInvocation::send_urgent()
+{
+    assert(get_client_message());
+    get_promise();
     urgent_ = true;
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
-    auto correlation_id = call_id_sequence_->force_next();
-    client_message_.load()->get()->set_correlation_id(correlation_id);
+    auto correlation_id = anchor_->call_id_sequence->force_next();
+    current_message().set_correlation_id(correlation_id);
+    correlation_id_.store(correlation_id);
     invoke_on_selection();
-    return complete_call_id_sequence();
 }
 
 boost::future<void>
@@ -1759,7 +2258,8 @@ ClientInvocation::replicate_schemas(
     std::weak_ptr<ClientInvocation> self = shared_from_this();
 
     return boost::async(
-      execution_service_->get_schema_replication_executor(), [self, schemas]() {
+      anchor_->execution_service->get_schema_replication_executor(),
+      [self, schemas]() {
           auto invocation = self.lock();
 
           if (!invocation)
@@ -1774,6 +2274,13 @@ ClientInvocation::replicate_schemas(
 void
 ClientInvocation::invoke_on_selection()
 {
+    invoke_on_selection(shared_from_this());
+}
+
+void
+ClientInvocation::invoke_on_selection(
+  const std::shared_ptr<ClientInvocation>& self)
+{
     try {
         invoke_count_++;
         if (urgent_) {
@@ -1786,8 +2293,7 @@ ClientInvocation::invoke_on_selection()
             bool invoked = false;
             auto conn = connection_.lock();
             if (conn) {
-                invoked = invocation_service_.invoke_on_connection(
-                  shared_from_this(), conn);
+                invoked = invocation_service_.invoke_on_connection(self, conn);
             }
             if (!invoked) {
                 std::string message;
@@ -1811,18 +2317,17 @@ ClientInvocation::invoke_on_selection()
         if (smart_routing_) {
             if (partition_id_ != -1) {
                 invoked = invocation_service_.invoke_on_partition_owner(
-                  shared_from_this(), partition_id_);
+                  self, partition_id_);
             } else if (!uuid_.is_nil()) {
-                invoked = invocation_service_.invoke_on_target(
-                  shared_from_this(), uuid_);
+                invoked = invocation_service_.invoke_on_target(self, uuid_);
             } else {
-                invoked = invocation_service_.invoke(shared_from_this());
+                invoked = invocation_service_.invoke(self);
             }
             if (!invoked) {
-                invoked = invocation_service_.invoke(shared_from_this());
+                invoked = invocation_service_.invoke(self);
             }
         } else {
-            invoked = invocation_service_.invoke(shared_from_this());
+            invoked = invocation_service_.invoke(self);
         }
         if (!invoked) {
             notify_exception_with_owned_permission(std::make_exception_ptr(
@@ -1853,9 +2358,12 @@ ClientInvocation::retry()
     // retry modifies the client message and should not reuse the client
     // message. It could be the case that it is in write queue of the
     // connection.
-    client_message_ =
-      boost::make_shared<std::shared_ptr<protocol::ClientMessage>>(
-        copy_message());
+    {
+        auto copy = copy_message();
+        std::lock_guard<std::mutex> guard(replaced_message_mutex_);
+        replaced_message_ = std::move(copy);
+        message_replaced_.store(true, std::memory_order_release);
+    }
 
     try {
         invoke_on_selection();
@@ -1872,9 +2380,8 @@ ClientInvocation::set_exception(const std::exception& e,
 {
     invoked_or_exception_set_.store(true);
     try {
-        auto call_id = client_message_.load()->get()->get_correlation_id();
-        invocation_service_.deregister_invocation(call_id);
-        invocation_promise_.set_exception(std::move(exception_ptr));
+        invocation_service_.deregister_invocation(correlation_id_.load());
+        deliver(std::move(exception_ptr));
     } catch (boost::promise_already_satisfied& se) {
         if (!event_handler_) {
             HZ_LOG(logger_,
@@ -1911,8 +2418,7 @@ ClientInvocation::notify_exception(int64_t correlation_id,
 void
 ClientInvocation::erase_invocation() const
 {
-    auto call_id = get_client_message()->get_correlation_id();
-    invocation_service_.deregister_invocation(call_id);
+    invocation_service_.deregister_invocation(correlation_id_.load());
 }
 
 bool
@@ -1938,7 +2444,7 @@ ClientInvocation::should_retry(exception::iexception& exception)
         return true;
     }
     if (errorCode == protocol::TARGET_DISCONNECTED) {
-        return client_message_.load()->get()->is_retryable() ||
+        return get_client_message()->is_retryable() ||
                invocation_service_.is_redo_operation();
     }
     return false;
@@ -1960,24 +2466,19 @@ operator<<(std::ostream& os, const ClientInvocation& invocation)
     } else {
         target << "random";
     }
-    auto client_message = invocation.client_message_.load();
+    auto msg_ptr = invocation.get_client_message();
     os << "ClientInvocation{ ";
     os << "requestMessage = ";
-    if (client_message) {
-        auto msg_ptr = *client_message;
-        if (msg_ptr) {
-            os << *msg_ptr;
-        } else {
-            os << "null message";
-        }
+    if (msg_ptr) {
+        os << *msg_ptr;
     } else {
-        os << "nullptr";
+        os << "null message";
     }
     os << ", objectName = " << invocation.object_name_
        << ", target = " << target.str() << ", sendConnection = ";
-    auto sendConnection = invocation.get_send_connection();
-    if (sendConnection) {
-        os << *sendConnection;
+    if (invocation.get_send_connection()) {
+        os << "Connection{id = " << invocation.send_connection_id_.load()
+           << '}';
     } else {
         os << "nullptr";
     }
@@ -1996,6 +2497,15 @@ operator<<(std::ostream& os, const ClientInvocation& invocation)
     return os;
 }
 
+struct ClientInvocation::make_shared_enabler : ClientInvocation
+{
+    template<typename... Args>
+    explicit make_shared_enabler(Args&&... args)
+      : ClientInvocation(std::forward<Args>(args)...)
+    {
+    }
+};
+
 std::shared_ptr<ClientInvocation>
 ClientInvocation::create(
   spi::ClientContext& client_context,
@@ -2003,8 +2513,8 @@ ClientInvocation::create(
   const std::string& object_name,
   int partition_id)
 {
-    return std::shared_ptr<ClientInvocation>(new ClientInvocation(
-      client_context, std::move(client_message), object_name, partition_id));
+    return std::make_shared<make_shared_enabler>(
+      client_context, std::move(client_message), object_name, partition_id);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2014,12 +2524,11 @@ ClientInvocation::create(
   const std::string& object_name,
   const std::shared_ptr<connection::Connection>& connection)
 {
-    return std::shared_ptr<ClientInvocation>(
-      new ClientInvocation(client_context,
-                           std::move(client_message),
-                           object_name,
-                           UNASSIGNED_PARTITION,
-                           connection));
+    return std::make_shared<make_shared_enabler>(client_context,
+                                                 std::move(client_message),
+                                                 object_name,
+                                                 UNASSIGNED_PARTITION,
+                                                 connection);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2029,13 +2538,13 @@ ClientInvocation::create(
   const std::string& object_name,
   boost::uuids::uuid uuid)
 {
-    return std::shared_ptr<ClientInvocation>(
-      new ClientInvocation(client_context,
-                           std::move(client_message),
-                           object_name,
-                           UNASSIGNED_PARTITION,
-                           nullptr,
-                           uuid));
+    return std::make_shared<make_shared_enabler>(
+      client_context,
+      std::move(client_message),
+      object_name,
+      UNASSIGNED_PARTITION,
+      std::shared_ptr<connection::Connection>(),
+      uuid);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2044,11 +2553,8 @@ ClientInvocation::create(spi::ClientContext& client_context,
                          const std::string& object_name,
                          int partition_id)
 {
-    return create(
-      client_context,
-      std::make_shared<protocol::ClientMessage>(std::move(client_message)),
-      object_name,
-      partition_id);
+    return std::make_shared<make_shared_enabler>(
+      client_context, std::move(client_message), object_name, partition_id);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2058,11 +2564,11 @@ ClientInvocation::create(
   const std::string& object_name,
   const std::shared_ptr<connection::Connection>& connection)
 {
-    return create(
-      client_context,
-      std::make_shared<protocol::ClientMessage>(std::move(client_message)),
-      object_name,
-      connection);
+    return std::make_shared<make_shared_enabler>(client_context,
+                                                 std::move(client_message),
+                                                 object_name,
+                                                 UNASSIGNED_PARTITION,
+                                                 connection);
 }
 
 std::shared_ptr<ClientInvocation>
@@ -2071,21 +2577,20 @@ ClientInvocation::create(spi::ClientContext& client_context,
                          const std::string& object_name,
                          boost::uuids::uuid uuid)
 {
-    return create(
+    return std::make_shared<make_shared_enabler>(
       client_context,
-      std::make_shared<protocol::ClientMessage>(std::move(client_message)),
+      std::move(client_message),
       object_name,
+      UNASSIGNED_PARTITION,
+      std::shared_ptr<connection::Connection>(),
       uuid);
 }
 
-std::shared_ptr<connection::Connection>
+const connection::Connection*
 ClientInvocation::get_send_connection() const
 {
-    auto sent_connection = send_connection_.load();
-    if (!sent_connection) {
-        return nullptr;
-    }
-    return sent_connection->lock();
+    auto connection = send_connection_.load();
+    return connection == NO_CONNECTION ? nullptr : connection;
 }
 
 void
@@ -2101,9 +2606,14 @@ void
 ClientInvocation::set_send_connection(
   const std::shared_ptr<connection::Connection>& conn)
 {
-    send_connection_.store(
-      boost::make_shared<std::weak_ptr<connection::Connection>>(conn));
-    invoked_or_exception_set_.store(true);
+    send_connection_id_.store(conn ? conn->get_connection_id() : -1,
+                              std::memory_order_relaxed);
+    // The barrier of this store is what makes the check of the connection,
+    // which follows it in send, see a close that missed this invocation
+    send_connection_.store(conn ? conn.get() : NO_CONNECTION);
+    if (!invoked_or_exception_set_.load(std::memory_order_relaxed)) {
+        invoked_or_exception_set_.store(true);
+    }
 }
 
 void
@@ -2114,9 +2624,16 @@ ClientInvocation::notify(const std::shared_ptr<protocol::ClientMessage>& msg)
           exception::illegal_argument("response can't be null"));
     }
 
-    if (get_permission_to_notify(msg->get_correlation_id())) {
-        int8_t expected_backups = msg->get_number_of_backups();
-        notify_response(msg, expected_backups);
+    notify(msg, msg->get_correlation_id(), msg->get_number_of_backups());
+}
+
+void
+ClientInvocation::notify(const std::shared_ptr<protocol::ClientMessage>& msg,
+                         int64_t correlation_id,
+                         int8_t number_of_backups)
+{
+    if (get_permission_to_notify(correlation_id)) {
+        notify_response(msg, number_of_backups);
     }
 }
 
@@ -2125,8 +2642,7 @@ ClientInvocation::complete(const std::shared_ptr<protocol::ClientMessage>& msg,
                            bool erase)
 {
     try {
-        // TODO: move msg content here?
-        this->invocation_promise_.set_value(*msg);
+        deliver(msg);
     } catch (boost::promise_already_satisfied& e) {
         // The promise is already satisfied. This is an expected, benign race
         // between notify_response() (primary response) and notify_backup() (the
@@ -2167,7 +2683,37 @@ ClientInvocation::complete(const std::shared_ptr<protocol::ClientMessage>& msg,
 std::shared_ptr<protocol::ClientMessage>
 ClientInvocation::get_client_message() const
 {
-    return *client_message_.load();
+    if (!message_replaced_.load(std::memory_order_acquire)) {
+        if (first_message_) {
+            return first_message_;
+        }
+        auto self =
+          std::const_pointer_cast<ClientInvocation>(shared_from_this());
+        return { self, &self->embedded_message_ };
+    }
+    std::lock_guard<std::mutex> guard(replaced_message_mutex_);
+    return replaced_message_;
+}
+
+std::shared_ptr<protocol::ClientMessage>
+ClientInvocation::client_message_of(
+  const std::shared_ptr<ClientInvocation>& invocation)
+{
+    if (!invocation->message_replaced_.load(std::memory_order_acquire) &&
+        !invocation->first_message_) {
+        return { invocation, &invocation->embedded_message_ };
+    }
+    return invocation->get_client_message();
+}
+
+protocol::ClientMessage&
+ClientInvocation::current_message()
+{
+    if (!message_replaced_.load(std::memory_order_acquire)) {
+        return first_message_ ? *first_message_ : embedded_message_;
+    }
+    std::lock_guard<std::mutex> guard(replaced_message_mutex_);
+    return *replaced_message_;
 }
 
 const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
@@ -2193,15 +2739,16 @@ ClientInvocation::execute()
     // old invocation slot immediately after It is important that we first
     // 'force' taking a new slot; otherwise it could be that a sneaky invocation
     // gets through that takes our slot!
-    int64_t callId = call_id_sequence_->force_next();
-    client_message_.load()->get()->set_correlation_id(callId);
+    int64_t callId = anchor_->call_id_sequence->force_next();
+    get_client_message()->set_correlation_id(callId);
+    correlation_id_.store(callId);
 
     // we release the old slot
-    call_id_sequence_->complete();
+    anchor_->call_id_sequence->complete();
 
     if (invoke_count_ < MAX_FAST_INVOCATION_COUNT) {
         // fast retry for the first few invocations
-        execution_service_->execute(command);
+        anchor_->execution_service->execute(command);
     } else {
         // progressive retry delay
         int64_t delayMillis = util::min<int64_t>(
@@ -2209,7 +2756,7 @@ ClientInvocation::execute()
             << (invoke_count_ - MAX_FAST_INVOCATION_COUNT),
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_pause_)
             .count());
-        retry_timer_ = execution_service_->schedule(
+        anchor_->execution_service->schedule(
           command, std::chrono::milliseconds(delayMillis));
     }
 }
@@ -2223,13 +2770,16 @@ ClientInvocation::get_name() const
 std::shared_ptr<protocol::ClientMessage>
 ClientInvocation::copy_message()
 {
-    return std::make_shared<protocol::ClientMessage>(**client_message_.load());
+    return std::make_shared<protocol::ClientMessage>(*get_client_message());
 }
 
 boost::promise<protocol::ClientMessage>&
 ClientInvocation::get_promise()
 {
-    return invocation_promise_;
+    if (!invocation_promise_) {
+        invocation_promise_.emplace();
+    }
+    return *invocation_promise_;
 }
 
 void
@@ -2269,8 +2819,8 @@ ClientInvocation::notify_backup()
 }
 
 bool
-ClientInvocation::detect_and_handle_backup_timeout(
-  const std::chrono::milliseconds& backup_timeout)
+ClientInvocation::is_backup_timed_out(
+  const std::chrono::milliseconds& backup_timeout) const
 {
     // if the backups have completed, we are done; this also filters out all non
     // backup-aware operations since the backupsAcksExpected will always be
@@ -2289,9 +2839,16 @@ ClientInvocation::detect_and_handle_backup_timeout(
     // if this has not yet expired (so has not been in the system for a too long
     // period) we ignore it
     auto pending_receive_time = pending_response_received_time_.load();
-    if (pending_receive_time + backup_timeout >=
-        std::chrono::steady_clock::now()) {
-        return false;
+    return pending_receive_time + backup_timeout <
+           std::chrono::steady_clock::now();
+}
+
+void
+ClientInvocation::detect_and_handle_backup_timeout(
+  const std::chrono::milliseconds& backup_timeout)
+{
+    if (!is_backup_timed_out(backup_timeout)) {
+        return;
     }
 
     if (invocation_service_.fail_on_indeterminate_state()) {
@@ -2302,35 +2859,31 @@ ClientInvocation::detect_and_handle_backup_timeout(
            << *this << " failed because backup acks missed.")
             .build());
         notify_exception_with_owned_permission(
-          std::make_exception_ptr(exception), false);
-        return true;
+          std::make_exception_ptr(exception));
+        return;
     }
 
     // the backups have not yet completed, but we are going to release the
     // future anyway if a pendingResponse has been set
-    complete_with_pending_response(false);
-    return true;
+    complete_with_pending_response();
 }
 
 void
-ClientInvocation::complete_with_pending_response(bool erase)
+ClientInvocation::complete_with_pending_response()
 {
-    complete(*pending_response_.load(), erase);
+    complete(*pending_response_.load());
 }
 bool
 ClientInvocation::get_permission_to_notify(int64_t response_correlation_id)
 {
-    auto conn = this->send_connection_.load();
+    auto conn = send_connection_.load();
     if (!conn) {
         // invocation is being handled by a second thread.
         // we don't need to take action
         return false;
     }
 
-    int64_t request_correlation_id =
-      client_message_.load()->get()->get_correlation_id();
-
-    if (response_correlation_id != request_correlation_id) {
+    if (response_correlation_id != correlation_id_.load()) {
         // invocation is retried with new correlation id
         // we should not notify
         return false;
@@ -2387,12 +2940,9 @@ ClientInvocation::notify_response(
 
 void
 ClientInvocation::notify_exception_with_owned_permission(
-  std::exception_ptr exception,
-  bool erase)
+  std::exception_ptr exception)
 {
-    if (erase) {
-        erase_invocation();
-    }
+    erase_invocation();
     try {
         std::rethrow_exception(exception);
     } catch (exception::iexception& iex) {
@@ -2466,24 +3016,14 @@ ClientInvocation::notify_exception_with_owned_permission(
 boost::future<protocol::ClientMessage>
 ClientInvocation::complete_call_id_sequence()
 {
-    auto id_seq = call_id_sequence_;
+    auto id_seq = anchor_->call_id_sequence;
     auto self = shared_from_this();
-    auto& user_executor = execution_service_->get_user_executor();
-    if (user_executor.closed()) {
-        return invocation_promise_.get_future().then(
-          boost::launch::sync,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    } else {
-        return invocation_promise_.get_future().then(
-          user_executor,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    }
+    return get_promise().get_future().then(
+      anchor_->execution_service->get_user_executor(),
+      [self, id_seq](boost::future<protocol::ClientMessage> f) {
+          id_seq->complete();
+          return f.get();
+      });
 }
 
 ClientContext&
@@ -2607,9 +3147,25 @@ ClientPartitionServiceImpl::ClientPartitionServiceImpl(ClientContext& client)
   : client_(client)
   , logger_(client.get_logger())
   , partition_count_(0)
-  , partition_table_(
-      boost::shared_ptr<partition_table>(new partition_table{ 0, -1 }))
+  , table_generation_(0)
 {
+    publish(boost::make_shared<partition_table>(partition_table{ 0, -1 }));
+}
+
+namespace {
+uint64_t
+next_table_generation()
+{
+    static std::atomic<uint64_t> last{ 0 };
+    return ++last;
+}
+} // namespace
+
+void
+ClientPartitionServiceImpl::publish(boost::shared_ptr<partition_table> table)
+{
+    partition_table_.store(std::move(table));
+    table_generation_.store(next_table_generation(), std::memory_order_release);
 }
 
 void
@@ -2631,10 +3187,11 @@ ClientPartitionServiceImpl::handle_event(
         if (!should_be_applied(connection_id, version, partitions, *current)) {
             return;
         }
-        if (partition_table_.compare_exchange_strong(
-              current,
-              boost::shared_ptr<partition_table>(new partition_table{
-                connection_id, version, convert_to_map(partitions) }))) {
+        auto table = boost::make_shared<partition_table>(partition_table{
+          connection_id, version, convert_to_map(partitions) });
+        if (partition_table_.compare_exchange_strong(current, table)) {
+            table_generation_.store(next_table_generation(),
+                                    std::memory_order_release);
             HZ_LOG(
               logger_,
               finest,
@@ -2650,9 +3207,22 @@ ClientPartitionServiceImpl::handle_event(
 boost::uuids::uuid
 ClientPartitionServiceImpl::get_partition_owner(int32_t partition_id)
 {
-    auto table_ptr = partition_table_.load();
-    auto it = table_ptr->partitions.find(partition_id);
-    if (it != table_ptr->partitions.end()) {
+    struct cached_table
+    {
+        uint64_t generation = 0;
+        boost::shared_ptr<partition_table> table;
+    };
+    // Holds one table of a client after the client is gone, until the thread
+    // ends or reads another client's table.
+    thread_local cached_table cache;
+    auto generation = table_generation_.load(std::memory_order_acquire);
+    if (cache.generation != generation) {
+        cache.table = partition_table_.load();
+        cache.generation = generation;
+    }
+    auto& partitions = cache.table->partitions;
+    auto it = partitions.find(partition_id);
+    if (it != partitions.end()) {
         return it->second;
     }
     return boost::uuids::nil_uuid();
@@ -2765,7 +3335,7 @@ ClientPartitionServiceImpl::log_failure(
 void
 ClientPartitionServiceImpl::reset()
 {
-    partition_table_.store(nullptr);
+    publish(boost::make_shared<partition_table>(partition_table{ 0, -1 }));
 }
 
 std::unordered_map<int32_t, boost::uuids::uuid>
@@ -2818,10 +3388,8 @@ ClientPartitionServiceImpl::PartitionImpl::PartitionImpl(
 }
 
 namespace sequence {
-CallIdSequenceWithoutBackpressure::CallIdSequenceWithoutBackpressure()
-  : head_(0)
-{
-}
+CallIdSequenceWithoutBackpressure::CallIdSequenceWithoutBackpressure() =
+  default;
 
 CallIdSequenceWithoutBackpressure::~CallIdSequenceWithoutBackpressure() =
   default;
@@ -2841,7 +3409,7 @@ CallIdSequenceWithoutBackpressure::next()
 int64_t
 CallIdSequenceWithoutBackpressure::force_next()
 {
-    return ++head_;
+    return ++head_.value;
 }
 
 void
@@ -2853,7 +3421,7 @@ CallIdSequenceWithoutBackpressure::complete()
 int64_t
 CallIdSequenceWithoutBackpressure::get_last_call_id()
 {
-    return head_;
+    return head_.value;
 }
 
 // TODO: see if we can utilize std::hardware_destructive_interference_size
@@ -2884,6 +3452,10 @@ int64_t
 AbstractCallIdSequence::next()
 {
     if (!has_space()) {
+        // The responses which make room may be the ones of these requests
+        if (auto* group = connection::write_group::of_this_thread()) {
+            group->write();
+        }
         handle_no_space_left();
     }
     return force_next();
@@ -3045,7 +3617,7 @@ listener_service_impl::register_listener(
         return register_listener_internal(listener_message_codec, handler);
     });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3058,7 +3630,7 @@ listener_service_impl::deregister_listener(boost::uuids::uuid registration_id)
     boost::packaged_task<bool()> task(
       [=]() { return deregister_listener_internal(registration_id); });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3087,33 +3659,48 @@ listener_service_impl::remove_event_handler(
 }
 
 void
-listener_service_impl::handle_client_message(
-  std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
-  const std::shared_ptr<protocol::ClientMessage>& event_message)
+listener_service_impl::handle_events(std::vector<arrived_event>& events)
+{
+    std::vector<std::vector<arrived_event>> of_strands(event_strands_.size());
+    for (auto& event : events) {
+        auto partition_id = event.message->get_partition_id();
+        std::vector<arrived_event> alone;
+        auto& together = partition_id == -1
+                           ? alone
+                           : of_strands[partition_id % event_strands_.size()];
+        together.push_back(std::move(event));
+        if (partition_id == -1) {
+            // On any thread of the pool
+            post_events(event_executor_->get_executor(), std::move(alone));
+        }
+    }
+    events.clear();
+    for (std::size_t i = 0; i < of_strands.size(); ++i) {
+        if (!of_strands[i].empty()) {
+            // The strand is the same for all events of a partition
+            post_events(event_strands_[i], std::move(of_strands[i]));
+        }
+    }
+}
+
+template<typename Executor>
+void
+listener_service_impl::post_events(const Executor& executor,
+                                   std::vector<arrived_event>&& events)
 {
     try {
-        auto partitionId = event_message->get_partition_id();
-        if (partitionId == -1) {
-            // execute on random thread on the thread pool
-            boost::asio::post(event_executor_->get_executor(), [=]() {
-                process_event_message(handler, event_message);
-            });
-            return;
-        }
-
-        // process on certain thread which is same for the partition id
-        boost::asio::post(
-          event_strands_[partitionId % event_strands_.size()],
-          [=]() { process_event_message(handler, event_message); });
-
+        boost::asio::post(executor, [this, events = std::move(events)]() {
+            for (const auto& event : events) {
+                process_event(event);
+            }
+        });
     } catch (const std::exception& e) {
         if (client_context_.get_lifecycle_service().is_running()) {
-            HZ_LOG(
-              logger_,
-              warning,
-              boost::str(boost::format("Delivery of event message to event "
-                                       "handler failed. %1%, %2%") %
-                         e.what() % *event_message));
+            HZ_LOG(logger_,
+                   warning,
+                   boost::str(boost::format("Delivery of event messages to the "
+                                            "event handlers failed. %1%") %
+                              e.what()));
         }
     }
 }
@@ -3145,6 +3732,12 @@ listener_service_impl::register_listener_internal(
   std::shared_ptr<ListenerMessageCodec> listener_message_codec,
   std::shared_ptr<client::impl::BaseEventHandler> handler)
 {
+    if (!client_context_.get_lifecycle_service().is_running()) {
+        BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+          "listener_service_impl::register_listener_internal",
+          "Client is not active"));
+    }
+
     auto user_registration_id = client_context_.random_uuid();
 
     std::shared_ptr<listener_registration> registration(
@@ -3191,7 +3784,7 @@ listener_service_impl::deregister_listener_internal(
               listenerMessageCodec->encode_remove_request(serverRegistrationId);
             auto invocation = ClientInvocation::create(
               client_context_, request, "", subscriber);
-            invocation->invoke().get();
+            invocation->invoke_urgent_and_wait();
 
             remove_event_handler(registration->call_id, subscriber);
 
@@ -3279,7 +3872,7 @@ listener_service_impl::invoke(
       "",
       connection);
     invocation->set_event_handler(handler);
-    auto clientMessage = invocation->invoke_urgent().get();
+    auto clientMessage = invocation->invoke_urgent_and_wait();
 
     auto serverRegistrationId = codec->decode_add_response(clientMessage);
     handler->on_listener_register();
@@ -3294,24 +3887,22 @@ listener_service_impl::invoke(
 }
 
 void
-listener_service_impl::process_event_message(
-  std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
-  const std::shared_ptr<protocol::ClientMessage> response)
+listener_service_impl::process_event(const arrived_event& event)
 {
-    if (!handler) {
+    if (!event.handler) {
         if (client_context_.get_lifecycle_service().is_running()) {
             HZ_LOG(logger_,
                    warning,
                    boost::str(
                      boost::format("No event handler for correlation id %1%. "
                                    "Ignoring event message.") %
-                     response->get_correlation_id()));
+                     event.message->get_correlation_id()));
         }
         return;
     }
 
     try {
-        handler->handle(*response);
+        event.handler->handle(*event.message);
     } catch (std::exception& e) {
         if (client_context_.get_lifecycle_service().is_running()) {
             HZ_LOG(
@@ -3319,7 +3910,7 @@ listener_service_impl::process_event_message(
               warning,
               boost::str(boost::format("Delivery of event message to event "
                                        "handler failed. %1%, %2%") %
-                         e.what() % *response));
+                         e.what() % *event.message));
         }
     }
 }

@@ -16,6 +16,7 @@
 #pragma once
 
 #include "hazelcast/client/internal/nearcache/NearCache.h"
+#include "hazelcast/client/monitor/impl/NearCacheStatsImpl.h"
 #include "hazelcast/util/export.h"
 #include "hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h"
 
@@ -64,7 +65,19 @@ public:
 
     std::shared_ptr<V> get(const std::shared_ptr<K>& key) override
     {
+        if (is_removed(key->get_partition_hash())) {
+            return nullptr;
+        }
         return near_cache_->get(key);
+    }
+
+    const std::shared_ptr<V>* find(
+      const serialization::pimpl::lookup_key& key) override
+    {
+        if (is_removed(key.partition_hash())) {
+            return nullptr;
+        }
+        return near_cache_->find(key);
     }
 
     void put(const std::shared_ptr<K>& key,
@@ -121,6 +134,19 @@ public:
     KeyStateMarker* get_key_state_marker() { return key_state_marker_.get(); }
 
 private:
+    /// A read that an invalidation has overtaken puts its value into the near
+    /// cache before it finds that out and removes it again
+    bool is_removed(int partition_hash) const
+    {
+        if (BOOST_LIKELY(!key_state_marker_->is_removed(partition_hash))) {
+            return false;
+        }
+        std::static_pointer_cast<monitor::impl::NearCacheStatsImpl>(
+          near_cache_->get_near_cache_stats())
+          ->increment_misses();
+        return true;
+    }
+
     std::shared_ptr<internal::nearcache::NearCache<K, V>> near_cache_;
     std::unique_ptr<KeyStateMarker> key_state_marker_;
 };

@@ -105,6 +105,7 @@
             * [7.8.2.4. Near Cache Expiration](#7824-near-cache-expiration)
             * [7.8.2.5. Near Cache Invalidation](#7825-near-cache-invalidation)
          * [7.8.3. Pipelining](#783-pipelining)
+         * [7.8.4. Memory Allocator](#784-memory-allocator)
       * [7.9. Monitoring and Logging](#79-monitoring-and-logging)
          * [7.9.1. Enabling Client Statistics](#791-enabling-client-statistics)
          * [7.9.2. Logging Configuration](#792-logging-configuration)
@@ -2642,7 +2643,7 @@ In a client/server system you must enable the Near Cache separately on the clien
 
 If you are using the Near Cache, you should take into account that your hits to the keys in the Near Cache are not reflected as hits to the original keys on the primary members. This has for example an impact on imap's maximum idle seconds or time-to-live seconds expiration. Therefore, even though there is a hit on a key in the Near Cache, your original key on the primary member may expire.
 
-NOTE: Near Cache works only when you access data via the `map->get(k)` method. Data returned using a predicate is not stored in the Near Cache.
+NOTE: Near Cache works only when you access data via the `map->get(k)` or `map->get_all(keys)` method. Data returned using a predicate is not stored in the Near Cache.
 
 A Near Cache can have its own `in-memory-format` which is independent of the `in-memory-format` of the data structure.
 
@@ -2705,11 +2706,13 @@ Expiration means the eviction of expired records. A record is expired:
 - if it is not touched (accessed/read) for `max_idle_seconds`
 - `time_to_live_seconds` passed since it is put to Near Cache
 
-The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster.
+The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster. Expired records are also removed by a background task that runs every 5 seconds.
 
 #### 7.8.2.5. Near Cache Invalidation
 
 Invalidation is the process of removing an entry from the Near Cache when its value is updated or it is removed from the original map (to prevent stale reads). See the [Near Cache Invalidation section](https://docs.hazelcast.com/hazelcast/latest/performance/near-cache.html#near-cache-invalidation) in the Hazelcast Reference Manual.
+
+`execute_on_entries` removes all entries of the map from the Near Cache of the client that calls it, also with a predicate or with a processor that only reads.
 
 ### 7.8.3. Pipelining
 
@@ -2758,6 +2761,18 @@ as long as the pipeline is referenced. So if you want to process a huge number o
 thousand calls wait for the pipelining results and just create a new instance.
 
 Note that the pipelines are not thread-safe. They must be used by a single thread.
+
+### 7.8.4. Memory Allocator
+
+The client allocates memory for each request and response on one thread and often releases it on another: the thread that calls the API builds the request, and an IO thread reads the response. The default allocator of glibc on Linux is slow at releasing memory on a thread other than the one that allocated it. Under a high load of concurrent operations, for example many asynchronous calls in flight, the allocator then takes a large part of the time of the client.
+
+An allocator built for multithreaded programs, such as [jemalloc](https://jemalloc.net) or [tcmalloc](https://github.com/google/tcmalloc), avoids this cost. In our measurements of `IMap` `get` and `put` with many asynchronous calls in flight, it nearly doubled the throughput of the client and cut its CPU time per operation by more than a third. Link your application with the allocator, or load it when the application starts, for example:
+
+```sh
+LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 ./your_application
+```
+
+The allocator replaces `malloc` for the whole process, so measure your application with it before you use it in production.
 
 ## 7.9. Monitoring and Logging
 
@@ -3130,10 +3145,12 @@ Exceptions which can be thrown by SQL API are stated at below:
 - `sql_result::row_metadata()` can throw `illegal_state` exception if the result contains only update count.
 - `sql_page::sql_row::get_object(int)` can throw `index_out_of_bounds` exception if the index is out of range.
 - `sql_page::sql_row::get_object(std::string)` can throw `illegal_argument` exception if the column doesn't exist.
+- `sql_page::sql_row::get_object` can throw `hazelcast_client_not_active` exception for a column of the type `OBJECT` if the client is destroyed.
 - `sql_result::page_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::page_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
 - `sql_result::row_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::row_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
+- Comparing two `sql_result::row_iterator_sync` can throw `no_such_element` exception if the current page is empty and the fetch operation is timed out.
 
 In addition, any method which returns `boost::future<T>` can throw an exception.
 Unless otherwise is stated, `sql::hazelcast_sql_exception` is thrown.

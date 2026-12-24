@@ -50,69 +50,70 @@ public:
 
     ~HeapNearCacheRecordMap() override = default;
 
-    class NearCacheEvictableSamplingEntry
-      : public util::SampleableConcurrentHashMap<K, V, KS, R>::SamplingEntry
-      , public C
+    class NearCacheEvictableSamplingEntry : public C
     {
     public:
         NearCacheEvictableSamplingEntry(
-          const std::shared_ptr<KS>& key,
-          const std::shared_ptr<R>& value,
+          const typename util::SampleableConcurrentHashMap<K, V, KS, R>::
+            sample_type& sample,
           serialization::pimpl::SerializationService& ss)
-          : util::SampleableConcurrentHashMap<K, V, KS, R>::SamplingEntry(key,
-                                                                          value)
+          : key_(sample.first)
+          , value_(sample.second)
           , serialization_service_(ss)
         {
         }
 
         ~NearCacheEvictableSamplingEntry() override = default;
 
-        std::shared_ptr<KS> get_accessor() const override
+        void keep() override
         {
-            return util::SampleableConcurrentHashMap<K, V, KS, R>::
-              SamplingEntry::key_;
+            kept_key_ = *key_;
+            kept_value_ = *value_;
+            key_ = &kept_key_;
+            value_ = &kept_value_;
         }
 
-        std::shared_ptr<R> get_evictable() const override
+        std::shared_ptr<KS> get_accessor() const override { return *key_; }
+
+        const std::shared_ptr<R>& get_evictable() const override
         {
-            return util::SampleableConcurrentHashMap<K, V, KS, R>::
-              SamplingEntry::value_;
+            return *value_;
         }
 
         std::shared_ptr<K> get_key() const override
         {
-            return serialization_service_.to_shared_object<K>(
-              util::SampleableConcurrentHashMap<K, V, KS, R>::SamplingEntry::
-                key_);
+            return serialization_service_.to_shared_object<K>(*key_);
         }
 
         std::shared_ptr<V> get_value() const override
         {
             return std::shared_ptr<V>(
               serialization_service_.to_shared_object<V>(
-                util::SampleableConcurrentHashMap<K, V, KS, R>::SamplingEntry::
-                  value_->get_value()));
+                (*value_)->get_value()));
         }
 
         int64_t get_creation_time() const override
         {
-            return util::SampleableConcurrentHashMap<K, V, KS, R>::
-              SamplingEntry::value_->get_creation_time();
+            return (*value_)->get_creation_time();
         }
 
         int64_t get_last_access_time() const override
         {
-            return util::SampleableConcurrentHashMap<K, V, KS, R>::
-              SamplingEntry::value_->get_last_access_time();
+            return (*value_)->get_last_access_time();
         }
 
         int64_t get_access_hit() const override
         {
-            return util::SampleableConcurrentHashMap<K, V, KS, R>::
-              SamplingEntry::value_->get_access_hit();
+            return (*value_)->get_access_hit();
         }
 
     private:
+        /// In the map until keep is called: a copy of each candidate would
+        /// write to memory that the threads share
+        const std::shared_ptr<KS>* key_;
+        const std::shared_ptr<R>* value_;
+        std::shared_ptr<KS> kept_key_;
+        std::shared_ptr<R> kept_value_;
         serialization::pimpl::SerializationService& serialization_service_;
     };
 
@@ -128,115 +129,73 @@ public:
              it != eviction_candidates->end();
              ++it) {
             const std::shared_ptr<C>& evictionCandidate = *it;
-            if (util::SynchronizedMap<std::shared_ptr<KS>, R>::remove(
-                  evictionCandidate->get_accessor())
-                  .get() != NULL) {
+            // The key may have got another record since it was chosen
+            auto removed = this->remove(evictionCandidate->get_accessor());
+            if (removed) {
                 actualEvictedCount++;
                 if (eviction_listener != NULL) {
                     eviction_listener->on_evict(
-                      evictionCandidate->get_accessor(),
-                      evictionCandidate->get_evictable(),
-                      false);
+                      evictionCandidate->get_accessor(), removed, false);
                 }
             }
         }
         return actualEvictedCount;
     }
 
-    std::unique_ptr<util::Iterable<eviction::EvictionCandidate<K, V, KS, R>>>
-    sample(int32_t sample_count) const
+    std::unique_ptr<util::Iterable<C>> sample(int32_t sample_count) const
     {
-        std::unique_ptr<util::Iterable<
-          typename util::SampleableConcurrentHashMap<K, V, KS, R>::E>>
-          samples =
-            util::SampleableConcurrentHashMap<K, V, KS, R>::get_random_samples(
-              sample_count);
-        if (NULL == samples.get()) {
-            return std::unique_ptr<
-              util::Iterable<eviction::EvictionCandidate<K, V, KS, R>>>();
-        }
-        return std::unique_ptr<
-          util::Iterable<eviction::EvictionCandidate<K, V, KS, R>>>(
-          new EvictionCandidateAdapter(samples));
-    }
-
-    class EvictionCandidateAdapter
-      : public util::Iterable<eviction::EvictionCandidate<K, V, KS, R>>
-    {
-    public:
-        EvictionCandidateAdapter(
-          std::unique_ptr<util::Iterable<
-            typename util::SampleableConcurrentHashMap<K, V, KS, R>::E>>&
-            samples_iterable)
-          : adapted_iterable_(std::move(samples_iterable))
-        {
-            adapted_iterator_ = std::unique_ptr<
-              util::Iterator<eviction::EvictionCandidate<K, V, KS, R>>>(
-              new EvictionCandidateIterator(*adapted_iterable_->iterator()));
-        }
-
-        class EvictionCandidateIterator
-          : public util::Iterator<eviction::EvictionCandidate<K, V, KS, R>>
-        {
-        public:
-            EvictionCandidateIterator(
-              util::Iterator<
-                typename util::SampleableConcurrentHashMap<K, V, KS, R>::E>&
-                adapted_iterator)
-              : it_(adapted_iterator)
-            {
-            }
-
-            bool has_next() override { return it_.has_next(); }
-
-            std::shared_ptr<eviction::EvictionCandidate<K, V, KS, R>> next()
-              override
-            {
-                std::shared_ptr<
-                  typename util::SampleableConcurrentHashMap<K, V, KS, R>::E>
-                  obj = it_.next();
-                std::shared_ptr<NearCacheEvictableSamplingEntry> heapObj =
-                  std::static_pointer_cast<NearCacheEvictableSamplingEntry>(
-                    obj);
-                return std::static_pointer_cast<
-                  eviction::EvictionCandidate<K, V, KS, R>>(heapObj);
-            }
-
-            void remove() override { it_.remove(); }
-
-        private:
-            util::Iterator<
-              typename util::SampleableConcurrentHashMap<K, V, KS, R>::E>& it_;
-        };
-
-        util::Iterator<eviction::EvictionCandidate<K, V, KS, R>>* iterator()
-          override
-        {
-            return adapted_iterator_.get();
-        }
-
-    private:
-        std::unique_ptr<util::Iterable<
-          typename util::SampleableConcurrentHashMap<K, V, KS, R>::E>>
-          adapted_iterable_;
-        std::unique_ptr<
-          util::Iterator<eviction::EvictionCandidate<K, V, KS, R>>>
-          adapted_iterator_;
-    };
-
-protected:
-    std::shared_ptr<
-      typename util::SampleableConcurrentHashMap<K, V, KS, R>::SamplingEntry>
-    create_sampling_entry(std::shared_ptr<KS>& key,
-                          std::shared_ptr<R>& value) const override
-    {
-        return std::shared_ptr<
-          typename util::SampleableConcurrentHashMap<K, V, KS, R>::
-            SamplingEntry>(new NearCacheEvictableSamplingEntry(
-          key, value, serialization_service_));
+        return std::unique_ptr<util::Iterable<C>>(
+          new candidates(*this, sample_count, serialization_service_));
     }
 
 private:
+    /**
+     * All in one block: an eviction looks at each only for a moment. They may
+     * be used as long as this object exists, by the thread that created it, and
+     * after that if they are kept.
+     */
+    class candidates
+      : public util::Iterable<C>
+      , public util::Iterator<C>
+    {
+    public:
+        candidates(const HeapNearCacheRecordMap& map,
+                   int32_t sample_count,
+                   serialization::pimpl::SerializationService& ss)
+        {
+            auto samples = map.get_random_samples(sample_count);
+            entries_->reserve(samples.size());
+            for (auto& sample : samples) {
+                entries_->emplace_back(sample, ss);
+            }
+        }
+
+        util::Iterator<C>* iterator() override { return this; }
+
+        bool has_next() override { return next_ < entries_->size(); }
+
+        std::shared_ptr<C> next() override
+        {
+            if (!has_next()) {
+                BOOST_THROW_EXCEPTION(exception::no_such_element(
+                  "No more elements in the iterated collection"));
+            }
+            return std::shared_ptr<C>(entries_, &(*entries_)[next_++]);
+        }
+
+        void remove() override
+        {
+            BOOST_THROW_EXCEPTION(
+              exception::unsupported_operation("Removing is not supported"));
+        }
+
+    private:
+        util::read_section section_;
+        std::shared_ptr<std::vector<NearCacheEvictableSamplingEntry>> entries_ =
+          std::make_shared<std::vector<NearCacheEvictableSamplingEntry>>();
+        std::size_t next_{ 0 };
+    };
+
     serialization::pimpl::SerializationService& serialization_service_;
 };
 } // namespace store

@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <vector>
 #include <mutex>
 #include <condition_variable>
@@ -115,10 +117,13 @@ public:
      */
     std::vector<boost::optional<E>> results()
     {
+        for (auto& f : futures_) {
+            f.wait();
+        }
+        outstanding_.clear();
         std::vector<boost::optional<E>> result;
         result.reserve(futures_.size());
-        auto result_futures = when_all(futures_.begin(), futures_.end());
-        for (auto& f : result_futures.get()) {
+        for (auto& f : futures_) {
             result.emplace_back(f.get());
         }
         return result;
@@ -138,6 +143,7 @@ public:
         down();
 
         futures_.push_back(future.share());
+        outstanding_.push_back(futures_.back());
     }
 
 private:
@@ -149,30 +155,39 @@ private:
 
     void down()
     {
-        int usedPermits = 0;
-        for (auto& f : futures_) {
-            if (!f.is_ready()) {
-                ++usedPermits;
-            }
+        if (outstanding_.size() < permits_) {
+            return;
         }
-        if (usedPermits >= permits_) {
-            decltype(futures_) outStandingFutures;
-            for (auto& f : futures_) {
-                if (!f.is_ready()) {
-                    outStandingFutures.push_back(f);
-                }
-            }
-
-            if (!outStandingFutures.empty()) {
-                boost::when_any(outStandingFutures.begin(),
-                                outStandingFutures.end())
-                  .get();
-            }
+        remove_completed();
+        if (outstanding_.size() < permits_) {
+            return;
         }
+        // Most calls complete in the order they were made. To wait for the
+        // oldest one costs a single wait, to wait for any of them a
+        // registration with each.
+        if (outstanding_.front().wait_for(boost::chrono::milliseconds(1)) !=
+            boost::future_status::ready) {
+            boost::wait_for_any(outstanding_.begin(), outstanding_.end());
+        }
+        remove_completed();
     }
 
-    int permits_;
+    void remove_completed()
+    {
+        outstanding_.erase(
+          std::remove_if(outstanding_.begin(),
+                         outstanding_.end(),
+                         [](const boost::shared_future<boost::optional<E>>& f) {
+                             return f.is_ready();
+                         }),
+          outstanding_.end());
+    }
+
+    std::size_t permits_;
+    /// All futures, in the order they were added
     std::vector<boost::shared_future<boost::optional<E>>> futures_;
+    /// The ones which were not completed when they were last looked at
+    std::vector<boost::shared_future<boost::optional<E>>> outstanding_;
 };
 } // namespace client
 } // namespace hazelcast

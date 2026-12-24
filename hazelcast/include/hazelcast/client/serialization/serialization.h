@@ -18,8 +18,11 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <type_traits>
+#include <algorithm>
+#include <mutex>
 
 #include <boost/any.hpp>
+#include <boost/container/small_vector.hpp>
 #include <boost/optional.hpp>
 #include <boost/optional/optional_io.hpp>
 #include <boost/uuid/uuid.hpp>
@@ -27,11 +30,13 @@
 #include "hazelcast/client/hazelcast_json_value.h"
 #include "hazelcast/client/serialization/pimpl/data_input.h"
 #include "hazelcast/client/serialization/pimpl/data.h"
+#include "hazelcast/client/serialization/pimpl/lookup_key.h"
 #include "hazelcast/client/serialization/pimpl/data_output.h"
 #include "hazelcast/client/serialization/generic_record.h"
 #include "hazelcast/client/serialization_config.h"
 #include "hazelcast/client/partition_aware.h"
 #include "hazelcast/util/SynchronizedMap.h"
+#include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/Disposable.h"
 #include "hazelcast/client/big_decimal.h"
 #include "hazelcast/client/local_time.h"
@@ -184,6 +189,7 @@ class PortableContext;
 class ClassDefinitionContext;
 class ClassDefinitionWriter;
 class DefaultPortableWriter;
+class PortableReaderBase;
 class DefaultPortableReader;
 class MorphingPortableReader;
 class PortableSerializer;
@@ -663,9 +669,16 @@ public:
                                     const ClassDefinition& definition);
 
 private:
+    friend class pimpl::PortableReaderBase;
+
     int factory_id_;
     int class_id_;
     int version_;
+
+    /**
+     * @return nullptr if there is no field of this name
+     */
+    const FieldDefinition* find_field(const std::string& field_name) const;
 
     ClassDefinition(const ClassDefinition&) = delete;
 
@@ -774,6 +787,19 @@ public:
       std::shared_ptr<serialization::global_serializer> global_serializer);
 
     /**
+     * Internal API. Constructor which reads the bytes where they are: they
+     * must outlive the input.
+     */
+    object_data_input(
+      boost::endian::order byte_order,
+      boost::span<const byte> buffer,
+      int offset,
+      pimpl::PortableSerializer& portable_ser,
+      pimpl::compact_stream_serializer& compact_ser,
+      pimpl::DataSerializer& data_ser,
+      std::shared_ptr<serialization::global_serializer> global_serializer);
+
+    /**
      * @return the object read
      * @throws io if it reaches end of file before finish reading
      */
@@ -858,7 +884,9 @@ public:
       pimpl::PortableSerializer* portable_ser = nullptr,
       pimpl::compact_stream_serializer* compact_ser = nullptr,
       std::shared_ptr<serialization::global_serializer> global_serializer =
-        nullptr);
+        nullptr,
+      size_t initial_capacity = pimpl::data_output::DEFAULT_SIZE,
+      bool room_ahead = false);
 
     template<typename T>
     void write_object(const T* object);
@@ -934,7 +962,7 @@ public:
     inline void write_bytes(const T& s)
     {
         for (auto c : s) {
-            output_stream_.push_back(c);
+            append_few(static_cast<byte>(c));
         }
     }
 
@@ -1106,6 +1134,10 @@ public:
     }
 };
 
+/// Read for each portable object, and changed only for a new class
+template<typename K, typename V>
+using lookup_map = util::sharded_map<K, V, std::hash<K>, util::plain_key<K>, 0>;
+
 class HAZELCAST_API PortableContext
 {
 public:
@@ -1116,6 +1148,15 @@ public:
     void set_class_version(int factory_id, int class_id, int version);
 
     std::shared_ptr<ClassDefinition> lookup_class_definition(int factory_id,
+                                                             int class_id,
+                                                             int version);
+
+    /**
+     * Like lookup_class_definition, for a user which does not outlive this
+     * context. The pointer counts no reference: the threads which read and
+     * write objects of a class would all wait for the one counter of it.
+     */
+    std::shared_ptr<ClassDefinition> borrow_class_definition(int factory_id,
                                                              int class_id,
                                                              int version);
 
@@ -1300,7 +1341,10 @@ private:
 
     void operator=(const PortableContext&) = delete;
 
-    util::SynchronizedMap<int, ClassDefinitionContext> class_def_context_map_;
+    /// Every portable object which is written or read looks its class up: the
+    /// maps take no lock for that. Nothing is removed from them.
+    lookup_map<int, ClassDefinitionContext> class_def_context_map_;
+    std::mutex creation_mutex_;
     const serialization_config& serialization_config_;
 };
 
@@ -1315,6 +1359,9 @@ public:
 
     std::shared_ptr<ClassDefinition> lookup(int, int);
 
+    /// @return null if there is none; valid as long as this context
+    ClassDefinition* find(int class_id, int version) const;
+
     std::shared_ptr<ClassDefinition> register_class_definition(
       std::shared_ptr<ClassDefinition>);
 
@@ -1322,8 +1369,10 @@ private:
     int64_t combine_to_long(int x, int y) const;
 
     const int factory_id_;
-    util::SynchronizedMap<long long, ClassDefinition> versioned_definitions_;
-    util::SynchronizedMap<int, int> current_class_versions_;
+    /// Held for a change of the maps below
+    std::mutex mutex_;
+    lookup_map<long long, ClassDefinition> versioned_definitions_;
+    lookup_map<int, int> current_class_versions_;
     PortableContext* portable_context_;
 };
 
@@ -1780,7 +1829,7 @@ public:
     object_data_output& get_raw_data_output();
 
     template<typename T>
-    void write(const std::string& field_name, T value)
+    void write(const std::string& field_name, const T& value)
     {
         typedef typename std::remove_pointer<typename std::remove_reference<
           typename std::remove_cv<T>::type>::type>::type value_type;
@@ -1812,7 +1861,11 @@ private:
     object_data_output& object_data_output_;
     size_t begin_;
     size_t offset_;
-    std::unordered_set<std::string> written_fields_;
+    /**
+     * By the index of the field in the class definition: true when the field
+     * was written.
+     */
+    boost::container::small_vector<bool, 64> written_fields_;
     std::shared_ptr<ClassDefinition> cd_;
 };
 } // namespace pimpl
@@ -1841,37 +1894,48 @@ public:
     template<typename T>
     inline data to_data(const T* object)
     {
-        object_data_output output(
-          serialization_config_.get_byte_order(),
-          false,
-          &portable_serializer_,
-          &compact_serializer_,
-          serialization_config_.get_global_serializer());
+        object_data_output output(serialization_config_.get_byte_order(),
+                                  false,
+                                  &portable_serializer_,
+                                  &compact_serializer_,
+                                  serialization_config_.get_global_serializer(),
+                                  start_size<T>(),
+                                  true);
 
         write_hash<T>(object, output);
 
         output.write_object<T>(object);
 
-        return { std::move(output).to_byte_array(),
+        return { bytes_of<T>(output),
                  std::move(output.schemas_will_be_replicated_) };
     }
 
     template<typename T>
     inline data to_data(const T& object)
     {
-        object_data_output output(
-          serialization_config_.get_byte_order(),
-          false,
-          &portable_serializer_,
-          &compact_serializer_,
-          serialization_config_.get_global_serializer());
+        object_data_output output(serialization_config_.get_byte_order(),
+                                  false,
+                                  &portable_serializer_,
+                                  &compact_serializer_,
+                                  serialization_config_.get_global_serializer(),
+                                  start_size<T>(),
+                                  true);
 
         write_hash<T>(&object, output);
 
         output.write_object<T>(object);
 
-        return { std::move(output).to_byte_array(),
+        return { bytes_of<T>(output),
                  std::move(output.schemas_will_be_replicated_) };
+    }
+
+    /// @param number an integer of at least 16 bits
+    template<typename T>
+    lookup_key to_lookup_key(T number) const
+    {
+        return lookup_key(number,
+                          static_cast<int32_t>(hz_serializer<T>::get_type_id()),
+                          serialization_config_.get_byte_order());
     }
 
     template<typename T>
@@ -1899,23 +1963,54 @@ public:
         std::is_same<T, typed_data>::value),
       boost::optional<T>>::type inline to_object(const data& data)
     {
-        if (is_null_data(data)) {
+        return to_object<T>(boost::span<const byte>(data.to_byte_array()));
+    }
+
+    /**
+     * Reads an object from the bytes of a data without copying them into
+     * one.
+     */
+    template<typename T>
+    typename std::enable_if<
+      !(std::is_same<T, const char*>::value ||
+        std::is_same<T, const char*>::value ||
+        std::is_same<T, typed_data>::value),
+      boost::optional<T>>::type inline to_object(boost::span<const byte> bytes)
+    {
+        // The layout of data: the partition hash, the type id, then the
+        // object. Constant 4 is data::TYPE_OFFSET and 8 is data::DATA_OFFSET.
+        // Windows DLL export does not let usage of static member.
+        if (bytes.size() < 8) {
+            return boost::none;
+        }
+        auto type_id = static_cast<int32_t>(
+          boost::endian::
+            endian_load<boost::uint32_t, 4, boost::endian::order::big>(
+              bytes.data() + 4));
+        if (bytes.size() == 8 &&
+            type_id == static_cast<int32_t>(
+                         serialization_constants::CONSTANT_TYPE_NULL)) {
             return boost::none;
         }
 
-        int32_t typeId = data.get_type();
-
-        // Constant 8 is Data::DATA_OFFSET. Windows DLL export does not
-        // let usage of static member.
         object_data_input objectDataInput(
           serialization_config_.get_byte_order(),
-          data.to_byte_array(),
+          bytes,
           8,
           portable_serializer_,
           compact_serializer_,
           data_serializer_,
           serialization_config_.get_global_serializer());
-        return objectDataInput.read_object<T>(typeId);
+        return objectDataInput.read_object<T>(type_id);
+    }
+
+    template<typename T>
+    typename std::enable_if<
+      std::is_same<T, typed_data>::value,
+      boost::optional<T>>::type inline to_object(boost::span<const byte> bytes)
+    {
+        return to_object<T>(
+          data(std::vector<byte>(bytes.begin(), bytes.end())));
     }
 
     template<typename T>
@@ -1962,6 +2057,51 @@ public:
     object_data_output new_output_stream();
 
 private:
+    /**
+     * The size which the last object of type T took that this thread made
+     * data of, and at least the default. The buffer of the next one starts
+     * with this size: an object larger than the default would grow its buffer
+     * several times, with an allocation and a copy each time. A number never
+     * needs more than its hash, its type and eight bytes.
+     */
+    template<typename T>
+    static size_t& last_size()
+    {
+        static thread_local size_t size = default_size();
+        return size;
+    }
+
+    template<typename T>
+    static size_t start_size()
+    {
+        return std::is_arithmetic<T>::value ? 16 : last_size<T>();
+    }
+
+    // By value: the constant is not defined outside its class, so nothing
+    // here may refer to it
+    static size_t default_size() { return pimpl::data_output::DEFAULT_SIZE; }
+
+    /// @return the bytes written to the output; remembers their number
+    template<typename T>
+    static std::vector<byte> bytes_of(object_data_output& output)
+    {
+        auto bytes = std::move(output).to_byte_array();
+        if (std::is_arithmetic<T>::value) {
+            return bytes;
+        }
+        // An object which is larger than this starts with this size
+        const size_t largest_start = 64 * 1024;
+        last_size<T>() =
+          (std::min)((std::max)(bytes.size(), default_size()), largest_start);
+        if (bytes.capacity() > default_size() &&
+            bytes.capacity() / 2 > bytes.size()) {
+            // Much smaller than the object before it: does not keep the room
+            // which that one needed
+            std::vector<byte>(bytes.begin(), bytes.end()).swap(bytes);
+        }
+        return bytes;
+    }
+
     SerializationService(const SerializationService&) = delete;
 
     SerializationService& operator=(const SerializationService&) = delete;
@@ -2704,7 +2844,13 @@ template<typename T>
 void
 PortableSerializer::write_internal(const T& object, object_data_output& out)
 {
-    auto cd = context_.lookup_or_register_class_definition<T>(object);
+    auto cd = context_.borrow_class_definition(
+      hz_serializer<T>::get_factory_id(),
+      hz_serializer<T>::get_class_id(),
+      PortableVersionHelper::get_version<T>(context_.get_version()));
+    if (!cd) {
+        cd = context_.lookup_or_register_class_definition<T>(object);
+    }
     write_internal(object, cd, out);
 }
 

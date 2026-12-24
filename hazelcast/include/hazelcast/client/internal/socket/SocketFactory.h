@@ -17,6 +17,7 @@
 
 #include <memory>
 
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/util/export.h"
 
 #ifdef HZ_BUILD_WITH_SSL
@@ -54,6 +55,7 @@ public:
       const address& address,
       std::chrono::milliseconds& connect_timeout_in_millis,
       boost::asio::io_context& io,
+      write_threads& writers,
       boost::asio::ip::tcp::resolver& resolver);
 
 private:

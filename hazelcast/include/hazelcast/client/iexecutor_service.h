@@ -444,22 +444,12 @@ private:
       int partition_id)
     {
         auto uuid = context_.random_uuid();
-
-        auto f = invoke_on_partition_internal(task_data, partition_id, uuid);
-
-        return check_sync<T>(f, uuid, partition_id, prevent_sync);
-    }
-
-    std::pair<boost::future<protocol::ClientMessage>,
-              std::shared_ptr<spi::impl::ClientInvocation>>
-    invoke_on_partition_internal(const serialization::pimpl::data& task_data,
-                                 int partition_id,
-                                 boost::uuids::uuid uuid)
-    {
-        return invoke_on_partition_owner(
+        auto request =
           protocol::codec::executorservice_submittopartition_encode(
-            name_, uuid, task_data),
-          partition_id);
+            name_, uuid, task_data);
+
+        return invoke_and_get_promise<T>(
+          request, partition_id, uuid, partition_id, member(), prevent_sync);
     }
 
     template<typename HazelcastSerializable, typename T, typename K>
@@ -495,93 +485,79 @@ private:
       const member& member,
       bool prevent_sync)
     {
-        boost::uuids::uuid uuid = context_.random_uuid();
+        auto uuid = context_.random_uuid();
+        auto request = protocol::codec::executorservice_submittomember_encode(
+          name_, uuid, to_data(task), member.get_uuid());
 
-        auto f =
-          invoke_on_target_internal<HazelcastSerializable>(task, member, uuid);
-
-        return check_sync<T>(f, uuid, -1, member, prevent_sync);
+        return invoke_and_get_promise<T>(
+          request, member.get_uuid(), uuid, -1, member, prevent_sync);
     }
 
-    template<typename HazelcastSerializable>
-    std::pair<boost::future<protocol::ClientMessage>,
-              std::shared_ptr<spi::impl::ClientInvocation>>
-    invoke_on_target_internal(const HazelcastSerializable& task,
-                              const member& member,
-                              boost::uuids::uuid uuid)
-    {
-        return invoke_on_target(
-          protocol::codec::executorservice_submittomember_encode(
-            name_, uuid, to_data(task), member.get_uuid()),
-          member.get_uuid());
-    }
-
-    std::pair<boost::future<protocol::ClientMessage>,
-              std::shared_ptr<spi::impl::ClientInvocation>>
-    invoke_on_partition_owner(protocol::ClientMessage&& request,
-                              int partition_id);
-
-    std::pair<boost::future<protocol::ClientMessage>,
-              std::shared_ptr<spi::impl::ClientInvocation>>
-    invoke_on_target(protocol::ClientMessage&& request,
-                     boost::uuids::uuid target);
-
-    template<typename T>
-    executor_promise<T> check_sync(
-      std::pair<boost::future<protocol::ClientMessage>,
-                std::shared_ptr<spi::impl::ClientInvocation>>& future_pair,
-      boost::uuids::uuid uuid,
-      int partition_id,
-      bool prevent_sync)
-    {
-        return check_sync<T>(
-          future_pair, uuid, partition_id, member(), prevent_sync);
-    }
-
-    template<typename T>
+    /// @param target the partition id or the uuid of the member
+    template<typename T, typename Target>
     typename std::enable_if<!std::is_same<executor_marker, T>::value,
                             executor_promise<T>>::type
-    check_sync(
-      std::pair<boost::future<protocol::ClientMessage>,
-                std::shared_ptr<spi::impl::ClientInvocation>>& future_pair,
-      boost::uuids::uuid uuid,
-      int partition_id,
-      const member& member,
-      bool prevent_sync)
+    invoke_and_get_promise(protocol::ClientMessage& request,
+                           const Target& target,
+                           boost::uuids::uuid uuid,
+                           int partition_id,
+                           const member& member,
+                           bool prevent_sync)
     {
-        bool sync = is_sync_computation(prevent_sync);
-        auto objectFuture = to_object<T>(
-          decode<serialization::pimpl::data>(std::move(future_pair.first)));
-        if (sync) {
-            objectFuture.wait();
+        // The decoder may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto decoder =
+          [&serialization_service](protocol::ClientMessage& response) {
+              auto value = response.get_first_optional_var_sized_bytes();
+              return value ? serialization_service.template to_object<T>(*value)
+                           : boost::optional<T>();
+          };
+        auto result = spi::impl::make_decoded_result<boost::optional<T>>(
+          std::move(decoder), invocation_anchors_->guard_of_this_thread());
+        auto invocation = invoke_on(target, request, result);
+        auto future = spi::impl::future_of(std::move(result));
+        if (is_sync_computation(prevent_sync)) {
+            future.wait();
         }
 
-        return executor_promise<T>(objectFuture,
+        return executor_promise<T>(future,
                                    uuid,
                                    partition_id,
                                    member.get_uuid(),
                                    get_context(),
-                                   future_pair.second);
+                                   invocation);
     }
 
-    template<typename T>
+    /// For a command whose result nobody asks for
+    template<typename T, typename Target>
     typename std::enable_if<std::is_same<executor_marker, T>::value,
                             executor_promise<T>>::type
-    check_sync(
-      std::pair<boost::future<protocol::ClientMessage>,
-                std::shared_ptr<spi::impl::ClientInvocation>>& future_pair,
-      boost::uuids::uuid uuid,
-      int partition_id,
-      const member& member,
-      bool prevent_sync)
+    invoke_and_get_promise(protocol::ClientMessage& request,
+                           const Target& target,
+                           boost::uuids::uuid /* uuid */,
+                           int /* partition_id */,
+                           const member& /* member */,
+                           bool prevent_sync)
     {
-        bool sync = is_sync_computation(prevent_sync);
-        if (sync) {
-            future_pair.first.get();
+        auto result = make_result<void>();
+        invoke_on(target, request, result);
+        auto future = spi::impl::future_of(std::move(result));
+        if (is_sync_computation(prevent_sync)) {
+            future.get();
         }
 
         return executor_promise<T>(get_context());
     }
+
+    std::shared_ptr<spi::impl::ClientInvocation> invoke_on(
+      int partition_id,
+      protocol::ClientMessage& request,
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
+
+    std::shared_ptr<spi::impl::ClientInvocation> invoke_on(
+      boost::uuids::uuid member,
+      protocol::ClientMessage& request,
+      const boost::shared_ptr<spi::impl::invocation_result>& result);
 
     bool is_sync_computation(bool prevent_sync);
 

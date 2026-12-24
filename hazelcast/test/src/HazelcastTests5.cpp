@@ -18,6 +18,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <ostream>
 #include <regex>
 #include <string>
@@ -44,23 +45,35 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/DefaultNearCache.h>
+#include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
 #include <hazelcast/client/internal/socket/SSLSocket.h>
+#include <hazelcast/client/internal/socket/TcpSocket.h>
 #include <hazelcast/client/multi_map.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/proxy/PNCounterImpl.h>
+#include <hazelcast/client/proxy/SerializingProxy.h>
 #include <hazelcast/client/query/predicates.h>
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/protocol/codec/codecs.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
+#include <hazelcast/client/spi/impl/invocation_result.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientPartitionServiceImpl.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
+#include "hazelcast/util/SampleableConcurrentHashMap.h"
+#include "hazelcast/util/read_section.h"
+#include "hazelcast/util/sharded_map.h"
+#include "hazelcast/util/striped_counter.h"
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
+#include <hazelcast/util/lifetime_guard.h>
 
 #include "ClientTest.h"
 #include "HazelcastServer.h"
@@ -259,6 +272,56 @@ TEST_F(CallIdSequenceWithBackpressureTest, whenComplete_thenTailIncrements)
 
     ASSERT_EQ(oldSequence, sequence.get_last_call_id());
     ASSERT_EQ(oldTail + 1, sequence.get_tail());
+}
+
+} // namespace test
+} // namespace client
+} // namespace hazelcast
+
+namespace hazelcast {
+namespace client {
+namespace test {
+
+namespace {
+struct serializing_proxy : public proxy::SerializingProxy
+{
+    using proxy::SerializingProxy::then_optional;
+};
+
+boost::future<boost::optional<std::string>>
+to_optional_string(boost::future<int> f)
+{
+    return serializing_proxy::then_optional(
+      std::move(f), [](boost::future<int> f) {
+          auto i = f.get();
+          return boost::make_optional(i != 0, std::to_string(i));
+      });
+}
+} // namespace
+
+// If the futures are made by then(), this aborts with Boost 1.91 and later in a
+// build with assertions.
+TEST(OptionalFutureTest, an_empty_optional_is_a_value)
+{
+    for (int i : { 0, 1 }) {
+        auto expected = boost::make_optional(i != 0, std::to_string(i));
+        auto ready = to_optional_string(boost::make_ready_future(i));
+        ASSERT_EQ(expected, ready.get());
+
+        boost::promise<int> promise;
+        auto shared = to_optional_string(promise.get_future()).share();
+        ASSERT_FALSE(shared.is_ready());
+        promise.set_value(i);
+        ASSERT_TRUE(shared.is_ready());
+        ASSERT_EQ(expected, shared.get());
+    }
+}
+
+TEST(OptionalFutureTest, an_exception_is_passed_on)
+{
+    auto f = to_optional_string(boost::make_exceptional_future<int>(
+      exception::illegal_state("OptionalFutureTest", "expected")));
+    ASSERT_THROW(f.get(), exception::illegal_state);
 }
 
 } // namespace test
@@ -929,23 +992,21 @@ protected:
 
         f();
 
-        // if near cache is enabled
-        if (nearCacheStatsImpl) {
-            ASSERT_TRUE_EVENTUALLY(
-              initialInvalidationRequests <
-              nearCacheStatsImpl->get_invalidation_requests());
-            // When ttl expires at server, the server sends another
-            // invalidation.
-            ASSERT_EQ_EVENTUALLY(
-              initialInvalidationRequests + 2,
-              nearCacheStatsImpl->get_invalidation_requests());
-        } else {
+        // if near cache is disabled
+        if (!nearCacheStatsImpl) {
             // trigger eviction
             ASSERT_TRUE_EVENTUALLY(
               (!map->get<std::string, std::string>("key1").get().has_value()));
         }
 
         ASSERT_OPEN_EVENTUALLY(expiry);
+        if (nearCacheStatsImpl) {
+            // Two from the client, one from the server for the write and one
+            // for the expiry
+            ASSERT_EQ_EVENTUALLY(
+              initialInvalidationRequests + 4,
+              nearCacheStatsImpl->get_invalidation_requests());
+        }
         ASSERT_TRUE(map->remove_entry_listener(id).get());
     }
 
@@ -3565,6 +3626,71 @@ TEST_P(ClientMapTest, testSubmitToKey)
     ASSERT_EQ(4 * processor.get_multiplier(), result.value());
 }
 
+TEST_P(ClientMapTest, testEntryProcessorsInvalidateNearCache)
+{
+    auto stats = employees_->get_local_map_stats().get_near_cache_stats();
+    if (!stats) {
+        return;
+    }
+    employees_->put(4, employee("mehmet", 21)).get();
+    EntryMultiplier processor(4);
+    // The invalidation of the put above can arrive late
+    auto cached = [&]() {
+        employees_->get<int, employee>(4).get();
+        return stats->get_owned_entry_count() == 1;
+    };
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->submit_to_key<int, int>(4, processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->execute_on_keys<int, int>({ 4 }, processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->execute_on_entries<int, int>(processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_
+      ->execute_on_entries<int, int>(
+        processor,
+        query::equal_predicate(
+          client_, query::query_constants::KEY_ATTRIBUTE_NAME, 4))
+      .get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+}
+
+TEST_P(ClientMapTest, testReadDuringEntryProcessorKeepsNoOldValue)
+{
+    auto stats = employees_->get_local_map_stats().get_near_cache_stats();
+    if (!stats) {
+        return;
+    }
+    auto other_client = new_client(get_config()).get();
+    auto other_map = other_client.get_map(employees_->get_name()).get();
+    EntryMultiplier processor(4);
+    employees_->put(4, employee("mehmet", 21)).get();
+    // The invalidation of the put above can arrive late
+    auto cached = [&]() {
+        employees_->get<int, employee>(4).get();
+        return stats->get_owned_entry_count() == 1;
+    };
+
+    for (bool submit : { false, true }) {
+        // The processor waits on the member for the lock, a read does not
+        other_map->lock(4).get();
+        auto done = submit ? employees_->submit_to_key<int, int>(4, processor)
+                           : employees_->execute_on_key<int, int>(4, processor);
+        ASSERT_TRUE_EVENTUALLY(cached());
+        other_map->unlock(4).get();
+        done.get();
+        ASSERT_EQ(0, stats->get_owned_entry_count()) << "submit " << submit;
+    }
+    other_client.shutdown().get();
+}
+
 TEST_P(ClientMapTest, testExecuteOnNonExistentKey)
 {
     EntryMultiplier processor(4);
@@ -4094,6 +4220,23 @@ TEST_P(ClientMapTest, testExtendedAsciiString)
     ASSERT_EQ(value, actualValue.value());
 }
 
+TEST_P(ClientMapTest, gets_the_same_proxy_until_it_is_destroyed)
+{
+    auto name = get_test_name() + "_proxy";
+    auto map = client_.get_map(name).get();
+    ASSERT_EQ(map, client_.get_map(name).get());
+    ASSERT_NE(map, client_.get_map(name + "2").get());
+    // A structure of another kind may have the same name
+    ASSERT_EQ(name, client_.get_queue(name).get()->get_name());
+    map->put(1, 1).get();
+
+    map->destroy().get();
+
+    auto created_again = client_.get_map(name).get();
+    ASSERT_NE(map, created_again);
+    ASSERT_EQ(0, created_again->size().get());
+}
+
 TEST_P(ClientMapTest, testWithGetDistrubtedObject)
 {
     auto tmp_imap = client_.get_distributed_object<imap>(get_test_name()).get();
@@ -4270,10 +4413,86 @@ protected:
           }));
     }
 
+    // What sending the request does: a response with another id is taken for
+    // the one of an earlier attempt
+    static void set_correlation_id(const invocation_ptr& invocation, int64_t id)
+    {
+        invocation->correlation_id_.store(id);
+    }
+
+    static void check_response_while_connection_closes(
+      hazelcast_client& client,
+      const std::function<void(spi::impl::ClientInvocationServiceImpl&,
+                               spi::impl::ClientInvocation&)>& end_call);
+
     static HazelcastServer* member_;
 };
 
 HazelcastServer* client_invocation_test::member_ = nullptr;
+
+// A call whose backup never acknowledges ends after the backup timeout, and the
+// task that ends it goes on with the next one.
+TEST_F(client_invocation_test, backup_timeout_ends_one_call_after_the_other)
+{
+    for (const bool fail : { false, true }) {
+        client_config cfg = get_config();
+        cfg.set_property(client_properties::OPERATION_BACKUP_TIMEOUT_MILLIS,
+                         "100");
+        cfg.set_property(
+          client_properties::FAIL_ON_INDETERMINATE_OPERATION_STATE,
+          fail ? "true" : "false");
+        // Deleted only if the calls end: a shutdown would wait for a task that
+        // is blocked.
+        auto client = new hazelcast_client(new_client(std::move(cfg)).get());
+        spi::ClientContext context{ *client };
+        auto& service = context.get_invocation_service();
+        auto connection =
+          context.get_connection_manager().get_random_connection();
+        ASSERT_TRUE(connection);
+
+        // The client itself does not use negative ids
+        for (const int64_t id : { -1, -2 }) {
+            auto request = protocol::codec::client_ping_encode();
+            request.set_correlation_id(id);
+            auto invocation = spi::impl::ClientInvocation::create(
+              context, request, "ping", connection);
+            set_correlation_id(invocation, id);
+            auto result = invocation->get_promise().get_future();
+            service.register_invocation(id, invocation);
+            invocation->set_send_connection(connection);
+
+            // The response of the primary. A response has its number of backups
+            // where a request has the partition id.
+            auto response = std::make_shared<protocol::ClientMessage>(
+              protocol::codec::client_ping_encode());
+            response->set_correlation_id(id);
+            response->set_partition_id(1);
+            const auto answered = std::chrono::steady_clock::now();
+            invocation->notify(response);
+
+            ASSERT_EQ(boost::future_status::ready,
+                      result.wait_for(boost::chrono::seconds(30)))
+              << "fail " << fail << ", call " << id;
+            ASSERT_GE(std::chrono::steady_clock::now() - answered,
+                      std::chrono::milliseconds(100));
+            if (fail) {
+                ASSERT_THROW(result.get(),
+                             exception::indeterminate_operation_state);
+            } else {
+                ASSERT_NO_THROW(result.get());
+            }
+        }
+
+        // The task has ended after this
+        client->shutdown().get();
+        ASSERT_FALSE(service.get_invocation(-1));
+        ASSERT_FALSE(service.get_invocation(-2));
+
+        // A connection must not outlive its client
+        connection.reset();
+        delete client;
+    }
+}
 
 TEST_F(client_invocation_test,
        benign_double_completion_with_same_response_is_logged_at_finest)
@@ -4309,6 +4528,176 @@ TEST_F(client_invocation_test,
     client.shutdown().get();
 }
 
+TEST_F(client_invocation_test, keeps_a_request_given_by_reference_inside)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+
+    auto request = protocol::codec::client_ping_encode();
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "ping");
+    auto message = invocation->get_client_message();
+    ASSERT_EQ("client.ping", message->get_operation_name());
+    ASSERT_EQ(message.get(),
+              spi::impl::ClientInvocation::client_message_of(invocation).get());
+
+    // The message is a part of the invocation
+    const auto* first_byte = reinterpret_cast<const char*>(invocation.get());
+    const auto* message_at = reinterpret_cast<const char*>(message.get());
+    ASSERT_GE(message_at, first_byte);
+    ASSERT_LT(message_at, first_byte + sizeof(spi::impl::ClientInvocation));
+
+    // so a pointer to the message, such as the one a connection holds while
+    // it writes the request, keeps the invocation
+    std::weak_ptr<spi::impl::ClientInvocation> watch = invocation;
+    invocation.reset();
+    ASSERT_FALSE(watch.expired());
+    ASSERT_EQ("client.ping", message->get_operation_name());
+    message.reset();
+    ASSERT_TRUE(watch.expired());
+
+    // A message given as a shared pointer stays where it is
+    auto shared = std::make_shared<protocol::ClientMessage>(
+      protocol::codec::client_ping_encode());
+    const auto* shared_at = shared.get();
+    auto second =
+      spi::impl::ClientInvocation::create(context, std::move(shared), "ping");
+    ASSERT_EQ(shared_at, second->get_client_message().get());
+    ASSERT_EQ(shared_at,
+              spi::impl::ClientInvocation::client_message_of(second).get());
+
+    client.shutdown().get();
+}
+
+// Requests are written by whichever thread becomes the writer of the
+// connection: the caller, or the output thread. The member applies the puts to
+// a key in the order they arrive, so the last value proves the order held.
+TEST_F(client_invocation_test, concurrent_async_puts_keep_their_order)
+{
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(random_map_name()).get();
+    constexpr int threads = 8;
+    constexpr int puts = 2000;
+    std::vector<std::thread> writers;
+    for (int t = 0; t < threads; ++t) {
+        writers.emplace_back([&map, t]() {
+            std::vector<boost::future<boost::optional<int>>> results;
+            results.reserve(puts);
+            for (int i = 0; i < puts; ++i) {
+                results.push_back(map->put<int, int>(t, i));
+            }
+            for (auto& r : results) {
+                r.get();
+            }
+        });
+    }
+    for (auto& w : writers) {
+        w.join();
+    }
+    for (int t = 0; t < threads; ++t) {
+        auto value = map->get<int, int>(t).get();
+        ASSERT_TRUE(value.has_value());
+        ASSERT_EQ(puts - 1, *value) << "key " << t;
+    }
+    client.shutdown().get();
+}
+
+// The response of a call can arrive while notify_connection_closed() fails the
+// calls of its connection one by one. If the call still waits for its backup,
+// it has to stay registered: the ack is looked up in the registry, and the
+// backup timeout goes through it. end_call gets the call that waits, and has
+// to complete it.
+void
+client_invocation_test::check_response_while_connection_closes(
+  hazelcast_client& client,
+  const std::function<void(spi::impl::ClientInvocationServiceImpl&,
+                           spi::impl::ClientInvocation&)>& end_call)
+{
+    spi::ClientContext context{ client };
+    auto& service = context.get_invocation_service();
+    auto connection = context.get_connection_manager().get_random_connection();
+    ASSERT_TRUE(connection);
+
+    // Two calls in flight on the connection. Negative ids are not used by the
+    // client itself.
+    const int64_t ids[] = { -1, -2 };
+    std::shared_ptr<spi::impl::ClientInvocation> calls[2];
+    boost::future<bool> failed[2];
+    for (int i = 0; i < 2; ++i) {
+        auto request = protocol::codec::client_ping_encode();
+        request.set_correlation_id(ids[i]);
+        calls[i] = spi::impl::ClientInvocation::create(
+          context, request, "ping", connection);
+        calls[i]->correlation_id_.store(ids[i]);
+        service.register_invocation(ids[i], calls[i]);
+        calls[i]->set_send_connection(connection);
+    }
+    for (int i = 0; i < 2; ++i) {
+        // Runs inside notify_connection_closed(), as soon as this call has
+        // failed: the primary of the other call answers, with one backup. It
+        // runs at the end of the test for a call that never completed, when
+        // the other one may be gone.
+        std::weak_ptr<spi::impl::ClientInvocation> other = calls[1 - i];
+        const int64_t other_id = ids[1 - i];
+        failed[i] = calls[i]->get_promise().get_future().then(
+          boost::launch::sync,
+          [other, other_id](boost::future<protocol::ClientMessage> f) {
+              auto response = std::make_shared<protocol::ClientMessage>(
+                protocol::codec::client_ping_encode());
+              response->set_correlation_id(other_id);
+              // a response has its number of backups at this place
+              response->set_partition_id(1);
+              if (auto call = other.lock()) {
+                  call->notify(response);
+              }
+              return f.has_exception();
+          });
+    }
+
+    service.notify_connection_closed(connection, "test");
+
+    // The order of the two calls is not defined
+    const int first = failed[0].is_ready() ? 0 : 1;
+    const int second = 1 - first;
+    ASSERT_TRUE(failed[first].is_ready());
+    ASSERT_TRUE(failed[first].get());
+    ASSERT_FALSE(service.get_invocation(ids[first]));
+
+    ASSERT_FALSE(failed[second].is_ready());
+    auto waiting = service.get_invocation(ids[second]);
+    ASSERT_TRUE(waiting) << "nothing can complete the call any more";
+
+    end_call(service, *waiting);
+    ASSERT_TRUE(failed[second].is_ready());
+    ASSERT_FALSE(failed[second].get());
+    ASSERT_FALSE(service.get_invocation(ids[second]));
+}
+
+TEST_F(client_invocation_test,
+       call_answered_while_the_connection_closes_ends_with_the_backup_ack)
+{
+    auto client = new_client(get_config()).get();
+    check_response_while_connection_closes(
+      client,
+      [](spi::impl::ClientInvocationServiceImpl&,
+         spi::impl::ClientInvocation& call) { call.notify_backup(); });
+    client.shutdown().get();
+}
+
+TEST_F(client_invocation_test,
+       call_answered_while_the_connection_closes_ends_with_the_backup_timeout)
+{
+    auto client = new_client(get_config()).get();
+    check_response_while_connection_closes(
+      client,
+      [](spi::impl::ClientInvocationServiceImpl& service,
+         spi::impl::ClientInvocation&) {
+          // Every call that waits for a backup is over this timeout
+          service.check_backup_timeouts(std::chrono::milliseconds(-1));
+      });
+    client.shutdown().get();
+}
+
 TEST_F(
   client_invocation_test,
   suspicious_double_completion_with_different_response_is_logged_at_warning)
@@ -4341,6 +4730,3379 @@ TEST_F(
     ASSERT_EQ(0, count_drop_logs(mtx, logs, logger::level::finest));
 
     client.shutdown().get();
+}
+
+TEST_F(client_invocation_test, shutdown_fails_a_call_that_waits_for_a_backup)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    // The member does not answer, since nothing is offered to the queue
+    auto request = protocol::codec::queue_take_encode("never-offered-to");
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "queue", 0);
+    auto result = invocation->invoke();
+
+    // The response of the primary. A response has its number of backups where a
+    // request has the partition id. The ack of the backup never arrives.
+    auto response = std::make_shared<protocol::ClientMessage>(
+      protocol::codec::client_ping_encode());
+    response->set_correlation_id(
+      invocation->get_client_message()->get_correlation_id());
+    response->set_partition_id(1);
+    ASSERT_EQ(1, response->get_number_of_backups());
+    invocation->notify(response);
+    ASSERT_FALSE(result.is_ready());
+
+    client.shutdown().get();
+
+    ASSERT_TRUE(result.is_ready());
+    ASSERT_THROW(result.get(), exception::hazelcast_client_not_active);
+}
+
+TEST(invocation_registry_test, finds_and_removes_what_was_registered)
+{
+    spi::impl::invocation_registry<int> registry;
+    auto one = std::make_shared<int>(1);
+    auto two = std::make_shared<int>(2);
+
+    registry.insert_or_assign(1, one);
+    registry.insert_or_assign(2, two);
+
+    ASSERT_EQ(one, registry.get(1));
+    ASSERT_EQ(two, registry.get(2));
+    ASSERT_EQ(nullptr, registry.get(3));
+    ASSERT_EQ(2U, registry.snapshot().size());
+
+    ASSERT_TRUE(registry.erase(1));
+    ASSERT_FALSE(registry.erase(1));
+    ASSERT_EQ(nullptr, registry.get(1));
+    ASSERT_EQ(two, registry.get(2));
+    // The registry holds no reference to what was removed
+    ASSERT_EQ(1, one.use_count());
+}
+
+TEST(invocation_registry_test, keeps_invocations_whose_ids_lead_to_one_slot)
+{
+    spi::impl::invocation_registry<int> registry;
+    // More ids than the registry can have slots, so many share a slot
+    constexpr int64_t count = 100000;
+    std::vector<std::shared_ptr<int>> values;
+    for (int64_t id = 1; id <= count; ++id) {
+        values.push_back(std::make_shared<int>(static_cast<int>(id)));
+        registry.insert_or_assign(id, values.back());
+    }
+
+    ASSERT_EQ(static_cast<std::size_t>(count), registry.snapshot().size());
+    for (int64_t id = 1; id <= count; ++id) {
+        ASSERT_EQ(values[id - 1], registry.get(id));
+    }
+    for (int64_t id = 1; id <= count; id += 2) {
+        ASSERT_TRUE(registry.erase(id));
+    }
+    for (int64_t id = 1; id <= count; ++id) {
+        ASSERT_EQ(id % 2 == 0 ? values[id - 1] : nullptr, registry.get(id));
+    }
+    ASSERT_EQ(static_cast<std::size_t>(count / 2), registry.snapshot().size());
+    for (int64_t id = 2; id <= count; id += 2) {
+        ASSERT_TRUE(registry.erase(id));
+    }
+    ASSERT_TRUE(registry.snapshot().empty());
+    // A slot which became free is used again
+    registry.insert_or_assign(count + 1, values[0]);
+    ASSERT_EQ(values[0], registry.get(count + 1));
+}
+
+TEST(invocation_registry_test, serves_threads_which_register_and_remove)
+{
+    spi::impl::invocation_registry<int> registry;
+    constexpr int threads = 8;
+    constexpr int64_t ids_per_thread = 50000;
+    std::atomic<int64_t> next_id{ 0 };
+    std::atomic<bool> failed{ false };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&] {
+            auto value = std::make_shared<int>(0);
+            for (int64_t i = 0; i < ids_per_thread; ++i) {
+                auto id = ++next_id;
+                registry.insert_or_assign(id, value);
+                if (registry.get(id) != value || !registry.erase(id) ||
+                    registry.get(id)) {
+                    failed = true;
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_FALSE(failed);
+    ASSERT_TRUE(registry.snapshot().empty());
+}
+
+TEST(outbound_queue_test, hands_the_entries_over_in_the_order_they_were_pushed)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entries[3];
+
+    ASSERT_TRUE(queue.push(&entries[0]));
+    ASSERT_FALSE(queue.push(&entries[1]));
+    ASSERT_FALSE(queue.push(&entries[2]));
+
+    auto* entry = queue.take_all();
+    ASSERT_EQ(&entries[0], entry);
+    ASSERT_EQ(&entries[1], entry->next);
+    ASSERT_EQ(&entries[2], entry->next->next);
+    ASSERT_EQ(nullptr, entry->next->next->next);
+    ASSERT_EQ(nullptr, queue.take_all());
+}
+
+TEST(outbound_queue_test, takes_several_entries_at_once_in_their_order)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entries[4];
+    ASSERT_TRUE(queue.push(&entries[0]));
+
+    entries[2].next = &entries[1];
+    ASSERT_FALSE(queue.push(&entries[2], &entries[1]));
+    ASSERT_FALSE(queue.push(&entries[3]));
+
+    auto* entry = queue.take_all();
+    for (auto& expected : entries) {
+        ASSERT_EQ(&expected, entry);
+        entry = entry->next;
+    }
+    ASSERT_EQ(nullptr, entry);
+    ASSERT_TRUE(queue.stop_writer());
+
+    entries[1].next = &entries[0];
+    ASSERT_TRUE(queue.push(&entries[1], &entries[0]));
+    entry = queue.take_all();
+    ASSERT_EQ(&entries[0], entry);
+    ASSERT_EQ(&entries[1], entry->next);
+    ASSERT_EQ(nullptr, entry->next->next);
+}
+
+TEST(outbound_queue_test, keeps_the_writer_while_entries_arrive)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entries[3];
+
+    ASSERT_TRUE(queue.push(&entries[0]));
+    ASSERT_EQ(&entries[0], queue.take_all());
+    // An entry which arrives before the writer stops is the writer's
+    ASSERT_FALSE(queue.push(&entries[1]));
+    ASSERT_FALSE(queue.stop_writer());
+    ASSERT_EQ(&entries[1], queue.take_all());
+    ASSERT_TRUE(queue.stop_writer());
+    // Stopping twice changes nothing
+    ASSERT_TRUE(queue.stop_writer());
+
+    ASSERT_TRUE(queue.push(&entries[2]));
+}
+
+TEST(outbound_queue_test, leaves_a_queue_without_writer_as_it_is_when_emptied)
+{
+    internal::socket::outbound_queue queue;
+    internal::socket::OutboundEntry entry;
+
+    // What a thread does which discards the entries of a closed socket
+    ASSERT_EQ(nullptr, queue.take_all());
+
+    ASSERT_TRUE(queue.push(&entry));
+}
+
+TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
+{
+    constexpr int threads = 8;
+    constexpr int entries_per_thread = 20000;
+    internal::socket::outbound_queue queue;
+    std::vector<std::vector<internal::socket::OutboundEntry>> entries(threads);
+    for (auto& of_thread : entries) {
+        of_thread =
+          std::vector<internal::socket::OutboundEntry>(entries_per_thread);
+    }
+    std::atomic<int> writers{ 0 };
+    std::atomic<bool> two_writers{ false };
+    std::atomic<int> taken{ 0 };
+    std::atomic<bool> out_of_order{ false };
+    std::vector<std::thread> pushers;
+    for (int t = 0; t < threads; ++t) {
+        pushers.emplace_back([&, t] {
+            for (int i = 0; i < entries_per_thread; ++i) {
+                auto& entry = entries[t][i];
+                entry.correlation_id = i;
+                if (!queue.push(&entry)) {
+                    continue;
+                }
+                // This thread is the writer until it stops
+                if (writers.fetch_add(1) != 0) {
+                    two_writers = true;
+                }
+                std::vector<int64_t> last(threads, -1);
+                do {
+                    for (auto* e = queue.take_all(); e; e = e->next) {
+                        auto owner = static_cast<int>(
+                          std::find_if(
+                            entries.begin(),
+                            entries.end(),
+                            [e](const std::vector<
+                                internal::socket::OutboundEntry>& v) {
+                                return e >= v.data() && e < v.data() + v.size();
+                            }) -
+                          entries.begin());
+                        if (e->correlation_id <= last[owner]) {
+                            out_of_order = true;
+                        }
+                        last[owner] = e->correlation_id;
+                        ++taken;
+                    }
+                    writers.fetch_sub(1);
+                    if (queue.stop_writer()) {
+                        break;
+                    }
+                    writers.fetch_add(1);
+                } while (true);
+            }
+        });
+    }
+    for (auto& pusher : pushers) {
+        pusher.join();
+    }
+
+    ASSERT_FALSE(two_writers);
+    ASSERT_FALSE(out_of_order);
+    ASSERT_EQ(threads * entries_per_thread, taken);
+}
+
+/**
+ * Reports pauses at a clock of its own.
+ */
+class pause_meter_test : public ::testing::Test
+{
+protected:
+    using meter = internal::socket::pause_meter;
+    using us = std::chrono::microseconds;
+
+    /// @return how many of the pauses were allowed, one after the other
+    int pause(int count, us length)
+    {
+        int allowed = 0;
+        for (int i = 0; i < count; ++i) {
+            if (meter_.allows_pause(now_)) {
+                meter_.paused(now_, now_ + length);
+                ++allowed;
+            }
+            now_ += length;
+        }
+        return allowed;
+    }
+
+    meter meter_;
+    meter::clock::time_point now_ = meter::clock::now();
+};
+
+TEST_F(pause_meter_test, goes_on_while_the_pauses_are_short)
+{
+    ASSERT_EQ(1000, pause(1000, us(12)));
+    ASSERT_EQ(1000, pause(1000, us(25)));
+}
+
+TEST_F(pause_meter_test, forgives_a_pause_that_is_long_once)
+{
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_EQ(1, pause(1, std::chrono::milliseconds(5)));
+        ASSERT_EQ(50, pause(50, us(12)));
+    }
+}
+
+TEST_F(pause_meter_test, stops_soon_when_the_timers_of_the_machine_are_late)
+{
+    auto allowed = pause(100, us(70));
+    ASSERT_LT(0, allowed);
+    ASSERT_GT(20, allowed);
+    ASSERT_FALSE(meter_.allows_pause(now_));
+
+    // It tries again more and more rarely: these are ten minutes
+    allowed = 0;
+    for (int second = 0; second < 600; ++second) {
+        now_ += std::chrono::seconds(1);
+        allowed += pause(100, us(70));
+    }
+    ASSERT_LT(20, allowed);
+    ASSERT_GT(400, allowed);
+}
+
+TEST_F(pause_meter_test, starts_again_when_the_timers_are_good)
+{
+    pause(100, us(200));
+    ASSERT_FALSE(meter_.allows_pause(now_));
+
+    now_ += std::chrono::seconds(2);
+    ASSERT_EQ(1000, pause(1000, us(12)));
+
+    // After a long good time a bad moment stops it for a second only
+    now_ += std::chrono::minutes(2);
+    pause(100, us(200));
+    ASSERT_FALSE(meter_.allows_pause(now_));
+    now_ += std::chrono::seconds(1);
+    ASSERT_TRUE(meter_.allows_pause(now_));
+}
+
+TEST(call_pattern_test, tells_calls_in_flight_from_awaited_ones)
+{
+    using spi::impl::call_pattern;
+    const int64_t second = 1000 * 1000 * 1000;
+    // A thread of its own: the pattern is kept per thread
+    std::thread([&]() {
+        int64_t now = second;
+        EXPECT_FALSE(call_pattern::is_one_of_many(now));
+        call_pattern::awaited();
+        EXPECT_FALSE(call_pattern::is_one_of_many(++now));
+        EXPECT_TRUE(call_pattern::is_one_of_many(++now));
+        // One of the two is still in flight
+        call_pattern::awaited();
+        EXPECT_TRUE(call_pattern::is_one_of_many(++now));
+        call_pattern::awaited();
+        call_pattern::awaited();
+        EXPECT_FALSE(call_pattern::is_one_of_many(++now));
+        // The outcome of the last call is never read
+        EXPECT_FALSE(call_pattern::is_one_of_many(now + second));
+    }).join();
+}
+
+TEST(sharded_map_test, keeps_one_value_per_key)
+{
+    util::sharded_map<int, int> map;
+
+    ASSERT_EQ(nullptr, map.put(1, std::make_shared<int>(10)));
+    ASSERT_EQ(10, *map.put(1, std::make_shared<int>(11)));
+
+    ASSERT_EQ(11, *map.get(1));
+    ASSERT_TRUE(map.contains_key(1));
+    ASSERT_EQ(1U, map.size());
+
+    ASSERT_EQ(11, *map.remove(1));
+    ASSERT_EQ(nullptr, map.remove(1));
+    ASSERT_EQ(nullptr, map.get(1));
+    ASSERT_EQ(0U, map.size());
+}
+
+/// Removes entries until the value is freed: with many threads that read, not
+/// every removal looks for values which nobody uses any more.
+static bool
+is_freed_by_removals(util::sharded_map<int, int>& map,
+                     const std::weak_ptr<int>& value)
+{
+    for (int i = 0; i < 1000 && !value.expired(); ++i) {
+        map.put(-1, std::make_shared<int>(i));
+        map.remove(-1);
+    }
+    return value.expired();
+}
+
+TEST(sharded_map_test, keeps_a_removed_value_until_its_reader_is_done)
+{
+    util::sharded_map<int, int> map;
+    map.put(1, std::make_shared<int>(10));
+    map.put(2, std::make_shared<int>(20));
+    std::weak_ptr<int> removed = map.get(1);
+    std::weak_ptr<int> replaced = map.get(2);
+    {
+        util::read_section section;
+        auto* one = map.find(1);
+        auto* two = map.find(2);
+        ASSERT_EQ(nullptr, map.find(3));
+
+        map.remove(1);
+        map.put(2, std::make_shared<int>(21));
+
+        ASSERT_EQ(nullptr, map.find(1));
+        ASSERT_EQ(21, **map.find(2));
+        ASSERT_FALSE(is_freed_by_removals(map, removed));
+        ASSERT_FALSE(is_freed_by_removals(map, replaced));
+        ASSERT_EQ(10, **one);
+        ASSERT_EQ(20, **two);
+    }
+
+    ASSERT_TRUE(is_freed_by_removals(map, removed));
+    ASSERT_TRUE(is_freed_by_removals(map, replaced));
+}
+
+TEST(sharded_map_test, frees_what_nobody_reads)
+{
+    util::sharded_map<int, int> map;
+    std::weak_ptr<int> values[3];
+    for (int i = 0; i < 3; ++i) {
+        map.put(i, std::make_shared<int>(i));
+        values[i] = map.get(i);
+    }
+
+    map.remove(0);
+    ASSERT_TRUE(is_freed_by_removals(map, values[0]));
+    map.put(1, std::make_shared<int>(11));
+    ASSERT_TRUE(is_freed_by_removals(map, values[1]));
+    map.clear();
+    ASSERT_TRUE(is_freed_by_removals(map, values[2]));
+}
+
+/**
+ * Threads which have read and stay, as many as a large application has. The
+ * more there are, the more rarely a removal looks at what they read.
+ */
+class idle_readers
+{
+public:
+    explicit idle_readers(int count)
+      : reading_(count)
+    {
+        for (int i = 0; i < count; ++i) {
+            threads_.emplace_back([this]() {
+                {
+                    util::read_section section;
+                }
+                reading_.count_down();
+                stop_.wait();
+            });
+        }
+        reading_.wait();
+    }
+
+    ~idle_readers()
+    {
+        stop_.count_down();
+        for (auto& thread : threads_) {
+            thread.join();
+        }
+    }
+
+private:
+    boost::latch reading_;
+    boost::latch stop_{ 1 };
+    std::vector<std::thread> threads_;
+};
+
+TEST(sharded_map_test, clear_frees_the_values_beside_many_readers)
+{
+    const int count = 2000;
+    idle_readers readers(200);
+    util::sharded_map<int, int> map;
+    std::vector<std::weak_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        auto value = std::make_shared<int>(i);
+        values.push_back(value);
+        map.put(i, std::move(value));
+    }
+
+    map.clear();
+
+    auto left =
+      std::count_if(values.begin(),
+                    values.end(),
+                    [](const std::weak_ptr<int>& v) { return !v.expired(); });
+    ASSERT_EQ(0, left);
+}
+
+TEST(sharded_map_test, removals_beside_many_readers_free_the_values_in_groups)
+{
+    const int count = 2000;
+    idle_readers readers(200);
+    util::sharded_map<int, int> map;
+    std::vector<std::weak_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        auto value = std::make_shared<int>(i);
+        values.push_back(value);
+        map.put(i, std::move(value));
+    }
+
+    std::size_t most = 0;
+    for (int i = 0; i < count; ++i) {
+        map.remove(i);
+        most = (std::max)(most,
+                          static_cast<std::size_t>(
+                            std::count_if(values.begin(),
+                                          values.begin() + i + 1,
+                                          [](const std::weak_ptr<int>& v) {
+                                              return !v.expired();
+                                          })));
+    }
+
+    // Not each removal looks at 200 threads, and there is no pile
+    ASSERT_LT(10U, most);
+    ASSERT_GT(500U, most);
+}
+
+TEST(sharded_map_test, is_read_while_other_threads_write)
+{
+    const int keys = 500;
+    util::sharded_map<int, std::vector<int>> map;
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            while (!stop) {
+                for (int key = 0; key < keys; ++key) {
+                    util::read_section section;
+                    auto* found = map.find(key);
+                    if (found && (*found)->at(99) != key) {
+                        ++wrong;
+                    }
+                }
+            }
+        });
+    }
+    for (int t = 0; t < 2; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < 40 * keys; ++i) {
+                int key = (i * 7 + t) % keys;
+                if (i % 3) {
+                    map.put(key, std::make_shared<std::vector<int>>(100, key));
+                } else {
+                    map.remove(key);
+                }
+                if (i % (10 * keys) == 0) {
+                    map.clear();
+                }
+            }
+        });
+    }
+    threads[4].join();
+    threads[5].join();
+    stop = true;
+    for (int t = 0; t < 4; ++t) {
+        threads[t].join();
+    }
+
+    ASSERT_EQ(0, wrong);
+    ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+TEST(removed_objects_test, waits_for_the_sections_which_were_open)
+{
+    struct counted : public util::removed_objects::object
+    {
+        explicit counted(int& count)
+          : count_(count)
+        {
+        }
+        ~counted() override { ++count_; }
+        int& count_;
+    };
+    boost::promise<void> in_section;
+    boost::promise<void> end_section;
+    boost::promise<void> in_next_section;
+    boost::promise<void> end_thread;
+    std::thread reader([&]() {
+        {
+            util::read_section section;
+            {
+                util::read_section nested;
+            }
+            in_section.set_value();
+            end_section.get_future().get();
+        }
+        util::read_section section;
+        in_next_section.set_value();
+        end_thread.get_future().get();
+    });
+    int first = 0;
+    int others = 0;
+    int added = 0;
+    {
+        util::removed_objects removed;
+        auto add = [&](int& count) {
+            removed.add(std::unique_ptr<util::removed_objects::object>(
+              new counted(count)));
+        };
+        // Not every call looks at the sections when there are many threads
+        auto add_until = [&](const std::function<bool()>& condition) {
+            for (int i = 0; i < 1000 && !condition(); ++i) {
+                add(others);
+                ++added;
+            }
+            return condition();
+        };
+        in_section.get_future().get();
+
+        add(first);
+        EXPECT_FALSE(add_until([&]() { return first + others > 0; }));
+
+        end_section.set_value();
+        in_next_section.get_future().get();
+        // The section which is open now began after the first removal
+        EXPECT_TRUE(add_until([&]() { return first == 1; }));
+        // and before the last ones
+        EXPECT_FALSE(add_until([&]() { return others == added; }));
+
+        end_thread.set_value();
+        reader.join();
+        auto added_before = added;
+        EXPECT_TRUE(add_until([&]() { return others >= added_before; }));
+    }
+    ASSERT_EQ(1, first);
+    ASSERT_EQ(added, others);
+}
+
+TEST(removed_objects_test, are_freed_by_many_calls_after_a_long_section)
+{
+    struct counted : public util::removed_objects::object
+    {
+        explicit counted(int& count)
+          : count_(count)
+        {
+        }
+        ~counted() override { ++count_; }
+        int& count_;
+    };
+    const int count = 1000;
+    int freed = 0;
+    util::removed_objects removed;
+    auto add = [&]() {
+        removed.add(
+          std::unique_ptr<util::removed_objects::object>(new counted(freed)));
+    };
+    {
+        util::read_section section;
+        for (int i = 0; i < count; ++i) {
+            add();
+        }
+        ASSERT_EQ(0, freed);
+    }
+
+    for (int i = 0; i < count && freed < count; ++i) {
+        auto before = freed;
+        add();
+        ASSERT_GE(before + 10, freed);
+    }
+    ASSERT_LE(count, freed);
+
+    // Unless there is something large among them
+    {
+        util::read_section section;
+        for (int i = 0; i < count; ++i) {
+            add();
+        }
+    }
+    removed.add(
+      std::unique_ptr<util::removed_objects::object>(new counted(freed)), true);
+    ASSERT_LE(2 * count, freed);
+}
+
+/**
+ * A serialization service, which needs a client. That one never connects.
+ */
+class offline_serialization : public ::testing::Test
+{
+protected:
+    explicit offline_serialization(
+      boost::endian::order order = boost::endian::order::big)
+      : client_(new_client(offline_config()).get())
+      , config_(serialization_config().set_byte_order(order))
+      , service_(config_, spi::ClientContext{ client_ }.get_schema_service())
+    {
+    }
+
+    ~offline_serialization() override { client_.shutdown().get(); }
+
+private:
+    static client_config offline_config()
+    {
+        client_config config;
+        config.get_connection_strategy_config().set_async_start(true);
+        config.get_network_config().add_address(address("127.0.0.1", 1));
+        return config;
+    }
+
+    hazelcast_client client_;
+    serialization_config config_;
+
+protected:
+    serialization::pimpl::SerializationService service_;
+};
+
+class lookup_key_test
+  : public offline_serialization
+  , public ::testing::WithParamInterface<boost::endian::order>
+{
+protected:
+    lookup_key_test()
+      : offline_serialization(GetParam())
+    {
+    }
+
+    template<typename T>
+    void expect_same_as_data(T number)
+    {
+        auto data = service_.to_data(number);
+        serialization::pimpl::lookup_key of_data(data);
+        auto of_number = service_.to_lookup_key(number);
+
+        EXPECT_EQ(of_data.hash(), of_number.hash());
+        EXPECT_TRUE(of_data.bytes() == of_number.bytes());
+        EXPECT_EQ(data, *of_number.to_data());
+    }
+
+    static serialization::pimpl::lookup_key key_of(
+      const serialization::pimpl::data& data)
+    {
+        return serialization::pimpl::lookup_key(data);
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(byte_orders,
+                         lookup_key_test,
+                         ::testing::Values(boost::endian::order::big,
+                                           boost::endian::order::little));
+
+TEST_P(lookup_key_test, of_a_number_equals_the_one_of_its_data)
+{
+    for (int64_t number :
+         { INT64_C(0), INT64_C(1), INT64_C(-1), INT64_C(0x123456789ABCDEF) }) {
+        expect_same_as_data(static_cast<int16_t>(number));
+        expect_same_as_data(static_cast<int32_t>(number));
+        expect_same_as_data(number);
+    }
+}
+
+TEST_P(lookup_key_test, compares_every_byte)
+{
+    // Around the length of the bytes which are compared first
+    for (size_t length : { 1, 11, 12, 13, 100 }) {
+        const std::string text(length, 'a');
+        auto data = service_.to_data(text);
+        auto same = service_.to_data(text);
+        auto longer = service_.to_data(text + std::string(1, '\0'));
+        EXPECT_TRUE(key_of(data).bytes() == key_of(same).bytes());
+        EXPECT_FALSE(key_of(data).bytes() == key_of(longer).bytes());
+        for (size_t i = 0; i < length; ++i) {
+            auto changed = text;
+            changed[i] = 'b';
+            auto other = service_.to_data(changed);
+            EXPECT_FALSE(key_of(data).bytes() == key_of(other).bytes());
+        }
+    }
+}
+
+class near_cache_store_test
+  : public offline_serialization
+  , public ::testing::WithParamInterface<config::in_memory_format>
+{
+protected:
+    using data = serialization::pimpl::data;
+
+    near_cache_store_test()
+      : near_cache_config_("near-cache", GetParam())
+    {
+        near_cache_config_.set_eviction_config(
+          config::eviction_config().set_size(200).set_eviction_policy(
+            config::eviction_policy::LRU));
+        using namespace internal::nearcache::impl::store;
+        if (GetParam() == config::BINARY) {
+            store_.reset(new NearCacheDataRecordStore<data, data, data>(
+              "near-cache", near_cache_config_, service_));
+        } else {
+            store_.reset(new NearCacheObjectRecordStore<data, data, data>(
+              "near-cache", near_cache_config_, service_));
+        }
+        store_->initialize();
+    }
+
+    std::shared_ptr<data> shared(int value)
+    {
+        return std::make_shared<data>(service_.to_data(value));
+    }
+
+    config::near_cache_config near_cache_config_;
+    std::unique_ptr<internal::nearcache::impl::NearCacheRecordStore<data, data>>
+      store_;
+};
+
+INSTANTIATE_TEST_SUITE_P(formats,
+                         near_cache_store_test,
+                         ::testing::Values(config::BINARY, config::OBJECT));
+
+TEST_P(near_cache_store_test, finds_what_get_finds)
+{
+    store_->put(shared(1), shared(10));
+
+    util::read_section section;
+    auto* found = store_->find(service_.to_lookup_key(1));
+    ASSERT_NE(nullptr, found);
+    ASSERT_EQ(*found, store_->get(shared(1)));
+    ASSERT_EQ(nullptr, store_->find(service_.to_lookup_key(2)));
+    ASSERT_FALSE(store_->get(shared(2)));
+
+    auto stats = store_->get_near_cache_stats();
+    ASSERT_EQ(2, stats->get_hits());
+    ASSERT_EQ(2, stats->get_misses());
+}
+
+TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
+{
+    const int keys = 400;
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&]() {
+            while (!stop) {
+                for (int i = 0; i < keys; ++i) {
+                    util::read_section section;
+                    auto* found = store_->find(service_.to_lookup_key(i));
+                    if (found && *service_.to_object<int>(**found) != 2 * i) {
+                        ++wrong;
+                    }
+                }
+            }
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < 5 * keys; ++i) {
+                int key = (i * 7 + t) % keys;
+                store_->do_eviction_if_required();
+                store_->put(shared(key), shared(2 * key));
+                if (i % 5 == 0) {
+                    store_->invalidate(shared(key));
+                }
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    for (auto& reader : readers) {
+        reader.join();
+    }
+
+    ASSERT_EQ(0, wrong);
+    auto stats = store_->get_near_cache_stats();
+    ASSERT_EQ(store_->size(), stats->get_owned_entry_count());
+    ASSERT_LT(0, stats->get_evictions());
+    store_->clear();
+    ASSERT_EQ(0, store_->size());
+}
+
+TEST(ready_future_test, of_a_thread_do_not_share_their_values)
+{
+    using spi::impl::ready_future_of_thread;
+    auto first = ready_future_of_thread(std::string("first"));
+    auto second = ready_future_of_thread(std::string("second"));
+    ASSERT_TRUE(first.is_ready());
+    ASSERT_TRUE(second.is_ready());
+    ASSERT_EQ("second", second.get());
+    ASSERT_EQ("first", first.get());
+    ASSERT_FALSE(second.valid());
+
+    // The state of the second one again
+    second = boost::future<std::string>();
+    auto third = ready_future_of_thread(std::string("third"));
+    ASSERT_TRUE(third.valid());
+    auto shared = third.share();
+    ASSERT_EQ("third", shared.get());
+    ASSERT_EQ("fourth", ready_future_of_thread(std::string("fourth")).get());
+    ASSERT_EQ("third", shared.get());
+}
+
+TEST(ready_future_test, of_a_thread_takes_a_continuation_each_time)
+{
+    for (int i = 0; i < 3; ++i) {
+        auto next = spi::impl::ready_future_of_thread(i).then(
+          boost::launch::sync,
+          [](boost::future<int> f) { return f.get() + 1; });
+        ASSERT_EQ(i + 1, next.get());
+    }
+}
+
+TEST(ready_future_test, of_a_thread_is_read_by_another_thread)
+{
+    for (int i = 0; i < 100; ++i) {
+        auto future = spi::impl::ready_future_of_thread(std::to_string(i));
+        std::string value;
+        std::thread([&value](boost::future<std::string> f) { value = f.get(); },
+                    std::move(future))
+          .join();
+        ASSERT_EQ(std::to_string(i), value);
+    }
+}
+
+TEST(ready_future_test, has_its_value_and_takes_a_continuation)
+{
+    auto future = spi::impl::ready_future(7);
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(7, future.get());
+
+    auto next = spi::impl::ready_future(7).then(
+      boost::launch::sync, [](boost::future<int> f) { return f.get() + 1; });
+    ASSERT_EQ(8, next.get());
+
+    auto shared = spi::impl::ready_future(std::string("value")).share();
+    ASSERT_EQ("value", shared.get());
+    ASSERT_EQ("value", shared.get());
+}
+
+TEST(sharded_map_test, iterates_over_every_shard)
+{
+    const int count = 1000;
+    util::sharded_map<int, int> map;
+    for (int i = 0; i < count; ++i) {
+        map.put(i, std::make_shared<int>(i));
+    }
+
+    std::set<int> of_the_set;
+    for (const auto& entry : map.entry_set()) {
+        of_the_set.insert(entry.first);
+    }
+    std::set<int> by_index;
+    for (int i = 0; i < count; ++i) {
+        by_index.insert(map.get_entry(i)->first);
+    }
+
+    ASSERT_EQ(count, static_cast<int>(map.size()));
+    ASSERT_EQ(count, static_cast<int>(of_the_set.size()));
+    ASSERT_EQ(of_the_set, by_index);
+    ASSERT_EQ(nullptr, map.get_entry(count));
+
+    map.clear();
+    ASSERT_EQ(0U, map.size());
+    ASSERT_TRUE(map.entry_set().empty());
+}
+
+TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
+{
+    const int threads = 8;
+    const int keys_per_thread = 5000;
+    util::sharded_map<int, int> map;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&map, t]() {
+            for (int i = 0; i < keys_per_thread; ++i) {
+                int key = t * keys_per_thread + i;
+                map.put(key, std::make_shared<int>(key));
+                map.get((key * 7) % (threads * keys_per_thread));
+                if (i % 2) {
+                    map.remove(key);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ(static_cast<size_t>(threads * keys_per_thread / 2), map.size());
+    ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+/**
+ * Lets the evaluator of a near cache choose among candidates in a given order.
+ */
+class eviction_evaluator_test : public ::testing::Test
+{
+protected:
+    using data = serialization::pimpl::data;
+    using record = internal::nearcache::impl::record::NearCacheDataRecord;
+    using base =
+      internal::eviction::EvictionCandidate<data, data, data, record>;
+
+    class candidate : public base
+    {
+    public:
+        candidate(int64_t access_time, int64_t expiry_time)
+          : record_(std::make_shared<record>(std::make_shared<data>(),
+                                             access_time,
+                                             expiry_time))
+        {
+            record_->set_access_time(access_time);
+        }
+
+        void keep() override { is_kept_ = true; }
+
+        bool is_kept_{ false };
+
+        std::shared_ptr<data> get_accessor() const override { return nullptr; }
+        const std::shared_ptr<record>& get_evictable() const override
+        {
+            return record_;
+        }
+        std::shared_ptr<data> get_key() const override { return nullptr; }
+        std::shared_ptr<data> get_value() const override { return nullptr; }
+        int64_t get_creation_time() const override
+        {
+            return record_->get_creation_time();
+        }
+        int64_t get_last_access_time() const override
+        {
+            return record_->get_last_access_time();
+        }
+        int64_t get_access_hit() const override
+        {
+            return record_->get_access_hit();
+        }
+
+    private:
+        std::shared_ptr<record> record_;
+    };
+
+    class candidates
+      : public util::Iterable<base>
+      , public util::Iterator<base>
+    {
+    public:
+        util::Iterator<base>* iterator() override { return this; }
+        bool has_next() override { return next_ < all_.size(); }
+        std::shared_ptr<base> next() override { return all_[next_++]; }
+        void remove() override {}
+
+        std::vector<std::shared_ptr<base>> all_;
+        std::size_t next_{ 0 };
+    };
+
+    std::shared_ptr<base> add(int64_t access_time, int64_t expiry_time = NEVER)
+    {
+        candidates_.all_.push_back(
+          std::make_shared<candidate>(access_time, expiry_time));
+        return candidates_.all_.back();
+    }
+
+    std::shared_ptr<base> evaluate()
+    {
+        auto evaluator = internal::eviction::EvictionPolicyEvaluatorProvider::
+          get_eviction_policy_evaluator<data, data, data, record>(
+            config::eviction_config());
+        auto chosen = evaluator->evaluate(candidates_);
+        return chosen ? chosen->front() : nullptr;
+    }
+
+    static constexpr int64_t NEVER = -1;
+
+    candidates candidates_;
+};
+
+constexpr int64_t eviction_evaluator_test::NEVER;
+
+TEST_F(eviction_evaluator_test, chooses_the_entry_which_was_not_used_longest)
+{
+    add(1000);
+    auto oldest = add(500);
+    add(2000);
+
+    ASSERT_EQ(oldest, evaluate());
+}
+
+TEST_F(eviction_evaluator_test, chooses_an_expired_entry_before_an_older_one)
+{
+    add(500);
+    auto expired = add(2000, 1);
+    add(1000);
+
+    ASSERT_EQ(expired, evaluate());
+}
+
+TEST_F(eviction_evaluator_test, chooses_nothing_without_candidates)
+{
+    ASSERT_EQ(nullptr, evaluate());
+}
+
+TEST_F(eviction_evaluator_test, evicts_after_the_samples_have_ended)
+{
+    /// Offers the candidates of the test
+    struct store
+    {
+        class samples : public candidates
+        {
+        public:
+            samples(const candidates& from, bool& exist)
+              : candidates(from)
+              , exist_(exist)
+            {
+                exist_ = true;
+            }
+            ~samples() override { exist_ = false; }
+
+        private:
+            bool& exist_;
+        };
+
+        std::unique_ptr<util::Iterable<base>> sample(int32_t)
+        {
+            return std::unique_ptr<util::Iterable<base>>(
+              new samples(from_, samples_exist_));
+        }
+
+        int evict(std::vector<std::shared_ptr<base>>* chosen,
+                  internal::eviction::EvictionListener<data, record>*)
+        {
+            // The samples keep what is removed from being freed
+            EXPECT_FALSE(samples_exist_);
+            evicted_ = chosen->front();
+            return 1;
+        }
+
+        const candidates& from_;
+        bool samples_exist_;
+        std::shared_ptr<base> evicted_;
+    };
+    add(1000);
+    auto oldest = add(500);
+    store from{ candidates_, false, nullptr };
+    auto evaluator = internal::eviction::EvictionPolicyEvaluatorProvider::
+      get_eviction_policy_evaluator<data, data, data, record>(
+        config::eviction_config());
+    internal::eviction::impl::strategy::sampling::
+      SamplingBasedEvictionStrategy<data, data, data, record, store>
+        strategy;
+
+    ASSERT_EQ(1, strategy.evict(&from, evaluator.get(), nullptr, nullptr));
+    ASSERT_EQ(oldest, from.evicted_);
+    ASSERT_TRUE(std::static_pointer_cast<candidate>(from.evicted_)->is_kept_);
+}
+
+/**
+ * Evicts from a store which is nothing but a number of entries.
+ */
+class eviction_strategy_test : public ::testing::Test
+{
+protected:
+    struct store
+    {
+        int size;
+    };
+
+    class strategy
+      : public internal::eviction::impl::strategy::
+          AbstractEvictionStrategy<int, int, int, int, store>
+    {
+    protected:
+        int evict_internal(
+          store* from,
+          internal::eviction::EvictionPolicyEvaluator<int, int, int, int>*,
+          internal::eviction::EvictionListener<int, int>*) override
+        {
+            --from->size;
+            return 1;
+        }
+    };
+
+    class checker : public internal::eviction::EvictionChecker
+    {
+    public:
+        checker(const store& checked, int limit)
+          : store_(checked)
+          , limit_(limit)
+        {
+        }
+
+        bool is_eviction_required() const override
+        {
+            return store_.size >= limit_;
+        }
+
+    private:
+        const store& store_;
+        int limit_;
+    };
+
+    int evict()
+    {
+        return strategy_.evict(&store_, nullptr, &checker_, nullptr);
+    }
+
+    strategy strategy_;
+    store store_{ 0 };
+    checker checker_{ store_, 10 };
+};
+
+TEST_F(eviction_strategy_test, makes_room_for_one_entry)
+{
+    store_.size = 9;
+    ASSERT_EQ(0, evict());
+
+    store_.size = 10;
+    ASSERT_EQ(1, evict());
+    ASSERT_EQ(9, store_.size);
+}
+
+TEST_F(eviction_strategy_test, reduces_an_excess_with_each_addition)
+{
+    store_.size = 15;
+    for (int additions = 0; additions < 6; ++additions) {
+        evict();
+        ++store_.size;
+    }
+
+    ASSERT_EQ(10, store_.size);
+}
+
+TEST_F(eviction_strategy_test, evicts_once_without_a_checker)
+{
+    store_.size = 15;
+
+    ASSERT_EQ(1, strategy_.evict(&store_, nullptr, nullptr, nullptr));
+    ASSERT_EQ(14, store_.size);
+}
+
+/**
+ * Takes samples of a map whose values are the numbers of its keys.
+ */
+class sampleable_map_test : public ::testing::Test
+{
+protected:
+    using data = serialization::pimpl::data;
+    using map_type = util::SampleableConcurrentHashMap<data, data, data, int>;
+
+    static std::shared_ptr<data> key_of(int number)
+    {
+        std::vector<byte> bytes(12);
+        std::memcpy(&bytes[0], &number, sizeof(number));
+        std::memcpy(&bytes[8], &number, sizeof(number));
+        return std::make_shared<data>(std::move(bytes));
+    }
+
+    void put(int first, int last)
+    {
+        for (int i = first; i < last; ++i) {
+            map_.put(key_of(i), std::make_shared<int>(i));
+        }
+    }
+
+    /// @return the numbers of the sampled entries, each one once
+    std::set<int> sample(int count) const
+    {
+        util::read_section section;
+        std::set<int> numbers;
+        for (const auto& each : map_.get_random_samples(count)) {
+            EXPECT_EQ(*key_of(**each.second), **each.first);
+            EXPECT_TRUE(numbers.insert(**each.second).second);
+        }
+        return numbers;
+    }
+
+    map_type map_{ 10 };
+};
+
+TEST_F(sampleable_map_test, takes_every_entry_at_some_time)
+{
+    const int count = 300;
+    put(0, count);
+
+    std::set<int> seen;
+    for (int i = 0; i < 2000; ++i) {
+        auto picked = sample(15);
+        ASSERT_EQ(15U, picked.size());
+        seen.insert(picked.begin(), picked.end());
+    }
+    ASSERT_EQ(count, static_cast<int>(seen.size()));
+    ASSERT_EQ(count, static_cast<int>(sample(2 * count).size()));
+}
+
+TEST_F(sampleable_map_test, takes_any_entry_first)
+{
+    const int count = 300;
+    const int rounds = 100;
+    put(0, count);
+
+    util::read_section section;
+    std::map<int, int> first;
+    for (int i = 0; i < rounds * count; ++i) {
+        ++first[**map_.get_random_samples(15).front().second];
+    }
+    ASSERT_EQ(count, static_cast<int>(first.size()));
+    for (const auto& each : first) {
+        EXPECT_GT(3 * rounds, each.second) << "entry " << each.first;
+    }
+}
+
+TEST_F(sampleable_map_test, new_threads_take_different_samples)
+{
+    put(0, 1000);
+
+    std::set<int> seen;
+    for (int i = 0; i < 50; ++i) {
+        // Each one probably gets the id of the one before
+        std::thread([&]() {
+            auto picked = sample(1);
+            seen.insert(picked.begin(), picked.end());
+        }).join();
+    }
+    ASSERT_LT(25U, seen.size());
+}
+
+TEST_F(sampleable_map_test, takes_only_what_is_left)
+{
+    ASSERT_TRUE(sample(15).empty());
+    put(0, 1000);
+    for (int i = 5; i < 1000; ++i) {
+        map_.remove(key_of(i));
+    }
+
+    ASSERT_EQ((std::set<int>{ 0, 1, 2, 3, 4 }), sample(15));
+    ASSERT_TRUE(sample(0).empty());
+    ASSERT_THROW(map_.get_random_samples(-1), exception::illegal_argument);
+
+    map_.clear();
+    ASSERT_TRUE(sample(15).empty());
+}
+
+TEST_F(sampleable_map_test, is_sampled_while_entries_come_and_go)
+{
+    const int keys = 400;
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    std::vector<std::thread> samplers;
+    for (int t = 0; t < 4; ++t) {
+        samplers.emplace_back([&]() {
+            while (!stop) {
+                util::read_section section;
+                for (const auto& each : map_.get_random_samples(15)) {
+                    if (!(*key_of(**each.second) == **each.first)) {
+                        ++wrong;
+                    }
+                }
+            }
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < 40 * keys; ++i) {
+                int key = (i * 7 + t) % keys;
+                if (i % 3) {
+                    map_.put(key_of(key), std::make_shared<int>(key));
+                } else {
+                    map_.remove(key_of(key));
+                }
+                if (i % (10 * keys) == 0) {
+                    map_.clear();
+                }
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    for (auto& sampler : samplers) {
+        sampler.join();
+    }
+
+    ASSERT_EQ(0, wrong);
+}
+
+TEST(striped_counter_test, sums_what_every_thread_added)
+{
+    util::striped_counter counter;
+    counter.set(5);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 40; ++t) {
+        workers.emplace_back([&counter]() {
+            for (int i = 0; i < 1000; ++i) {
+                counter.increment();
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ(40005, counter.sum());
+
+    counter.set(0);
+    ASSERT_EQ(0, counter.sum());
+}
+
+/**
+ * Completes a result the way the client does, without a member.
+ */
+class decoded_invocation_result_test : public ::testing::Test
+{
+protected:
+    using decoder_t = std::function<int(protocol::ClientMessage&)>;
+
+    static boost::shared_ptr<
+      spi::impl::decoded_invocation_result<int, decoder_t>>
+    make_result(decoder_t decoder, std::shared_ptr<util::lifetime_guard> guard)
+    {
+        return spi::impl::make_decoded_result<int, decoder_t>(
+          std::move(decoder), std::move(guard));
+    }
+
+    std::shared_ptr<util::lifetime_guard> guard_ =
+      std::make_shared<util::lifetime_guard>();
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+};
+
+TEST_F(decoded_invocation_result_test,
+       decodes_on_the_thread_which_reads_the_value)
+{
+    int calls = 0;
+    auto result =
+      make_result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = spi::impl::future_of(result);
+
+    ASSERT_TRUE(result->set_value(response_, false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(0, calls);
+
+    ASSERT_EQ(1, future.get());
+}
+
+TEST_F(decoded_invocation_result_test, decodes_a_shared_future_once)
+{
+    int calls = 0;
+    auto result =
+      make_result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = spi::impl::future_of(result).share();
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_EQ(1, future.get());
+    ASSERT_EQ(1, future.get());
+    ASSERT_EQ(1, calls);
+}
+
+TEST_F(decoded_invocation_result_test,
+       does_not_decode_a_value_read_after_the_client_is_gone)
+{
+    int calls = 0;
+    auto result =
+      make_result([&](protocol::ClientMessage&) { return ++calls; }, guard_);
+    auto future = spi::impl::future_of(result);
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    guard_->close();
+
+    ASSERT_THROW(future.get(), exception::hazelcast_client_not_active);
+    ASSERT_EQ(0, calls);
+}
+
+TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(7, future.get());
+}
+
+TEST_F(decoded_invocation_result_test, does_not_run_a_continuation_unless_asked)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    std::atomic<int> calls{ 0 };
+    auto future = spi::impl::future_of(result).then(boost::launch::sync,
+                                                    [&](boost::future<int> f) {
+                                                        ++calls;
+                                                        return f.get() + 1;
+                                                    });
+
+    ASSERT_FALSE(result->set_value(response_, false));
+    ASSERT_EQ(0, calls);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(result->set_value(response_, true));
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(8, future.get());
+}
+
+TEST_F(decoded_invocation_result_test, wakes_a_thread_which_waits_for_the_value)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+    std::atomic<bool> reading{ false };
+    int value = 0;
+    std::thread reader([&] {
+        reading = true;
+        value = future.get();
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    // Lets the reader fall asleep in most runs
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(7, value);
+}
+
+TEST_F(decoded_invocation_result_test,
+       wakes_all_threads_which_wait_for_a_shared_value)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result).share();
+    std::atomic<int> reading{ 0 };
+    std::atomic<int> sum{ 0 };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&, future] {
+            ++reading;
+            sum += future.get();
+        });
+    }
+    while (reading != 4) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    ASSERT_EQ(28, sum);
+}
+
+TEST_F(decoded_invocation_result_test, wakes_a_waiting_thread_with_an_exception)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+    std::atomic<bool> reading{ false };
+    std::atomic<bool> failed{ false };
+    std::thread reader([&] {
+        reading = true;
+        try {
+            future.get();
+        } catch (std::runtime_error&) {
+            failed = true;
+        }
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result->set_exception(
+      boost::copy_exception(std::runtime_error("failed")), false));
+
+    reader.join();
+    ASSERT_TRUE(failed);
+}
+
+TEST_F(decoded_invocation_result_test,
+       wakes_a_waiting_thread_when_the_result_is_abandoned)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+    std::atomic<bool> reading{ false };
+    std::atomic<bool> broken{ false };
+    std::thread reader([&] {
+        reading = true;
+        try {
+            future.get();
+        } catch (boost::broken_promise&) {
+            broken = true;
+        }
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    result->abandon();
+
+    reader.join();
+    ASSERT_TRUE(broken);
+}
+
+TEST_F(decoded_invocation_result_test,
+       wakes_a_boost_thread_which_waits_for_the_value)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+    std::atomic<bool> reading{ false };
+    int value = 0;
+    // A boost thread can be interrupted, so it waits on the condition variable
+    boost::thread reader([&] {
+        reading = true;
+        value = future.get();
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    reader.join();
+    ASSERT_EQ(7, value);
+}
+
+TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
+{
+    auto result = make_result(
+      [](protocol::ClientMessage&) -> int {
+          BOOST_THROW_EXCEPTION(
+            exception::hazelcast_serialization("decoder", "bad response"));
+      },
+      guard_);
+    auto future = spi::impl::future_of(result);
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_THROW(future.get(), exception::hazelcast_serialization);
+}
+
+TEST_F(decoded_invocation_result_test,
+       does_not_run_a_continuation_for_an_exception_unless_asked)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    std::atomic<int> calls{ 0 };
+    auto future = spi::impl::future_of(result).then(boost::launch::sync,
+                                                    [&](boost::future<int> f) {
+                                                        ++calls;
+                                                        return f.get();
+                                                    });
+    auto exception = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_FALSE(result->set_exception(exception, false));
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(result->set_exception(exception, true));
+    ASSERT_EQ(1, calls);
+    ASSERT_THROW(future.get(), std::runtime_error);
+}
+
+/**
+ * A result whose decoder fills a container of the caller.
+ */
+class caller_changer_test : public ::testing::Test
+{
+protected:
+    caller_changer_test()
+    {
+        auto fill = [this](protocol::ClientMessage&) {
+            filled_.push_back(7);
+            return filled_.size();
+        };
+        auto result = spi::impl::make_decoded_result<std::size_t>(
+          spi::impl::caller_changer<decltype(fill)>{ fill },
+          std::make_shared<util::lifetime_guard>());
+        result_ = result;
+        future_ = spi::impl::future_of(std::move(result));
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+    boost::future<std::size_t> future_;
+    std::vector<int> filled_;
+};
+
+TEST_F(caller_changer_test, fills_the_container_before_the_future_is_ready)
+{
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_FALSE(future_.is_ready());
+    ASSERT_TRUE(filled_.empty());
+
+    ASSERT_TRUE(result_->set_value(response_, true));
+    ASSERT_TRUE(future_.is_ready());
+    ASSERT_EQ(1U, filled_.size());
+
+    ASSERT_EQ(1U, future_.get());
+    ASSERT_EQ(1U, filled_.size());
+}
+
+TEST_F(caller_changer_test, fills_the_container_for_a_thread_which_only_waits)
+{
+    std::atomic<bool> waiting{ false };
+    std::size_t size = 0;
+    std::thread waiter([&] {
+        waiting = true;
+        future_.wait();
+        size = filled_.size();
+    });
+    while (!waiting) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    EXPECT_FALSE(result_->set_value(response_, false));
+    EXPECT_TRUE(result_->set_value(response_, true));
+
+    waiter.join();
+    ASSERT_EQ(1U, size);
+}
+
+TEST_F(caller_changer_test, fills_the_container_although_the_future_is_dropped)
+{
+    future_ = boost::future<std::size_t>();
+
+    // The invocation keeps the result
+    ASSERT_TRUE(result_->is_needed_without_future());
+    ASSERT_FALSE(result_->set_value(response_, false));
+    ASSERT_TRUE(result_->set_value(response_, true));
+
+    ASSERT_EQ(1U, filled_.size());
+}
+
+TEST_F(caller_changer_test, does_not_leave_the_decoding_to_a_shared_reader)
+{
+    auto shared = future_.share();
+    std::atomic<bool> reading{ false };
+    std::size_t size = 0;
+    std::thread reader([&, shared] {
+        reading = true;
+        size = shared.get();
+    });
+    while (!reading) {
+        std::this_thread::yield();
+    }
+    // Lets the reader fall asleep
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // Ready with an empty container, for a thread which only waits
+    EXPECT_FALSE(result_->set_value(response_, false));
+    EXPECT_FALSE(shared.is_ready());
+    EXPECT_TRUE(result_->set_value(response_, true));
+    EXPECT_TRUE(shared.is_ready());
+    EXPECT_EQ(1U, filled_.size());
+
+    reader.join();
+    ASSERT_EQ(1U, size);
+    ASSERT_EQ(1U, filled_.size());
+}
+
+#ifdef __linux__
+TEST_F(caller_changer_test, leaves_the_decoding_to_a_thread_in_get)
+{
+    std::atomic<bool> done{ false };
+    std::size_t size = 0;
+    std::thread reader([&] {
+        size = future_.get();
+        done = true;
+    });
+    // Refused until the reader sleeps
+    while (!result_->set_value(response_, false)) {
+        std::this_thread::yield();
+    }
+
+    reader.join();
+    ASSERT_TRUE(done);
+    ASSERT_EQ(1U, size);
+    ASSERT_EQ(1U, filled_.size());
+}
+#endif
+
+/**
+ * Fills a near cache which is a plain map.
+ */
+class near_cache_fill_test : public ::testing::Test
+{
+protected:
+    using data = serialization::pimpl::data;
+    using fill = map::impl::nearcache::near_cache_fill;
+
+    class plain_near_cache : public internal::nearcache::NearCache<data, data>
+    {
+    public:
+        void put(const std::shared_ptr<data>& key,
+                 const std::shared_ptr<data>& value) override
+        {
+            if (fail_) {
+                throw std::logic_error("refused");
+            }
+            entries_[key->to_byte_array()] = value;
+        }
+
+        bool invalidate(const std::shared_ptr<data>& key) override
+        {
+            return entries_.erase(key->to_byte_array()) > 0;
+        }
+
+        std::shared_ptr<monitor::near_cache_stats> get_near_cache_stats()
+          const override
+        {
+            return nullptr;
+        }
+
+        const std::string& get_name() const override { return name_; }
+
+        void clear() override { entries_.clear(); }
+
+        void destroy() override { entries_.clear(); }
+
+        bool fail_{ false };
+        std::map<std::vector<byte>, std::shared_ptr<data>> entries_;
+        std::string name_;
+    };
+
+    static data make_data(byte last)
+    {
+        return data(std::vector<byte>{ 0, 0, 0, 0, 0, 0, 0, 0, last });
+    }
+
+    void arrive(fill& read, byte last)
+    {
+        auto bytes = make_data(last).to_byte_array();
+        read.arrived(boost::span<const byte>(bytes));
+    }
+
+    std::shared_ptr<data> cached() const
+    {
+        auto found = plain_->entries_.find(key_.to_byte_array());
+        return found == plain_->entries_.end() ? nullptr : found->second;
+    }
+
+    std::shared_ptr<plain_near_cache> plain_ =
+      std::make_shared<plain_near_cache>();
+    // All keys share one mark
+    std::shared_ptr<fill::near_cache_type> near_cache_ =
+      std::make_shared<fill::near_cache_type>(plain_, 1);
+    data key_ = make_data(1);
+};
+
+TEST_F(near_cache_fill_test, keeps_the_value_when_it_arrives)
+{
+    fill read(near_cache_, key_, true);
+    ASSERT_EQ(nullptr, cached());
+
+    arrive(read, 2);
+
+    ASSERT_EQ(make_data(2), *cached());
+}
+
+TEST_F(near_cache_fill_test, drops_a_value_which_was_invalidated_on_its_way)
+{
+    fill read(near_cache_, key_, true);
+    near_cache_->invalidate(std::make_shared<data>(key_));
+
+    arrive(read, 2);
+    ASSERT_EQ(nullptr, cached());
+
+    // The mark is free again
+    fill next(near_cache_, key_, true);
+    arrive(next, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+TEST_F(near_cache_fill_test, drops_a_value_which_was_cleared_on_its_way)
+{
+    fill first(near_cache_, key_, true);
+    near_cache_->clear();
+
+    // With a mark of its own this read would hide the clear from the first one
+    fill second(near_cache_, key_, true);
+    arrive(first, 2);
+    ASSERT_EQ(nullptr, cached());
+    arrive(second, 3);
+    ASSERT_EQ(nullptr, cached());
+
+    fill next(near_cache_, key_, true);
+    arrive(next, 4);
+    ASSERT_EQ(make_data(4), *cached());
+}
+
+TEST_F(near_cache_fill_test, does_not_keep_the_value_of_a_second_read)
+{
+    fill first(near_cache_, key_, true);
+    fill second(near_cache_, key_, true);
+
+    arrive(second, 2);
+    ASSERT_EQ(nullptr, cached());
+
+    arrive(first, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+TEST_F(near_cache_fill_test, keeps_that_there_is_no_value_if_asked)
+{
+    fill(near_cache_, key_, false).arrived(boost::none);
+    ASSERT_EQ(nullptr, cached());
+
+    fill(near_cache_, key_, true).arrived(boost::none);
+    ASSERT_EQ(fill::near_cache_type::NULL_OBJECT, cached());
+}
+
+TEST_F(near_cache_fill_test, frees_the_mark_when_a_read_fails)
+{
+    fill(near_cache_, key_, true).failed();
+
+    plain_->fail_ = true;
+    fill refused(near_cache_, key_, true);
+    ASSERT_THROW(arrive(refused, 2), std::logic_error);
+    plain_->fail_ = false;
+
+    // Neither a value nor an exception came, for instance at shutdown
+    {
+        fill first(near_cache_, key_, true);
+        fill moved(std::move(first));
+    }
+
+    fill next(near_cache_, key_, true);
+    arrive(next, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+/**
+ * Delivers the outcome of a write the way an invocation does.
+ */
+class near_cache_write_test : public near_cache_fill_test
+{
+protected:
+    using write = map::impl::nearcache::near_cache_write;
+
+    /// Notes what is passed on to it, and what the near cache has then
+    class next_result : public spi::impl::invocation_result
+    {
+    public:
+        explicit next_result(plain_near_cache& near_cache)
+          : near_cache_(near_cache)
+        {
+        }
+
+        void set_owner(std::shared_ptr<void>) override {}
+
+        bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                       bool may_block) override
+        {
+            outcomes_ += may_block ? "V" : "v";
+            cached_ = near_cache_.entries_.size();
+            return may_block;
+        }
+
+        bool set_exception(const boost::exception_ptr&, bool) override
+        {
+            outcomes_ += "e";
+            cached_ = near_cache_.entries_.size();
+            return true;
+        }
+
+        void abandon() override { outcomes_ += "a"; }
+
+        plain_near_cache& near_cache_;
+        std::string outcomes_;
+        std::size_t cached_{ 0 };
+    };
+
+    void cache(byte key)
+    {
+        near_cache_->put(std::make_shared<data>(make_data(key)),
+                         std::make_shared<data>(make_data(10)));
+    }
+
+    boost::shared_ptr<next_result> next_ =
+      boost::make_shared<next_result>(*plain_);
+};
+
+TEST_F(near_cache_write_test, invalidates_its_keys_before_the_future_is_ready)
+{
+    write keys(near_cache_, key_);
+    keys.add(make_data(2));
+    auto result = keys.before(next_);
+    ASSERT_TRUE(result->is_needed_without_future());
+    cache(1);
+    cache(2);
+    cache(3);
+
+    ASSERT_FALSE(result->set_value(nullptr, false));
+    ASSERT_EQ(1U, next_->cached_);
+
+    // The call is repeated by another thread. What was read since then is new.
+    cache(1);
+    ASSERT_TRUE(result->set_value(nullptr, true));
+    ASSERT_EQ(2U, next_->cached_);
+    ASSERT_EQ("vV", next_->outcomes_);
+}
+
+TEST_F(near_cache_write_test, invalidates_when_the_write_fails)
+{
+    write keys(near_cache_, key_);
+    auto failed = keys.before(next_);
+    cache(1);
+    ASSERT_TRUE(failed->set_exception(boost::exception_ptr(), false));
+    ASSERT_EQ(0U, next_->cached_);
+
+    auto abandoned = keys.before(next_);
+    cache(1);
+    abandoned->abandon();
+    ASSERT_EQ(nullptr, cached());
+    ASSERT_EQ("ea", next_->outcomes_);
+}
+
+TEST_F(near_cache_write_test, drops_a_value_which_was_read_before_the_write)
+{
+    write keys(near_cache_, key_);
+    auto result = keys.before(next_);
+    fill read(near_cache_, key_, true);
+
+    result->set_value(nullptr, true);
+    arrive(read, 2);
+
+    ASSERT_EQ(nullptr, cached());
+}
+
+TEST_F(near_cache_write_test, invalidates_after_sending_or_failing_to)
+{
+    write keys(near_cache_, key_);
+    cache(1);
+    keys.invalidate_after([&]() { ASSERT_TRUE(cached()); });
+    ASSERT_EQ(nullptr, cached());
+
+    cache(1);
+    ASSERT_THROW(
+      keys.invalidate_after([]() { throw std::logic_error("not sent"); }),
+      std::logic_error);
+    ASSERT_EQ(nullptr, cached());
+}
+
+TEST_F(near_cache_write_test, does_nothing_without_a_near_cache)
+{
+    write keys(nullptr, key_);
+    ASSERT_EQ(next_, keys.before(next_));
+    ASSERT_NO_THROW(keys.invalidate());
+}
+
+/**
+ * Reads and writes the keys of a member, which is an array of numbers, through
+ * a near cache. A put takes its time, so that invalidations often come between
+ * it and the end of the read.
+ */
+class near_cache_race_test : public offline_serialization
+{
+protected:
+    using data = serialization::pimpl::data;
+    using fill = map::impl::nearcache::near_cache_fill;
+    using write = map::impl::nearcache::near_cache_write;
+
+    class slow_near_cache
+      : public internal::nearcache::impl::DefaultNearCache<data, data, data>
+    {
+    public:
+        using DefaultNearCache::DefaultNearCache;
+
+        void put(const std::shared_ptr<data>& key,
+                 const std::shared_ptr<data>& value) override
+        {
+            DefaultNearCache::put(key, value);
+            for (int i = 0; i < 5; ++i) {
+                std::this_thread::yield();
+            }
+        }
+    };
+
+    /// The outcome of a write that nobody waits for
+    class no_result : public spi::impl::invocation_result
+    {
+    public:
+        void set_owner(std::shared_ptr<void>) override {}
+        bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                       bool) override
+        {
+            return true;
+        }
+        bool set_exception(const boost::exception_ptr&, bool) override
+        {
+            return true;
+        }
+        void abandon() override {}
+    };
+
+    static constexpr int KEYS = 4;
+
+    static data make_data(int number)
+    {
+        std::vector<byte> bytes(12);
+        std::memcpy(&bytes[8], &number, sizeof(number));
+        return data(std::move(bytes));
+    }
+
+    near_cache_race_test()
+      : config_("near-cache", config::BINARY)
+    {
+        auto cache = std::make_shared<slow_near_cache>(
+          "near-cache", config_, nullptr, service_, logger_);
+        cache->initialize();
+        // All keys share one mark
+        near_cache_ = std::make_shared<fill::near_cache_type>(cache, 1);
+        for (int i = 0; i < KEYS; ++i) {
+            keys_.push_back(make_data(i));
+            on_member_[i] = 0;
+            written_[i] = 0;
+        }
+    }
+
+    /// @return whether it was a hit
+    bool read(int key)
+    {
+        auto written = written_[key].load();
+        {
+            util::read_section section;
+            auto* found =
+              near_cache_->find(serialization::pimpl::lookup_key(keys_[key]));
+            if (found) {
+                int value;
+                std::memcpy(
+                  &value, &(*found)->to_byte_array()[8], sizeof(value));
+                if (value < written) {
+                    ++old_values_;
+                }
+                return true;
+            }
+        }
+        fill request(near_cache_, keys_[key], true);
+        auto response = make_data(on_member_[key]).to_byte_array();
+        std::this_thread::yield();
+        request.arrived(boost::span<const byte>(response));
+        return false;
+    }
+
+    /// Only one thread may write to a key
+    void write_next(int key)
+    {
+        write request(near_cache_, keys_[key]);
+        auto result = request.before(boost::make_shared<no_result>());
+        request.invalidate_after([]() {});
+        auto value = ++on_member_[key];
+        result->set_value(nullptr, false);
+        written_[key] = value;
+    }
+
+    logger logger_{ "", "", logger::level::off, nullptr };
+    config::near_cache_config config_;
+    std::shared_ptr<fill::near_cache_type> near_cache_;
+    std::vector<data> keys_;
+    std::array<std::atomic<int>, KEYS> on_member_;
+    /// What a caller knows to be written, since its write has completed
+    std::array<std::atomic<int>, KEYS> written_;
+    std::atomic<int> old_values_{ 0 };
+};
+
+constexpr int near_cache_race_test::KEYS;
+
+TEST_F(near_cache_race_test, no_read_finds_a_value_older_than_a_completed_write)
+{
+    std::atomic<bool> stop{ false };
+    std::atomic<int> hits{ 0 };
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 6; ++t) {
+        readers.emplace_back([&, t]() {
+            for (int i = t; !stop; ++i) {
+                hits += read(i % KEYS);
+            }
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 2; ++t) {
+        writers.emplace_back([&, t]() {
+            for (int i = 0; i < 20000; ++i) {
+                write_next(t + 2 * (i % (KEYS / 2)));
+                std::this_thread::yield();
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    for (auto& reader : readers) {
+        reader.join();
+    }
+
+    ASSERT_EQ(0, old_values_);
+    ASSERT_LT(0, hits);
+    // No mark is left behind: every key can be cached again
+    for (int i = 0; i < KEYS; ++i) {
+        read(i);
+        ASSERT_TRUE(read(i)) << "key " << i;
+    }
+}
+
+TEST_F(near_cache_race_test, a_read_which_was_overtaken_leaves_the_others_alone)
+{
+    read(0);
+    ASSERT_TRUE(read(0));
+
+    // Has the mark, which is the one of the key 0, too
+    fill overtaken(near_cache_, keys_[2], true);
+    write_next(2);
+    ASSERT_TRUE(read(0));
+
+    auto old = make_data(0).to_byte_array();
+    overtaken.arrived(boost::span<const byte>(old));
+    ASSERT_FALSE(read(2));
+    ASSERT_TRUE(read(2));
+    ASSERT_EQ(0, old_values_);
+}
+
+/**
+ * Fills the near cache with the entries of a response. The outcome goes to a
+ * collector.
+ */
+class near_cache_fill_result_test : public near_cache_fill_test
+{
+protected:
+    using entries_t = std::vector<std::pair<data, data>>;
+
+    /// @return the future of the number of entries in the response
+    boost::future<int> read()
+    {
+        auto collector = boost::make_shared<spi::impl::response_collector>(1);
+        auto future = spi::impl::future_of_collected<int>(
+          collector,
+          [](spi::impl::response_collector& responses) {
+              int count = 0;
+              responses.for_each_response(
+                [&](protocol::ClientMessage& response) {
+                    response.for_each_entry(
+                      [&](boost::span<const byte>, boost::span<const byte>) {
+                          ++count;
+                      });
+                });
+              return count;
+          },
+          nullptr);
+        result_ =
+          boost::make_shared<map::impl::nearcache::near_cache_fill_result>(
+            fill(near_cache_, key_, true),
+            spi::impl::response_collector::part_result(collector, 0));
+        return future;
+    }
+
+    static std::shared_ptr<protocol::ClientMessage> response(
+      const entries_t& entries)
+    {
+        // The constructor writes this header; its length does not matter here.
+        // A copy, since make_shared takes a reference, for which C++14 needs a
+        // definition of the constant.
+        size_t header = protocol::ClientMessage::REQUEST_HEADER_LEN;
+        auto message = std::make_shared<protocol::ClientMessage>(header);
+        message->set(entries, true);
+        return message;
+    }
+
+    entries_t two_entries_{ { make_data(1), make_data(11) },
+                            { make_data(2), make_data(12) } };
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+};
+
+TEST_F(near_cache_fill_result_test, keeps_the_entries_and_passes_them_on)
+{
+    auto future = read();
+    ASSERT_TRUE(result_->is_needed_without_future());
+
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+
+    ASSERT_EQ(2U, plain_->entries_.size());
+    ASSERT_EQ(make_data(11), *cached());
+    ASSERT_EQ(2, future.get());
+
+    fill next(near_cache_, key_, true);
+    arrive(next, 3);
+    ASSERT_EQ(make_data(3), *cached());
+}
+
+TEST_F(near_cache_fill_result_test, drops_all_entries_after_an_invalidation)
+{
+    auto future = read();
+    // Of any key with the same mark
+    near_cache_->invalidate(std::make_shared<data>(make_data(9)));
+
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+
+    ASSERT_TRUE(plain_->entries_.empty());
+    ASSERT_EQ(2, future.get());
+}
+
+TEST_F(near_cache_fill_result_test, fills_once_when_the_call_is_repeated)
+{
+    auto next = read().then(boost::launch::sync,
+                            [](boost::future<int> f) { return f.get(); });
+
+    ASSERT_FALSE(result_->set_value(response(two_entries_), false));
+    ASSERT_EQ(2U, plain_->entries_.size());
+    // What happens until then must not be undone
+    plain_->clear();
+    ASSERT_TRUE(result_->set_value(response(two_entries_), true));
+
+    ASSERT_TRUE(plain_->entries_.empty());
+    ASSERT_EQ(2, next.get());
+}
+
+TEST_F(near_cache_fill_result_test, frees_the_mark_when_the_read_fails)
+{
+    auto failed = read();
+    ASSERT_TRUE(result_->set_exception(
+      boost::copy_exception(std::logic_error("failed")), false));
+    ASSERT_THROW(failed.get(), std::logic_error);
+
+    auto refused = read();
+    plain_->fail_ = true;
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+    plain_->fail_ = false;
+    ASSERT_THROW(refused.get(), std::logic_error);
+
+    auto abandoned = read();
+    result_->abandon();
+    ASSERT_THROW(abandoned.get(), boost::broken_promise);
+
+    auto next = read();
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+    ASSERT_EQ(make_data(11), *cached());
+}
+
+/**
+ * A result whose decoder is told about the outcome when it arrives.
+ */
+class arrival_observer_test : public ::testing::Test
+{
+protected:
+    struct decoder
+    {
+        using observes_arrival = void;
+
+        void arrived(protocol::ClientMessage&)
+        {
+            ++test->arrived_;
+            if (test->fail_on_arrival_) {
+                throw std::logic_error("refused");
+            }
+        }
+
+        boost::exception_ptr failed(const boost::exception_ptr&)
+        {
+            ++test->failed_;
+            return boost::copy_exception(std::logic_error("converted"));
+        }
+
+        void unread(protocol::ClientMessage&) { ++test->unread_; }
+
+        int operator()(protocol::ClientMessage&)
+        {
+            ++test->decoded_;
+            return 7;
+        }
+
+        arrival_observer_test* test;
+    };
+
+    void make_result()
+    {
+        auto result = spi::impl::make_decoded_result<int>(
+          decoder{ this }, std::make_shared<util::lifetime_guard>());
+        result_ = result;
+        future_ = spi::impl::future_of(std::move(result));
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::shared_ptr<spi::impl::invocation_result> result_;
+    boost::future<int> future_;
+    bool fail_on_arrival_{ false };
+    std::atomic<int> arrived_{ 0 }, failed_{ 0 }, unread_{ 0 }, decoded_{ 0 };
+};
+
+TEST_F(arrival_observer_test, is_told_before_the_value_is_decoded)
+{
+    make_result();
+
+    ASSERT_TRUE(result_->is_needed_without_future());
+    ASSERT_TRUE(result_->set_value(response_, false));
+    ASSERT_EQ(1, arrived_);
+    ASSERT_EQ(0, decoded_);
+
+    ASSERT_EQ(7, future_.get());
+    result_.reset();
+    ASSERT_EQ(1, arrived_);
+    ASSERT_EQ(1, decoded_);
+    ASSERT_EQ(0, unread_);
+}
+
+TEST_F(arrival_observer_test, makes_the_future_fail_when_the_response_arrives)
+{
+    fail_on_arrival_ = true;
+    make_result();
+
+    ASSERT_TRUE(result_->set_value(response_, false));
+
+    ASSERT_TRUE(future_.has_exception());
+    ASSERT_THROW(future_.get(), std::logic_error);
+    ASSERT_EQ(0, decoded_);
+}
+
+TEST_F(arrival_observer_test, is_told_once_when_a_continuation_waits)
+{
+    for (bool fail : { false, true }) {
+        arrived_ = 0;
+        fail_on_arrival_ = fail;
+        make_result();
+        auto next = future_.then(boost::launch::sync,
+                                 [](boost::future<int> f) { return f.get(); });
+
+        ASSERT_FALSE(result_->set_value(response_, false));
+        ASSERT_TRUE(result_->set_value(response_, true));
+
+        ASSERT_EQ(1, arrived_);
+        if (fail) {
+            ASSERT_THROW(next.get(), std::logic_error);
+        } else {
+            ASSERT_EQ(7, next.get());
+        }
+    }
+}
+
+TEST_F(arrival_observer_test, converts_an_exception_once)
+{
+    make_result();
+    auto next = future_.then(boost::launch::sync,
+                             [](boost::future<int> f) { return f.get(); });
+    auto exception = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_FALSE(result_->set_exception(exception, false));
+    ASSERT_TRUE(result_->set_exception(exception, true));
+
+    ASSERT_EQ(1, failed_);
+    ASSERT_THROW(next.get(), std::logic_error);
+}
+
+TEST_F(arrival_observer_test, is_told_about_a_response_that_nobody_reads)
+{
+    make_result();
+    future_ = boost::future<int>();
+
+    ASSERT_TRUE(result_->set_value(response_, false));
+    ASSERT_EQ(0, unread_);
+    result_.reset();
+
+    ASSERT_EQ(1, arrived_);
+    ASSERT_EQ(1, unread_);
+    ASSERT_EQ(0, decoded_);
+}
+
+class write_threads_test : public ::testing::Test
+{
+protected:
+    using place = internal::socket::write_threads::place;
+
+    static std::vector<boost::asio::io_context*> pointers(
+      std::vector<boost::asio::io_context>& contexts)
+    {
+        std::vector<boost::asio::io_context*> result;
+        for (auto& each : contexts) {
+            result.push_back(&each);
+        }
+        return result;
+    }
+
+    std::unique_ptr<place> open()
+    {
+        return std::unique_ptr<place>(new place(threads_));
+    }
+
+    /// @return the number of the thread
+    std::size_t thread_of(const place& p) const
+    {
+        return static_cast<std::size_t>(&p.context() - contexts_.data());
+    }
+
+    std::vector<std::size_t> open_many(int count)
+    {
+        std::vector<std::size_t> threads;
+        for (int i = 0; i < count; ++i) {
+            places_.push_back(open());
+            threads.push_back(thread_of(*places_.back()));
+        }
+        return threads;
+    }
+
+    std::vector<boost::asio::io_context> contexts_{ 3 };
+    internal::socket::write_threads threads_{ pointers(contexts_) };
+    std::vector<std::unique_ptr<place>> places_;
+};
+
+TEST_F(write_threads_test, gives_each_thread_three_connections_first)
+{
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1, 1, 1, 2, 2, 2 }),
+              open_many(9));
+    // Then all get the same
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 1, 2, 0, 1, 2 }), open_many(6));
+}
+
+TEST_F(write_threads_test, keeps_few_connections_on_one_thread_when_they_reopen)
+{
+    open_many(3);
+    for (int i = 0; i < 100; ++i) {
+        auto& reopened = places_[i % 3];
+        reopened->give_back();
+        reopened = open();
+        ASSERT_EQ(0U, thread_of(*reopened));
+    }
+}
+
+TEST_F(write_threads_test, takes_a_place_back_once)
+{
+    open_many(4);
+    places_[0]->give_back();
+    places_[0]->give_back();
+    ASSERT_EQ(0U, thread_of(*places_[0]));
+    // Also when it is destroyed
+    places_.erase(places_.begin());
+
+    // One place on the first thread, two on the second one
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 1, 1, 2 }), open_many(4));
+}
+
+TEST_F(write_threads_test, fills_the_thread_with_the_fewest_when_all_are_full)
+{
+    open_many(12);
+    // Both are on the last thread, which has two left then
+    places_[7].reset();
+    places_[8].reset();
+    ASSERT_EQ((std::vector<std::size_t>{ 2, 2, 0, 1, 2 }), open_many(5));
+}
+
+TEST_F(write_threads_test, works_with_one_thread)
+{
+    std::vector<boost::asio::io_context> one(1);
+    internal::socket::write_threads threads(pointers(one));
+    std::vector<std::unique_ptr<place>> places;
+    for (int i = 0; i < 10; ++i) {
+        places.push_back(std::unique_ptr<place>(new place(threads)));
+        ASSERT_EQ(&one[0], &places.back()->context());
+    }
+}
+
+TEST_F(write_threads_test, gets_the_place_of_a_socket_back_before_it_connected)
+{
+    open_many(2);
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::resolver resolver(io);
+    config::socket_options options;
+    std::chrono::milliseconds timeout(1000);
+    auto new_socket = [&]() {
+        return std::unique_ptr<internal::socket::TcpSocket>(
+          new internal::socket::TcpSocket(
+            io, threads_, address("127.0.0.1", 1), options, timeout, resolver));
+    };
+
+    auto closed = new_socket();
+    ASSERT_EQ(1U, thread_of(*open()));
+    // As after a connect that failed
+    closed->close();
+    ASSERT_EQ(0U, thread_of(*open()));
+    auto destroyed = new_socket();
+    ASSERT_EQ(1U, thread_of(*open()));
+    destroyed.reset();
+    ASSERT_EQ(0U, thread_of(*open()));
+    closed.reset();
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 1 }), open_many(2));
+}
+
+TEST_F(write_threads_test, counts_right_when_many_open_and_close_at_once)
+{
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([this]() {
+            for (int i = 0; i < 20000; ++i) {
+                auto first = open();
+                auto second = open();
+                first->give_back();
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 0, 1, 1, 1, 2, 2, 2 }),
+              open_many(9));
+}
+
+#if defined(BOOST_ASIO_HAS_TIMERFD)
+TEST(write_pause_test, goes_on_after_each_pause)
+{
+    boost::asio::io_context io;
+    boost::asio::io_context::strand strand(io);
+    internal::socket::write_pause pause(io);
+
+    for (int i = 0; i < 3; ++i) {
+        bool went_on = false;
+        bool on_strand = false;
+        auto start = std::chrono::steady_clock::now();
+        ASSERT_TRUE(pause.start(strand, [&]() {
+            went_on = true;
+            on_strand = strand.running_in_this_thread();
+        }));
+        ASSERT_FALSE(went_on);
+
+        io.restart();
+        io.run();
+
+        ASSERT_TRUE(went_on);
+        ASSERT_TRUE(on_strand);
+        ASSERT_LE(internal::socket::pause_meter::PAUSE.count(),
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count());
+    }
+}
+
+TEST(write_pause_test, frees_what_it_holds_if_the_client_ends_during_a_pause)
+{
+    auto connection = std::make_shared<int>(0);
+    std::weak_ptr<int> held = connection;
+    bool went_on = false;
+    {
+        boost::asio::io_context io;
+        boost::asio::io_context::strand strand(io);
+        internal::socket::write_pause pause(io);
+        ASSERT_TRUE(
+          pause.start(strand, [connection, &went_on]() { went_on = true; }));
+        connection.reset();
+        ASSERT_FALSE(held.expired());
+    }
+    ASSERT_TRUE(held.expired());
+    ASSERT_FALSE(went_on);
+}
+#endif
+
+/**
+ * Completes a handled result the way the client does, without a member.
+ */
+class handled_invocation_result_test : public ::testing::Test
+{
+protected:
+    /// The response handler returns 1, or throws if fail_on_response_ is set
+    boost::shared_ptr<spi::impl::invocation_result> make_result(
+      std::function<int(const boost::exception_ptr&)> on_exception)
+    {
+        auto result = spi::impl::make_handled_result<int>(
+          [this](protocol::ClientMessage&) {
+              ++responses_;
+              if (fail_on_response_) {
+                  throw std::logic_error("of the response handler");
+              }
+              return 1;
+          },
+          [this, on_exception](const boost::exception_ptr& exception) {
+              ++exceptions_;
+              return on_exception(exception);
+          });
+        future_ = spi::impl::future_of(result);
+        return result;
+    }
+
+    boost::shared_ptr<spi::impl::invocation_result> make_result()
+    {
+        return make_result([](const boost::exception_ptr& exception) -> int {
+            boost::rethrow_exception(exception);
+        });
+    }
+
+    std::shared_ptr<protocol::ClientMessage> response_ =
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::client_ping_encode());
+    boost::exception_ptr exception_ =
+      boost::copy_exception(std::runtime_error("failed"));
+    boost::future<int> future_;
+    bool fail_on_response_{ false };
+    std::atomic<int> responses_{ 0 };
+    std::atomic<int> exceptions_{ 0 };
+};
+
+TEST_F(handled_invocation_result_test, handles_the_response_when_it_arrives)
+{
+    auto result = make_result();
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_EQ(1, responses_);
+    ASSERT_TRUE(future_.is_ready());
+    ASSERT_EQ(1, future_.get());
+    ASSERT_EQ(1, responses_);
+}
+
+TEST_F(handled_invocation_result_test, handles_the_response_without_a_future)
+{
+    auto result = make_result();
+    future_ = boost::future<int>();
+
+    ASSERT_TRUE(result->is_needed_without_future());
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_EQ(1, responses_);
+}
+
+TEST_F(handled_invocation_result_test, keeps_its_owner_as_long_as_the_future)
+{
+    auto invocation = std::make_shared<int>(0);
+    std::weak_ptr<int> owner = invocation;
+    auto result = make_result();
+
+    // What the invocation does with the outcome
+    result->set_owner(std::move(invocation));
+    ASSERT_TRUE(result->set_value(response_, false));
+    result.reset();
+
+    ASSERT_FALSE(owner.expired());
+    future_ = boost::future<int>();
+    ASSERT_TRUE(owner.expired());
+}
+
+TEST_F(handled_invocation_result_test,
+       passes_on_an_exception_of_the_response_handler)
+{
+    fail_on_response_ = true;
+    auto result = make_result();
+
+    ASSERT_TRUE(result->set_value(response_, false));
+
+    ASSERT_THROW(future_.get(), std::logic_error);
+    ASSERT_EQ(0, exceptions_);
+}
+
+TEST_F(handled_invocation_result_test,
+       handles_an_exception_only_where_it_may_block)
+{
+    auto result = make_result([](const boost::exception_ptr&) { return 2; });
+
+    ASSERT_FALSE(result->set_exception(exception_, false));
+    ASSERT_EQ(0, exceptions_);
+    ASSERT_FALSE(future_.is_ready());
+
+    ASSERT_TRUE(result->set_exception(exception_, true));
+    ASSERT_EQ(1, exceptions_);
+    ASSERT_EQ(2, future_.get());
+}
+
+TEST_F(handled_invocation_result_test, passes_on_what_the_handler_throws)
+{
+    auto result = make_result();
+
+    ASSERT_TRUE(result->set_exception(exception_, true));
+
+    ASSERT_THROW(future_.get(), std::runtime_error);
+}
+
+TEST_F(handled_invocation_result_test,
+       handles_the_response_once_when_a_continuation_waits)
+{
+    auto result = make_result();
+    std::atomic<int> calls{ 0 };
+    auto next = future_.then(boost::launch::sync, [&](boost::future<int> f) {
+        ++calls;
+        return f.get() + 1;
+    });
+
+    ASSERT_FALSE(result->set_value(response_, false));
+    ASSERT_EQ(1, responses_);
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(result->set_value(response_, true));
+    ASSERT_EQ(1, responses_);
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(2, next.get());
+}
+
+TEST_F(handled_invocation_result_test, handles_a_broken_promise)
+{
+    auto result = make_result();
+
+    result->abandon();
+
+    ASSERT_EQ(1, exceptions_);
+    ASSERT_THROW(future_.get(), boost::broken_promise);
+}
+
+TEST_F(handled_invocation_result_test, wakes_a_thread_which_waits)
+{
+    auto result = make_result();
+    std::atomic<int> value{ 0 };
+    std::thread reader([&]() { value = future_.get(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    ASSERT_TRUE(result->set_value(response_, false));
+    reader.join();
+
+    ASSERT_EQ(1, value);
+}
+
+/**
+ * Delivers to the parts of a collector the way invocations do, without a
+ * member. A response carries the index of its part as its correlation id.
+ */
+class response_collector_test : public ::testing::Test
+{
+protected:
+    using parts_t =
+      std::vector<boost::shared_ptr<spi::impl::invocation_result>>;
+
+    /// @return the future of the ids of the responses, as the merger sees them
+    boost::future<std::vector<int64_t>> collect(std::size_t count)
+    {
+        auto collector =
+          boost::make_shared<spi::impl::response_collector>(count);
+        auto merger = [this](spi::impl::response_collector& responses) {
+            ++merges_;
+            std::vector<int64_t> ids;
+            responses.for_each_response([&](protocol::ClientMessage& response) {
+                ids.push_back(response.get_correlation_id());
+            });
+            return ids;
+        };
+        auto future = spi::impl::future_of_collected<std::vector<int64_t>>(
+          collector, merger, nullptr);
+        for (std::size_t i = 0; i < count; ++i) {
+            parts_.push_back(
+              spi::impl::response_collector::part_result(collector, i));
+        }
+        return future;
+    }
+
+    static std::shared_ptr<protocol::ClientMessage> response(int64_t id)
+    {
+        auto message = std::make_shared<protocol::ClientMessage>(
+          protocol::codec::client_ping_encode());
+        message->set_correlation_id(id);
+        return message;
+    }
+
+    parts_t parts_;
+    std::atomic<int> merges_{ 0 };
+};
+
+TEST_F(response_collector_test, completes_when_the_last_response_arrived)
+{
+    auto future = collect(3);
+
+    ASSERT_TRUE(parts_[2]->set_value(response(2), false));
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[1]->set_value(response(1), false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_EQ(0, merges_);
+
+    ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2 }), future.get());
+    ASSERT_EQ(1, merges_);
+}
+
+TEST_F(response_collector_test,
+       reports_the_first_exception_of_the_parts_after_every_outcome_arrived)
+{
+    auto future = collect(3);
+
+    ASSERT_TRUE(parts_[2]->set_exception(
+      boost::copy_exception(std::runtime_error("of the last part")), false));
+    ASSERT_TRUE(parts_[1]->set_exception(
+      boost::copy_exception(std::logic_error("of the middle part")), false));
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_THROW(future.get(), std::logic_error);
+    ASSERT_EQ(0, merges_);
+}
+
+TEST_F(response_collector_test, an_abandoned_part_breaks_the_promise)
+{
+    auto future = collect(2);
+
+    parts_[0]->abandon();
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[1]->set_value(response(1), false));
+    ASSERT_THROW(future.get(), boost::broken_promise);
+}
+
+TEST_F(response_collector_test, does_not_run_a_continuation_unless_asked)
+{
+    std::atomic<int> calls{ 0 };
+    auto future = collect(2).then(boost::launch::sync,
+                                  [&](boost::future<std::vector<int64_t>> f) {
+                                      ++calls;
+                                      return f.get().size();
+                                  });
+
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    auto last = response(1);
+    ASSERT_FALSE(parts_[1]->set_value(last, false));
+    ASSERT_EQ(0, calls);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(parts_[1]->set_value(last, true));
+    ASSERT_EQ(1, calls);
+    ASSERT_EQ(2U, future.get());
+    ASSERT_EQ(1, merges_);
+}
+
+TEST_F(response_collector_test,
+       does_not_run_a_continuation_for_an_exception_unless_asked)
+{
+    std::atomic<int> calls{ 0 };
+    auto future = collect(2).then(boost::launch::sync,
+                                  [&](boost::future<std::vector<int64_t>> f) {
+                                      ++calls;
+                                      return f.get().size();
+                                  });
+    auto exception = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_TRUE(parts_[1]->set_exception(exception, false));
+    ASSERT_FALSE(parts_[0]->set_value(response(0), false));
+    ASSERT_EQ(0, calls);
+
+    ASSERT_TRUE(parts_[0]->set_value(response(0), true));
+    ASSERT_EQ(1, calls);
+    ASSERT_THROW(future.get(), std::runtime_error);
+}
+
+TEST_F(response_collector_test, the_future_alone_keeps_the_parts)
+{
+    auto future = collect(2);
+    boost::weak_ptr<spi::impl::invocation_result> of_an_invocation = parts_[0];
+    parts_.clear();
+    ASSERT_FALSE(of_an_invocation.expired());
+
+    future = boost::future<std::vector<int64_t>>();
+
+    ASSERT_TRUE(of_an_invocation.expired());
+}
+
+TEST_F(response_collector_test, completes_once_when_threads_deliver_together)
+{
+    const int rounds = 2000;
+    const std::size_t count = 4;
+    for (int round = 0; round < rounds; ++round) {
+        parts_.clear();
+        auto future = collect(count);
+        std::atomic<bool> go{ false };
+        std::vector<std::thread> threads;
+        for (std::size_t i = 0; i < count; ++i) {
+            threads.emplace_back([&, i]() {
+                auto message = response(static_cast<int64_t>(i));
+                while (!go.load()) {
+                }
+                ASSERT_TRUE(parts_[i]->set_value(message, false));
+            });
+        }
+        go = true;
+        auto ids = future.get();
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2, 3 }), ids);
+    }
+    ASSERT_EQ(rounds, merges_);
+}
+
+/**
+ * Deserialized by user code, which the test provides.
+ */
+struct user_deserialized
+{
+    static std::function<void()> on_read;
+};
+
+std::function<void()> user_deserialized::on_read;
+
+struct without_serializer
+{};
+
+} // namespace test
+
+namespace serialization {
+template<>
+struct hz_serializer<test::user_deserialized> : custom_serializer
+{
+    static constexpr int32_t get_type_id() noexcept { return 1499; }
+
+    static void write(const test::user_deserialized&, object_data_output& out)
+    {
+        out.write<byte>(1);
+    }
+
+    static test::user_deserialized read(object_data_input&)
+    {
+        test::user_deserialized::on_read();
+        return {};
+    }
+};
+} // namespace serialization
+
+namespace test {
+
+/**
+ * The parameters are the number of response threads, whether they are dynamic
+ * and how long they wait awake before they sleep. A single IO thread makes
+ * every response depend on that thread.
+ */
+class map_response_processing_test
+  : public ClientTest
+  , public ::testing::WithParamInterface<std::tuple<int, bool, int>>
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        member_ = new HazelcastServer{ default_server_factory() };
+        second_member_ = new HazelcastServer{ default_server_factory() };
+    }
+
+    static void TearDownTestSuite()
+    {
+        delete second_member_;
+        second_member_ = nullptr;
+        delete member_;
+        member_ = nullptr;
+    }
+
+    void SetUp() override
+    {
+        auto config = get_config();
+        config.set_property(client_properties::IO_THREAD_COUNT, "1");
+        config.set_property(client_properties::RESPONSE_THREAD_COUNT,
+                            std::to_string(std::get<0>(GetParam())));
+        config.set_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                            std::get<1>(GetParam()) ? "true" : "false");
+        config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
+                            std::to_string(std::get<2>(GetParam())));
+        client_ = std::unique_ptr<hazelcast_client>(
+          new hazelcast_client(new_client(std::move(config)).get()));
+        map_ = client_->get_map(get_test_name()).get();
+        map_->put<int, std::string>(1, "one").get();
+        map_->put<int, std::string>(2, "two").get();
+    }
+
+    void TearDown() override
+    {
+        if (map_) {
+            map_->destroy().get();
+            map_.reset();
+        }
+        if (client_) {
+            client_->shutdown().get();
+            client_.reset();
+        }
+    }
+
+    /// Reads key 1 with a request of its own
+    boost::future<boost::optional<serialization::pimpl::data>> invoke_get(
+      std::weak_ptr<spi::impl::ClientInvocation>& invocation)
+    {
+        spi::ClientContext context(*client_);
+        auto key = context.get_serialization_service().to_data<int>(1);
+        auto decoder = [](protocol::ClientMessage& response) {
+            return response
+              .get_first_optional_var_sized_field<serialization::pimpl::data>();
+        };
+        auto result = spi::impl::make_decoded_result<
+          boost::optional<serialization::pimpl::data>,
+          decltype(decoder)>(decoder, context.get_lifetime_guard());
+        auto future = spi::impl::future_of(result);
+        auto request = protocol::codec::map_get_encode(
+          map_->get_name(), key, util::get_current_thread_id());
+        auto created = spi::impl::ClientInvocation::create(
+          context,
+          request,
+          map_->get_name(),
+          context.get_partition_service().get_partition_id(key));
+        invocation = created;
+        spi::impl::ClientInvocation::invoke(created, result);
+        return future;
+    }
+
+    util::concurrency_detection& detection()
+    {
+        return spi::ClientContext(*client_)
+          .get_invocation_service()
+          .get_concurrency_detection();
+    }
+
+    static HazelcastServer* member_;
+    static HazelcastServer* second_member_;
+    std::unique_ptr<hazelcast_client> client_;
+    std::shared_ptr<imap> map_;
+};
+
+HazelcastServer* map_response_processing_test::member_ = nullptr;
+HazelcastServer* map_response_processing_test::second_member_ = nullptr;
+
+TEST_P(map_response_processing_test, a_value_read_after_shutdown_is_returned)
+{
+    auto future = map_->get<int, std::string>(1);
+    future.wait();
+
+    client_->shutdown().get();
+
+    ASSERT_EQ(std::string("one"), future.get());
+}
+
+TEST_P(map_response_processing_test,
+       a_value_read_after_the_client_is_destroyed_fails)
+{
+    auto future = map_->get<int, std::string>(1);
+    future.wait();
+
+    map_->destroy().get();
+    map_.reset();
+    client_->shutdown().get();
+    client_.reset();
+
+    ASSERT_THROW(future.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_P(map_response_processing_test, continuation_can_wait_for_another_response)
+{
+    for (int i = 0; i < 1000; ++i) {
+        auto future = map_->get<int, std::string>(1).then(
+          boost::launch::sync,
+          [this](boost::future<boost::optional<std::string>> f) {
+              auto previous = map_->put<int, std::string>(2, "two").get();
+              return f.get().value() + previous.value();
+          });
+        ASSERT_EQ(boost::future_status::ready,
+                  future.wait_for(boost::chrono::seconds(30)))
+          << "iteration " << i;
+        ASSERT_EQ("onetwo", future.get());
+    }
+}
+
+TEST_P(map_response_processing_test, blocked_continuation_does_not_block_others)
+{
+    boost::latch release{ 1 };
+    boost::latch blocked{ 1 };
+    // The continuation runs on the attaching thread if the response is already
+    // there, so this thread must not attach it.
+    std::thread caller([&]() {
+        map_->get<int, std::string>(1)
+          .then(boost::launch::sync,
+                [&](boost::future<boost::optional<std::string>>) {
+                    blocked.count_down();
+                    release.wait();
+                })
+          .get();
+    });
+    ASSERT_OPEN_EVENTUALLY(blocked);
+
+    for (int i = 0; i < 100; ++i) {
+        auto get = map_->get<int, std::string>(2);
+        auto status = get.wait_for(boost::chrono::seconds(30));
+        if (status != boost::future_status::ready) {
+            ADD_FAILURE() << "no response at iteration " << i;
+            break;
+        }
+    }
+    release.count_down();
+    caller.join();
+}
+
+TEST_P(map_response_processing_test, deserializer_can_wait_for_a_response)
+{
+    map_->put<int, user_deserialized>(3, {}).get();
+    std::atomic<int> failures{ 0 };
+    user_deserialized::on_read = [&]() {
+        auto get = map_->get<int, std::string>(1);
+        if (get.wait_for(boost::chrono::seconds(10)) !=
+            boost::future_status::ready) {
+            ++failures;
+        }
+    };
+
+    for (int i = 0; i < 20 && failures == 0; ++i) {
+        ASSERT_TRUE((map_->get<int, user_deserialized>(3).get().has_value()));
+    }
+
+    ASSERT_EQ(0, failures);
+}
+
+TEST_P(map_response_processing_test, deserialization_failure_reaches_the_caller)
+{
+    auto future = map_->get<int, without_serializer>(1);
+
+    ASSERT_THROW(future.get(), exception::hazelcast_serialization);
+    ASSERT_EQ("one", (map_->get<int, std::string>(1).get().value()));
+}
+
+TEST_P(map_response_processing_test, values_larger_than_the_socket_buffers)
+{
+    constexpr int thread_count = 8;
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{ 0 };
+    for (int t = 0; t < thread_count; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < 20; ++i) {
+                auto key = 100 + t;
+                std::vector<byte> value((i % 5) * 700 * 1024 + 1,
+                                        static_cast<byte>(t * 20 + i));
+                try {
+                    map_->put<int, std::vector<byte>>(key, value).get();
+                    auto read = map_->get<int, std::vector<byte>>(key).get();
+                    if (!read || *read != value) {
+                        ++failures;
+                    }
+                } catch (...) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_EQ(0, failures);
+}
+
+TEST_P(map_response_processing_test, every_concurrent_caller_gets_its_response)
+{
+    constexpr int thread_count = 16;
+    constexpr int keys_per_thread = 200;
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{ 0 };
+    for (int t = 0; t < thread_count; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < keys_per_thread; ++i) {
+                auto key = 1000 + t * keys_per_thread + i;
+                try {
+                    map_->put<int, int>(key, key).get();
+                    auto previous = map_->put<int, int>(key, -key).get();
+                    auto current = map_->get<int, int>(key).get();
+                    if (previous != key || current != -key) {
+                        ++failures;
+                    }
+                } catch (...) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_EQ(0, failures);
+}
+
+TEST_P(map_response_processing_test, sequential_use_is_not_detected)
+{
+    for (int i = 0; i < 100; ++i) {
+        auto value = map_->get<int, std::string>(1).get();
+        ASSERT_EQ("one", value.value());
+    }
+    ASSERT_FALSE(detection().is_detected());
+}
+
+TEST_P(map_response_processing_test, concurrent_use_is_detected)
+{
+    // Looked at while the threads make their calls: the detection lasts for a
+    // time after the last two calls that met, and on a slow run the responses
+    // take longer than that to arrive.
+    auto& concurrency = detection();
+    std::atomic<bool> detected{ false };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([this, &concurrency, &detected]() {
+            std::vector<boost::future<boost::optional<std::string>>> futures;
+            for (int i = 0; i < 500; ++i) {
+                futures.push_back(map_->get<int, std::string>(1));
+                if (concurrency.is_detected()) {
+                    detected = true;
+                }
+            }
+            for (auto& f : futures) {
+                f.get();
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_TRUE(detected);
+}
+
+// The caller allocated the invocation, so the caller should free it: freeing
+// memory on another thread is slow with many allocators.
+TEST_P(map_response_processing_test, the_future_keeps_its_invocation)
+{
+    std::weak_ptr<spi::impl::ClientInvocation> invocation;
+    auto future = invoke_get(invocation);
+    future.wait();
+
+    ASSERT_TRUE_ALL_THE_TIME(!invocation.expired(), 1);
+
+    future = {};
+    ASSERT_TRUE_EVENTUALLY(invocation.expired());
+}
+
+TEST_P(map_response_processing_test, a_dropped_future_frees_its_invocation)
+{
+    std::weak_ptr<spi::impl::ClientInvocation> invocation;
+    invoke_get(invocation);
+
+    ASSERT_TRUE_EVENTUALLY(invocation.expired());
+}
+
+INSTANTIATE_TEST_SUITE_P(response_threads,
+                         map_response_processing_test,
+                         ::testing::Values(std::make_tuple(0, true, 100),
+                                           std::make_tuple(2, false, 0),
+                                           std::make_tuple(2, false, 100),
+                                           std::make_tuple(2, true, 100)));
+
+TEST_F(ClientTest, a_negative_response_thread_spin_is_rejected)
+{
+    HazelcastServer member{ default_server_factory() };
+    auto config = get_config();
+    config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS, "-1");
+    ASSERT_THROW(new_client(std::move(config)).get(),
+                 exception::illegal_argument);
+}
+
+class partition_owner_test : public ClientTest
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        member_ = new HazelcastServer{ default_server_factory() };
+        client_ = new hazelcast_client{ new_client(get_config()).get() };
+    }
+
+    static void TearDownTestSuite()
+    {
+        delete client_;
+        client_ = nullptr;
+        delete member_;
+        member_ = nullptr;
+    }
+
+    static HazelcastServer* member_;
+    static hazelcast_client* client_;
+};
+
+HazelcastServer* partition_owner_test::member_ = nullptr;
+hazelcast_client* partition_owner_test::client_ = nullptr;
+
+TEST_F(partition_owner_test, the_owner_follows_each_new_partition_table)
+{
+    auto& partitions = spi::ClientContext(*client_).get_partition_service();
+    client_->get_map(get_test_name()).get()->put<int, int>(1, 1).get();
+    ASSERT_TRUE_EVENTUALLY(!partitions.get_partition_owner(0).is_nil());
+
+    auto other_owner = boost::uuids::nil_uuid();
+    *other_owner.begin() = 1;
+    std::vector<int> ids(partitions.get_partition_count());
+    std::iota(ids.begin(), ids.end(), 0);
+    // A connection id no real connection has, so that the table is applied
+    partitions.handle_event(-1, 1, { { other_owner, ids } });
+    ASSERT_EQ(other_owner, partitions.get_partition_owner(0));
+
+    partitions.reset();
+    ASSERT_TRUE(partitions.get_partition_owner(0).is_nil());
 }
 
 } // namespace test

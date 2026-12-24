@@ -68,7 +68,7 @@ protected:
 
     boost::future<bool> contains(const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> to_array_data();
+    protocol::ClientMessage to_array_request();
 
     boost::future<bool> add(const serialization::pimpl::data& element);
 
@@ -90,27 +90,26 @@ protected:
     boost::future<bool> retain_all_data(
       const std::vector<serialization::pimpl::data>& elements);
 
-    boost::future<boost::optional<serialization::pimpl::data>> get_data(
-      int32_t index);
+    protocol::ClientMessage get_request(int32_t index);
 
-    boost::future<boost::optional<serialization::pimpl::data>> set_data(
+    protocol::ClientMessage set_request(
       int32_t index,
       const serialization::pimpl::data& element);
 
     boost::future<void> add(int32_t index,
                             const serialization::pimpl::data& element);
 
-    boost::future<boost::optional<serialization::pimpl::data>> remove_data(
-      int32_t index);
+    protocol::ClientMessage remove_request(int32_t index);
 
     boost::future<int32_t> index_of(const serialization::pimpl::data& element);
 
     boost::future<int32_t> last_index_of(
       const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> sub_list_data(
-      int32_t from_index,
-      int32_t to_index);
+    protocol::ClientMessage sub_list_request(int32_t from_index,
+                                             int32_t to_index);
+
+    int partition_id_;
 
 private:
     class ListListenerMessageCodec : public spi::impl::ListenerMessageCodec
@@ -128,8 +127,6 @@ private:
         std::string name_;
         bool include_value_;
     };
-
-    int partition_id_;
 
     std::shared_ptr<spi::impl::ListenerMessageCodec> create_item_listener_codec(
       bool include_value);

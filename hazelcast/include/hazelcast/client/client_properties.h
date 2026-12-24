@@ -202,21 +202,47 @@ public:
      * Number of IO threads for the networking layer.
      * Each IO thread runs its own Boost.Asio io_context event loop.
      * Connections are distributed across IO threads in round-robin fashion.
-     * This is the C++ equivalent of Java's IO_INPUT_THREAD_COUNT +
-     * IO_OUTPUT_THREAD_COUNT (unified because Asio's proactor pattern handles
-     * both read and write directions per thread without blocking).
+     * An IO thread reads what its connections receive. With TLS it also writes
+     * what they send. Without TLS other threads do that, which this number does
+     * not include: one for every three connections, but not more than there are
+     * IO threads.
      */
     static const std::string IO_THREAD_COUNT;
     static const std::string IO_THREAD_COUNT_DEFAULT;
 
     /**
-     * Number of response threads for processing invocation completions.
-     * Response threads offload promise completion from IO threads,
-     * preventing IO thread blocking during future notification.
-     * This mirrors Java client's response thread architecture.
+     * Number of threads which process the responses of invocations. The default
+     * is 4. With 0 the IO thread which reads a response also processes it.
+     * Continuations attached to a future never run on the IO threads or the
+     * response threads, regardless of this setting.
      */
     static const std::string RESPONSE_THREAD_COUNT;
     static const std::string RESPONSE_THREAD_COUNT_DEFAULT;
+
+    /**
+     * If true, which is the default, the IO thread processes a response itself
+     * unless several threads used the client at the same time in the last 100
+     * milliseconds; only then do the response threads process the responses.
+     * Even then the IO thread processes a response which arrives alone while
+     * every response thread sleeps. A thread switch costs more than it saves
+     * when the client is not busy.
+     * If false, the response threads process every response. Has no effect when
+     * hazelcast.client.response.thread.count is 0.
+     */
+    static const std::string RESPONSE_THREAD_DYNAMIC;
+    static const std::string RESPONSE_THREAD_DYNAMIC_DEFAULT;
+
+    /**
+     * Microseconds a response thread waits awake for more responses before it
+     * sleeps. The default is 100. A thread that is awake takes the next
+     * response at once, and the IO thread which hands it over needs no system
+     * call to wake it. A thread waits awake only while its responses come, on
+     * average, less than a tenth of this time apart, so that the wait costs
+     * no more CPU time than sleeping and waking would; a client with little
+     * to do sleeps at once. With 0 a response thread never waits awake.
+     */
+    static const std::string RESPONSE_THREAD_SPIN_MICROS;
+    static const std::string RESPONSE_THREAD_SPIN_MICROS_DEFAULT;
 
     /**
      * Number of threads which replicate compact schemas to the cluster.

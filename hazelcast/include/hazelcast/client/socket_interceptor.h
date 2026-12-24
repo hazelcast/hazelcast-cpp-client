@@ -40,7 +40,9 @@ class HAZELCAST_API socket_interceptor final
 public:
     /**
      * Set an handler function that will be called with a Socket,
-     * each time the client creates a connection to any Member.
+     * each time the client creates a connection to any Member. If it throws,
+     * the client closes the connection and tries again later, as after any
+     * other failed attempt.
      * \param h a `void` function object that is callable with a single
      * parameter of type `const Socket &`
      */

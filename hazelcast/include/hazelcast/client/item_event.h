@@ -38,7 +38,9 @@ public:
     virtual ~item_event_base();
 
     /**
-     * Returns the member fired this event.
+     * Returns the member fired this event. If the client does not know that
+     * member, because it has left or the client has not received the member
+     * list with it yet, only the uuid is set, and the address is localhost:0.
      *
      * @return the member fired this event.
      */

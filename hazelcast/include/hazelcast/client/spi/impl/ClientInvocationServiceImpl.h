@@ -20,8 +20,9 @@
 #include <chrono>
 #include <memory>
 
-#include <boost/unordered/concurrent_flat_map.hpp>
+#include "hazelcast/client/spi/impl/invocation_registry.h"
 
+#include "hazelcast/util/concurrency_detection.h"
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
@@ -86,6 +87,8 @@ public:
 
     ClientResponseHandler& get_response_handler();
 
+    util::concurrency_detection& get_concurrency_detection();
+
     void notify_connection_closed(
       const std::shared_ptr<connection::Connection>& connection,
       const std::string& reason);
@@ -125,13 +128,17 @@ private:
     bool backup_acks_enabled_;
     bool fail_on_indeterminate_operation_state_;
     std::chrono::milliseconds backup_timeout_;
-    boost::concurrent_flat_map<int64_t, std::shared_ptr<ClientInvocation>>
-      invocations_;
+    invocation_registry<ClientInvocation> invocations_;
+    // The window of the Java client's hazelcast.client.concurrent.window.ms
+    util::concurrency_detection concurrency_detection_{
+        std::chrono::milliseconds(100)
+    };
     std::unique_ptr<ClientResponseHandler> response_handler_;
 
     static void write_to_connection(
-      connection::Connection& connection,
-      const std::shared_ptr<ClientInvocation>& client_invocation);
+      const std::shared_ptr<connection::Connection>& connection,
+      const std::shared_ptr<ClientInvocation>& client_invocation,
+      std::shared_ptr<protocol::ClientMessage> message);
 
     bool send(const std::shared_ptr<impl::ClientInvocation>& invocation,
               const std::shared_ptr<connection::Connection>& connection);

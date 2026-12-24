@@ -86,16 +86,6 @@ protected:
         return value_to_record_internal(value);
     }
 
-    std::shared_ptr<V> record_to_value(
-      const record::NearCacheObjectRecord<V>* record) override
-    {
-        const std::shared_ptr<V> value = record->get_value();
-        if (value.get() == NULL) {
-            return std::static_pointer_cast<V>(NearCache<K, V>::NULL_OBJECT);
-        }
-        return value;
-    }
-
     void put_to_record(
       std::shared_ptr<record::NearCacheObjectRecord<V>>& record,
       const std::shared_ptr<V>& value) override

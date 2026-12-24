@@ -23,7 +23,9 @@
 #include <boost/any.hpp>
 
 #include "hazelcast/util/export.h"
+#include "hazelcast/util/sharded_map.h"
 #include "hazelcast/client/spi/DefaultObjectNamespace.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 
 namespace hazelcast {
 namespace client {
@@ -46,12 +48,20 @@ public:
       const std::string& service,
       const std::string& id)
     {
+        // Applications ask for the proxy again for each call they make
+        if (auto existing = find_ready<T>(service, id)) {
+            return spi::impl::ready_future(std::move(existing)).share();
+        }
+
         DefaultObjectNamespace ns(service, id);
 
         std::lock_guard<std::recursive_mutex> guard(lock_);
         auto it = proxies_.find(ns);
         if (it != proxies_.end()) {
             auto proxy_future = it->second;
+            if (proxy_future.has_value()) {
+                ready_proxies_.put(ns, proxy_future.get());
+            }
             return convert_to_concrete_proxy_future<T>(proxy_future);
         }
 
@@ -95,7 +105,23 @@ public:
 
     void init();
 
+    /**
+     * Shuts the proxies down. It does not wait for the ones that are being
+     * created: a member that does not answer could keep it waiting for ever.
+     */
     void destroy();
+
+    /**
+     * Waits for the proxies that are being created. The connections have to be
+     * closed, which makes the calls of the creations end, and the user executor
+     * has to run. The proxies stay alive until release_proxies: the calls in
+     * flight fail later in the shutdown of the client, and what runs then may
+     * use the proxy of the call, which the application need not have kept.
+     */
+    void clear();
+
+    /// Called when no thread is left that could run what follows a call
+    void release_proxies();
 
 private:
     boost::future<void> initialize(
@@ -112,9 +138,55 @@ private:
           });
     }
 
+    /// What a lookup in ready_proxies_ is for
+    struct proxy_key
+    {
+        const std::string& service;
+        const std::string& name;
+    };
+
+    struct proxy_key_hash
+    {
+        size_t operator()(const proxy_key& key) const;
+        size_t operator()(const DefaultObjectNamespace& key) const;
+    };
+
+    class stored_proxy_key : public util::plain_key<DefaultObjectNamespace>
+    {
+    public:
+        using plain_key::equals;
+        using plain_key::plain_key;
+
+        bool equals(const proxy_key& key) const
+        {
+            return get().get_object_name() == key.name &&
+                   get().get_service_name() == key.service;
+        }
+    };
+
+    template<typename T>
+    std::shared_ptr<T> find_ready(const std::string& service,
+                                  const std::string& id) const
+    {
+        proxy_key key{ service, id };
+        util::read_section section;
+        auto* found = ready_proxies_.find(key, proxy_key_hash()(key));
+        return found ? std::static_pointer_cast<T>(*found) : nullptr;
+    }
+
+    /// The proxies of proxies_ which were asked for again after they were
+    /// created, to be found without a lock. Changed only with lock_ held.
+    util::sharded_map<DefaultObjectNamespace,
+                      ClientProxy,
+                      proxy_key_hash,
+                      stored_proxy_key,
+                      0>
+      ready_proxies_;
     proxy_map proxies_;
     std::recursive_mutex lock_;
     ClientContext& client_;
+    /// Shut down, but not released yet
+    proxy_map shut_down_proxies_;
 };
 } // namespace spi
 } // namespace client

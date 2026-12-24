@@ -18,6 +18,7 @@
 #include <memory>
 
 #include <hazelcast/client/hazelcast_client.h>
+#include <hazelcast/cp/count_down_call.h>
 
 #include "ClientTest.h"
 #include "HazelcastServer.h"
@@ -33,6 +34,9 @@ template<typename T>
 class cp_test : public ClientTest
 {
 protected:
+    using session_manager_t =
+      hazelcast::cp::internal::session::proxy_session_manager;
+
     virtual std::shared_ptr<T> get_cp_structure(const std::string& name) = 0;
 
     virtual client_config get_client_config()
@@ -62,6 +66,27 @@ protected:
         if (client_) {
             client_->shutdown().get();
         }
+    }
+
+    void close_session(const hazelcast::cp::raft_group_id& group_id,
+                       int64_t session_id)
+    {
+        auto request = client::protocol::codec::cpsession_closesession_encode(
+          group_id, session_id);
+        auto context = spi::ClientContext(*client_);
+        spi::impl::ClientInvocation::create(context, request, "sessionManager")
+          ->invoke()
+          .get();
+    }
+
+    session_manager_t& get_session_manager()
+    {
+        return spi::ClientContext(*client_).get_proxy_session_manager();
+    }
+
+    int64_t get_session_id()
+    {
+        return get_session_manager().get_session(cp_structure_->get_group_id());
     }
 
     static void SetUpTestCase()
@@ -390,6 +415,34 @@ TEST_F(basic_atomic_ref_test, test_create_after_destroy)
                  exception::distributed_object_destroyed);
 }
 
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(basic_atomic_ref_test, test_get_of_dropped_reference)
+{
+    client_->shutdown().get();
+    auto config = get_client_config();
+    config.set_executor_pool_size(1);
+    client_.reset(new hazelcast_client(new_client(std::move(config)).get()));
+    cp_structure_ = get_cp_structure(cp_structure_->get_name());
+    ASSERT_NO_THROW(cp_structure_->set(std::string("value")).get());
+    auto reference = get_cp_structure(cp_structure_->get_name());
+
+    // The response has to wait until the reference is gone
+    auto release = std::make_shared<boost::latch>(1);
+    std::shared_ptr<void> release_at_exit(
+      nullptr, [release](void*) { release->try_count_down(); });
+    spi::ClientContext(*client_)
+      .get_client_execution_service()
+      .get_user_executor()
+      .submit([release]() { release->wait(); });
+    auto value = reference->get<std::string>();
+    reference.reset();
+    release->count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              value.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ("value", value.get().value());
+}
+
 TEST_F(basic_atomic_ref_test, test_multiple_destroy)
 {
     ASSERT_NO_THROW(cp_structure_->destroy().get());
@@ -403,6 +456,65 @@ protected:
       const std::string& name) override
     {
         return client_->get_cp_subsystem().get_latch(name).get();
+    }
+
+    /// Connects again, with a latch whose count is 1
+    void connect_with_user_threads(int threads)
+    {
+        client_->shutdown().get();
+        auto config = get_client_config();
+        config.set_executor_pool_size(threads);
+        client_.reset(
+          new hazelcast_client(new_client(std::move(config)).get()));
+        cp_structure_ = get_cp_structure(cp_structure_->get_name());
+        ASSERT_TRUE(cp_structure_->try_set_count(1).get());
+    }
+
+    /// Connects again, with one thread that receives all responses and also
+    /// handles them, and a latch whose count is 1
+    void connect_with_one_response_thread()
+    {
+        client_->shutdown().get();
+        auto config = get_client_config();
+        config.set_property(client_properties::IO_THREAD_COUNT, "1");
+        config.set_property(client_properties::RESPONSE_THREAD_COUNT, "0");
+        client_.reset(
+          new hazelcast_client(new_client(std::move(config)).get()));
+        cp_structure_ = get_cp_structure(cp_structure_->get_name());
+        ASSERT_TRUE(cp_structure_->try_set_count(1).get());
+    }
+
+    /// Needs connect_with_one_response_thread
+    /// @return the responses are handled again when this is destroyed
+    std::shared_ptr<void> hold_the_responses_back()
+    {
+        auto held = std::make_shared<boost::latch>(1);
+        auto release = std::make_shared<boost::latch>(1);
+        spi::ClientContext context(*client_);
+        auto request = protocol::codec::client_ping_encode();
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(context, request, ""),
+          spi::impl::make_handled_result<void>(
+            [held, release](protocol::ClientMessage&) {
+                held->count_down();
+                release->wait();
+            },
+            [](const boost::exception_ptr&) {}));
+        held->wait();
+        return std::shared_ptr<void>(
+          nullptr, [release](void*) { release->try_count_down(); });
+    }
+
+    /// @return the thread is free again when this is destroyed
+    std::shared_ptr<void> keep_a_user_thread_busy()
+    {
+        auto release = std::make_shared<boost::latch>(1);
+        spi::ClientContext(*client_)
+          .get_client_execution_service()
+          .get_user_executor()
+          .submit([release]() { release->wait(); });
+        return std::shared_ptr<void>(
+          nullptr, [release](void*) { release->try_count_down(); });
     }
 };
 
@@ -454,6 +566,234 @@ TEST_F(basic_latch_test, test_count_down)
 
     cp_structure_->count_down().get();
     ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
+TEST_F(basic_latch_test, calls_do_not_wait_for_an_executor_thread)
+{
+    auto config = get_client_config();
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto& cp = client.get_cp_subsystem();
+    auto name = get_test_name() + "@cp_test_group";
+
+    // On the only thread of the executor
+    auto created = cp.get_latch(name).then(
+      boost::launch::sync,
+      [&](boost::future<std::shared_ptr<hazelcast::cp::latch>> f) {
+          f.get();
+          return cp.get_semaphore(name).get();
+      });
+    ASSERT_EQ(boost::future_status::ready,
+              created.wait_for(boost::chrono::seconds(60)));
+    created.get();
+
+    auto latch = cp.get_latch(name).get();
+    ASSERT_TRUE(latch->try_set_count(50).get());
+    std::vector<boost::future<void>> calls;
+    for (int i = 0; i < 50; ++i) {
+        calls.push_back(latch->count_down());
+    }
+    for (auto& call : calls) {
+        ASSERT_EQ(boost::future_status::ready,
+                  call.wait_for(boost::chrono::seconds(60)));
+        call.get();
+    }
+    ASSERT_EQ(0, latch->get_count().get());
+    client.shutdown().get();
+}
+
+TEST_F(basic_latch_test, a_count_down_that_fails_needs_no_executor_thread)
+{
+    auto config = get_client_config();
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    cp_structure_->destroy().get();
+    auto latch = client.get_cp_subsystem()
+                   .get_latch(get_test_name() + "@cp_test_group")
+                   .get();
+
+    // On the only thread of the executor
+    auto failed =
+      map->size().then(boost::launch::sync, [&](boost::future<int> f) {
+          f.get();
+          try {
+              latch->count_down().get();
+          } catch (exception::distributed_object_destroyed&) {
+              return true;
+          }
+          return false;
+      });
+
+    ASSERT_EQ(boost::future_status::ready,
+              failed.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(failed.get());
+    client.shutdown().get();
+}
+
+/// The requests of a count_down, answered by the test. Nothing of it blocks.
+class count_down_call_test : public ::testing::Test
+{
+protected:
+    using result_ptr = boost::shared_ptr<spi::impl::invocation_result>;
+
+    struct sent_request
+    {
+        std::vector<byte> bytes;
+        result_ptr result;
+        bool may_block;
+    };
+
+    boost::future<void> start()
+    {
+        return hazelcast::cp::count_down_call::start(
+          [this](protocol::ClientMessage& request,
+                 const result_ptr& result,
+                 bool may_block) {
+              if (refuse_) {
+                  BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+                    "count_down_call_test", "refused"));
+              }
+              std::vector<byte> bytes;
+              for (const auto& piece : request.get_buffer()) {
+                  bytes.insert(bytes.end(), piece.begin(), piece.end());
+              }
+              sent_.push_back({ bytes, result, may_block });
+              if (time_out_ && sent_.size() > 1) {
+                  result->set_exception(failure<exception::operation_timeout>(),
+                                        false);
+              }
+          },
+          hazelcast::cp::raft_group_id{ "group", 1, 2 },
+          "latch",
+          boost::uuids::random_generator()());
+    }
+
+    static std::shared_ptr<protocol::ClientMessage> response(int32_t round)
+    {
+        size_t length = protocol::ClientMessage::RESPONSE_HEADER_LEN;
+        auto message = std::make_shared<protocol::ClientMessage>();
+        auto* header = message->wr_ptr(length + sizeof(round));
+        std::memset(header, 0, length + sizeof(round));
+        header[0] = static_cast<unsigned char>(length + sizeof(round));
+        header[length] = static_cast<unsigned char>(round);
+        return message;
+    }
+
+    template<typename E>
+    static boost::exception_ptr failure()
+    {
+        return boost::copy_exception(E("count_down_call_test", "failed"));
+    }
+
+    std::vector<sent_request> sent_;
+    bool refuse_{ false };
+    /// Every request but the first one times out while it is sent
+    bool time_out_{ false };
+};
+
+TEST_F(count_down_call_test, sends_the_round_that_it_got)
+{
+    auto future = start();
+    ASSERT_EQ(1U, sent_.size());
+    ASSERT_TRUE(sent_[0].may_block);
+
+    ASSERT_TRUE(sent_[0].result->set_value(response(7), false));
+    ASSERT_EQ(2U, sent_.size());
+    ASSERT_FALSE(sent_[1].may_block);
+    ASSERT_FALSE(future.is_ready());
+
+    ASSERT_TRUE(sent_[1].result->set_value(response(0), false));
+    ASSERT_TRUE(future.is_ready());
+    ASSERT_NO_THROW(future.get());
+
+    auto other = start();
+    sent_[2].result->set_value(response(8), false);
+    ASSERT_NE(sent_[1].bytes, sent_[3].bytes);
+}
+
+TEST_F(count_down_call_test, repeats_the_same_request_after_a_timeout)
+{
+    auto future = start();
+    sent_[0].result->set_value(response(7), false);
+
+    for (size_t i = 1; i < 4; ++i) {
+        ASSERT_TRUE(sent_[i].result->set_exception(
+          failure<exception::operation_timeout>(), false));
+        ASSERT_EQ(i + 2, sent_.size());
+        ASSERT_FALSE(sent_[i + 1].may_block);
+        // The same id: the member counts it once
+        ASSERT_EQ(sent_[1].bytes, sent_[i + 1].bytes);
+        ASSERT_FALSE(future.is_ready());
+    }
+
+    ASSERT_TRUE(sent_[4].result->set_value(response(0), false));
+    ASSERT_NO_THROW(future.get());
+}
+
+TEST_F(count_down_call_test, passes_other_failures_on_where_they_arrive)
+{
+    auto no_round = start();
+    ASSERT_TRUE(sent_[0].result->set_exception(
+      failure<exception::operation_timeout>(), false));
+    ASSERT_THROW(no_round.get(), exception::operation_timeout);
+    ASSERT_EQ(1U, sent_.size());
+
+    auto failed = start();
+    sent_[1].result->set_value(response(7), false);
+    ASSERT_TRUE(sent_[2].result->set_exception(
+      failure<exception::distributed_object_destroyed>(), false));
+    ASSERT_THROW(failed.get(), exception::distributed_object_destroyed);
+    ASSERT_EQ(3U, sent_.size());
+
+    auto refused = start();
+    refuse_ = true;
+    ASSERT_TRUE(sent_[3].result->set_value(response(7), false));
+    ASSERT_THROW(refused.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(count_down_call_test, does_not_repeat_what_times_out_while_it_is_sent)
+{
+    auto future = start();
+    time_out_ = true;
+    sent_[0].result->set_value(response(7), false);
+
+    ASSERT_THROW(future.get(), exception::operation_timeout);
+    ASSERT_EQ(2U, sent_.size());
+
+    // Another call of the thread is repeated as before
+    time_out_ = false;
+    auto next = start();
+    sent_[2].result->set_value(response(7), false);
+    sent_[3].result->set_exception(failure<exception::operation_timeout>(),
+                                   false);
+    ASSERT_EQ(5U, sent_.size());
+    sent_[4].result->set_value(response(0), false);
+    ASSERT_NO_THROW(next.get());
+}
+
+TEST_F(count_down_call_test, delivers_a_failure_again_for_a_continuation)
+{
+    auto next = start().then(boost::launch::sync, [](boost::future<void> f) {
+        return f.has_exception();
+    });
+    sent_[0].result->set_value(response(7), false);
+
+    // Not on the thread which receives the responses
+    ASSERT_FALSE(sent_[1].result->set_exception(
+      failure<exception::distributed_object_destroyed>(), false));
+    ASSERT_FALSE(next.is_ready());
+    ASSERT_TRUE(sent_[1].result->set_exception(
+      failure<exception::distributed_object_destroyed>(), true));
+    ASSERT_TRUE(next.get());
+    ASSERT_EQ(2U, sent_.size());
+}
+
+TEST_F(basic_latch_test, test_count_down_without_a_reader)
+{
+    cp_structure_->try_set_count(1).get();
+    cp_structure_->count_down();
+    ASSERT_TRUE_EVENTUALLY(cp_structure_->try_wait().get());
 }
 
 TEST_F(basic_latch_test, test_get_count)
@@ -531,6 +871,54 @@ TEST_F(basic_latch_test, test_multiple_destroy)
     ASSERT_NO_THROW(cp_structure_->destroy().get());
 }
 
+TEST_F(basic_latch_test, test_count_down_of_dropped_latch)
+{
+    connect_with_one_response_thread();
+    // The second request is sent when the latch is gone
+    auto latch = get_cp_structure(cp_structure_->get_name());
+    auto held = hold_the_responses_back();
+    std::weak_ptr<hazelcast::cp::latch> dropped = latch;
+    auto counted_down = latch->count_down();
+    latch.reset();
+    ASSERT_TRUE(dropped.expired());
+    ASSERT_FALSE(counted_down.is_ready());
+    held.reset();
+    ASSERT_NO_THROW(counted_down.get());
+    ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
+TEST_F(basic_latch_test, test_count_down_with_one_free_user_thread)
+{
+    connect_with_user_threads(2);
+    // If the call waits for a second thread, it gets one when the test ends
+    auto busy = keep_a_user_thread_busy();
+    auto counted_down = cp_structure_->count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              counted_down.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(counted_down.get());
+    ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
+TEST_F(basic_latch_test, test_count_down_whose_second_request_fails)
+{
+    hazelcast_client other(new_client(get_client_config()).get());
+    auto same =
+      other.get_cp_subsystem().get_latch(cp_structure_->get_name()).get();
+    connect_with_one_response_thread();
+
+    // The second request is sent when the latch is destroyed
+    auto held = hold_the_responses_back();
+    auto counted_down = cp_structure_->count_down();
+    same->destroy().get();
+    held.reset();
+
+    ASSERT_EQ(boost::future_status::ready,
+              counted_down.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(counted_down.get(), exception::distributed_object_destroyed);
+    other.shutdown().get();
+}
+
 TEST_F(basic_latch_test, test_try_wait)
 {
     cp_structure_->try_set_count(1).get();
@@ -564,17 +952,6 @@ protected:
         ASSERT_TRUE(cp_structure_->is_locked().get());
         ASSERT_FALSE(cp_structure_->is_locked_by_current_thread().get());
         ASSERT_EQ(1, cp_structure_->get_lock_count().get());
-    }
-
-    void close_session(const hazelcast::cp::raft_group_id& group_id,
-                       int64_t session_id)
-    {
-        auto request = client::protocol::codec::cpsession_closesession_encode(
-          group_id, session_id);
-        auto context = spi::ClientContext(*client_);
-        spi::impl::ClientInvocation::create(context, request, "sessionManager")
-          ->invoke()
-          .get();
     }
 
     void test_when_session_closed(std::function<void()> f)
@@ -829,6 +1206,46 @@ TEST_F(basic_lock_test, test_try_lock_long_timeout_when_locked_by_other)
       LOCK_SERVICE_WAIT_TIMEOUT_TASK_UPPER_BOUND_MILLIS + 1));
 }
 
+TEST_F(basic_lock_test, test_try_lock_negative_timeout_when_locked_by_other)
+{
+    std::async([=]() { cp_structure_->lock().get(); }).get();
+
+    auto fence =
+      cp_structure_->try_lock_and_get_fence(std::chrono::milliseconds(-1));
+
+    ASSERT_EQ(boost::future_status::ready,
+              fence.wait_for(boost::chrono::seconds(30)));
+    ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
+}
+
+TEST_F(basic_lock_test, test_waiting_lock_when_session_closed_twice)
+{
+    // Another client holds the lock, so the call waits and its session can be
+    // closed. The call has to send its request once more each time. If it does
+    // not, it never ends, and neither does the shutdown of the client.
+    hazelcast_client holder(new_client(get_client_config()).get());
+    auto held_lock =
+      holder.get_cp_subsystem().get_lock(cp_structure_->get_name()).get();
+    held_lock->lock().get();
+
+    auto fence = cp_structure_->lock_and_get_fence();
+    auto session_id = get_session_id();
+    close_session(cp_structure_->get_group_id(), session_id);
+
+    ASSERT_TRUE_EVENTUALLY(get_session_id() !=
+                             session_manager_t::NO_SESSION_ID &&
+                           get_session_id() != session_id);
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    held_lock->unlock().get();
+
+    ASSERT_EQ(boost::future_status::ready,
+              fence.wait_for(boost::chrono::seconds(120)));
+    ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
+    ASSERT_TRUE(cp_structure_->is_locked_by_current_thread().get());
+    holder.shutdown().get();
+}
+
 TEST_F(basic_lock_test, test_reentrant_lock_fails_when_session_closed)
 {
     test_when_session_closed([=]() { cp_structure_->lock().get(); });
@@ -882,6 +1299,97 @@ TEST_F(basic_lock_test, test_failed_try_lock_does_not_acquire_session)
     ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE, fence);
     ASSERT_EQ(1,
               session_manager.get_session_acquire_count(group_id, session_id));
+}
+
+TEST_F(basic_lock_test, test_invalidate_session_keeps_the_next_session)
+{
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager = get_session_manager();
+    auto closed_session_id = session_manager.acquire_session(group_id);
+    session_manager.invalidate_session(group_id, closed_session_id);
+    auto session_id = session_manager.acquire_session(group_id);
+    ASSERT_NE(closed_session_id, session_id);
+
+    // another call that used the closed session reports it later
+    session_manager.invalidate_session(group_id, closed_session_id);
+
+    ASSERT_EQ(session_id, get_session_id());
+    ASSERT_EQ(1,
+              session_manager.get_session_acquire_count(group_id, session_id));
+}
+
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(basic_lock_test, test_acquire_session_while_it_is_invalidated)
+{
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager = get_session_manager();
+    std::atomic<bool> stop{ false };
+    std::vector<std::future<void>> futures;
+    for (int i = 0; i < 4; ++i) {
+        futures.push_back(std::async(std::launch::async, [&]() {
+            while (!stop) {
+                session_manager.release_session(
+                  group_id, session_manager.acquire_session(group_id));
+            }
+        }));
+    }
+
+    for (int i = 0; i < 1000; ++i) {
+        auto session_id = get_session_id();
+        if (session_id != session_manager_t::NO_SESSION_ID) {
+            session_manager.invalidate_session(group_id, session_id);
+            EXPECT_NO_THROW(close_session(group_id, session_id));
+        }
+    }
+
+    stop = true;
+    for (auto& f : futures) {
+        EXPECT_NO_THROW(f.get());
+    }
+}
+
+TEST_F(basic_lock_test, test_waiting_locks_when_session_closed)
+{
+    constexpr int number_of_locks = 8;
+
+    // A lock() that repeats its request keeps a thread of the user executor and
+    // needs another one for the response
+    client_->shutdown().get();
+    auto config = get_client_config();
+    config.set_executor_pool_size(2 * number_of_locks);
+    client_.reset(new hazelcast_client(new_client(std::move(config)).get()));
+    cp_structure_ = get_cp_structure(cp_structure_->get_name());
+
+    hazelcast_client holder(new_client(get_client_config()).get());
+    std::vector<std::shared_ptr<hazelcast::cp::fenced_lock>> locks;
+    std::vector<std::shared_ptr<hazelcast::cp::fenced_lock>> held_locks;
+    for (int i = 0; i < number_of_locks; ++i) {
+        auto name =
+          get_test_name() + "_" + std::to_string(i) + "@cp_test_group";
+        locks.push_back(client_->get_cp_subsystem().get_lock(name).get());
+        held_locks.push_back(holder.get_cp_subsystem().get_lock(name).get());
+        held_locks.back()->lock().get();
+    }
+
+    std::vector<boost::future<int64_t>> futures;
+    for (auto& lock : locks) {
+        futures.push_back(lock->lock_and_get_fence());
+    }
+
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    for (auto& lock : held_locks) {
+        lock->unlock().get();
+    }
+
+    for (int i = 0; i < number_of_locks; ++i) {
+        ASSERT_EQ(boost::future_status::ready,
+                  futures[i].wait_for(boost::chrono::seconds(120)));
+        ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE, futures[i].get());
+        ASSERT_NO_THROW(locks[i]->unlock().get());
+        locks[i]->destroy().get();
+    }
+    holder.shutdown().get();
 }
 
 TEST_F(basic_lock_test, test_destroy)
@@ -1302,6 +1810,18 @@ TEST_F(basic_sessionless_semaphore_test, test_destroy)
                  exception::distributed_object_destroyed);
 }
 
+TEST_F(basic_sessionless_semaphore_test, test_waiting_acquire_keeps_semaphore)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto acquired = cp_structure_->acquire();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    // from this thread it would cancel the waiting call
+    std::async([=]() { cp_structure_->increase_permits(1).get(); }).get();
+    ASSERT_EQ(boost::future_status::ready,
+              acquired.wait_for(boost::chrono::seconds(120)));
+    ASSERT_NO_THROW(acquired.get());
+}
+
 TEST_F(basic_sessionless_semaphore_test, test_acquire_on_multiple_proxies)
 {
     hazelcast_client client2(
@@ -1325,6 +1845,12 @@ protected:
       const std::string& name) override
     {
         return client_->get_cp_subsystem().get_semaphore(name).get();
+    }
+
+    int64_t get_acquire_count()
+    {
+        return get_session_manager().get_session_acquire_count(
+          cp_structure_->get_group_id(), get_session_id());
     }
 };
 
@@ -1714,6 +2240,116 @@ TEST_F(basic_session_semaphore_test,
     ASSERT_THROW(cp_structure_->try_acquire(-5).get(),
                  exception::illegal_argument);
     ASSERT_EQ(0, cp_structure_->available_permits().get());
+}
+
+TEST_F(basic_session_semaphore_test,
+       test_failed_try_acquire_does_not_acquire_session)
+{
+    ASSERT_TRUE(cp_structure_->init(2).get());
+    ASSERT_FALSE(cp_structure_->try_acquire(3).get());
+    ASSERT_NE(session_manager_t::NO_SESSION_ID, get_session_id());
+    ASSERT_EQ(0, get_acquire_count());
+
+    ASSERT_TRUE(cp_structure_->try_acquire(2).get());
+    ASSERT_EQ(2, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test,
+       test_change_of_permits_does_not_acquire_session)
+{
+    ASSERT_NO_THROW(cp_structure_->increase_permits(5).get());
+    ASSERT_NE(session_manager_t::NO_SESSION_ID, get_session_id());
+    ASSERT_EQ(0, get_acquire_count());
+
+    ASSERT_NO_THROW(cp_structure_->reduce_permits(3).get());
+    ASSERT_EQ(0, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_drain_of_negative_permits)
+{
+    ASSERT_TRUE(cp_structure_->init(1).get());
+    ASSERT_TRUE(cp_structure_->try_acquire().get());
+    ASSERT_NO_THROW(cp_structure_->reduce_permits(1).get());
+
+    auto drained = cp_structure_->drain_permits();
+    ASSERT_EQ(boost::future_status::ready,
+              drained.wait_for(boost::chrono::seconds(30)));
+    ASSERT_EQ(-1, drained.get());
+    ASSERT_EQ(1, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_drain_when_session_closed)
+{
+    ASSERT_TRUE(cp_structure_->init(5).get());
+    ASSERT_TRUE(cp_structure_->try_acquire().get());
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    ASSERT_EQ(5, cp_structure_->drain_permits().get());
+    ASSERT_EQ(5, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_waiting_acquire_when_session_closed)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto acquired = cp_structure_->try_acquire_for(std::chrono::minutes(5), 2);
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    // from this thread it would cancel the waiting call
+    hazelcast_client other(new_client(get_client_config()).get());
+    auto semaphore =
+      other.get_cp_subsystem().get_semaphore(cp_structure_->get_name()).get();
+    ASSERT_NO_THROW(semaphore->increase_permits(2).get());
+
+    ASSERT_EQ(boost::future_status::ready,
+              acquired.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(acquired.get());
+    ASSERT_EQ(2, get_acquire_count());
+    other.shutdown().get();
+}
+
+TEST_F(basic_session_semaphore_test, test_calls_keep_the_semaphore)
+{
+    ASSERT_TRUE(cp_structure_->init(3).get());
+    ASSERT_NO_THROW(cp_structure_->acquire().get());
+
+    auto released = cp_structure_->release();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_NO_THROW(released.get());
+    auto increased = cp_structure_->increase_permits(1);
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_NO_THROW(increased.get());
+    auto drained = cp_structure_->drain_permits();
+    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_EQ(4, drained.get());
+    ASSERT_EQ(4, get_acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_waiting_acquire_of_dropped_semaphore)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto semaphore = get_cp_structure(cp_structure_->get_name());
+    auto acquired = semaphore->try_acquire_for(std::chrono::minutes(5), 2);
+    ASSERT_GT(semaphore.use_count(), 1);
+    std::weak_ptr<hazelcast::cp::counting_semaphore> dropped = semaphore;
+    semaphore.reset();
+
+    // the call sends its request once more
+    close_session(cp_structure_->get_group_id(), get_session_id());
+
+    // from this thread it would cancel the waiting call
+    hazelcast_client other(new_client(get_client_config()).get());
+    auto other_semaphore =
+      other.get_cp_subsystem().get_semaphore(cp_structure_->get_name()).get();
+    ASSERT_NO_THROW(other_semaphore->increase_permits(2).get());
+
+    ASSERT_EQ(boost::future_status::ready,
+              acquired.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(acquired.get());
+    ASSERT_EQ(2, get_acquire_count());
+    // the future holds the continuations, and they hold the semaphore
+    acquired = boost::future<bool>();
+    ASSERT_TRUE_EVENTUALLY(dropped.expired());
+    other.shutdown().get();
 }
 
 TEST_F(basic_session_semaphore_test, test_destroy)

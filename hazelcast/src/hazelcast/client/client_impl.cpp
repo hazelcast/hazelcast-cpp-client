@@ -218,6 +218,8 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
         isBackPressureEnabled,
         maxAllowedConcurrentInvocations,
         backofftimeoutMs);
+    invocation_anchors_ = std::make_shared<spi::impl::invocation_anchors>(
+      execution_service_, call_id_sequence_);
 
     auto address_provider = create_address_provider();
 
@@ -247,6 +249,7 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
 hazelcast_client_instance_impl::~hazelcast_client_instance_impl()
 {
     shutdown();
+    invocation_anchors_->close_guards();
 }
 
 void
@@ -545,6 +548,7 @@ constexpr int address::ID;
 
 address::address()
   : host_("localhost")
+  , port_(0)
   , type_(IPV4)
   , scope_id_(0)
 {
@@ -872,38 +876,38 @@ iexecutor_service::select_members(const member_selector& member_selector)
     return selected;
 }
 
-std::pair<boost::future<protocol::ClientMessage>,
-          std::shared_ptr<spi::impl::ClientInvocation>>
-iexecutor_service::invoke_on_target(protocol::ClientMessage&& request,
-                                    boost::uuids::uuid target)
+std::shared_ptr<spi::impl::ClientInvocation>
+iexecutor_service::invoke_on(
+  int partition_id,
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            get_context(), request, get_name(), target);
-        return std::make_pair(clientInvocation->invoke(), clientInvocation);
+        auto invocation = spi::impl::ClientInvocation::create(
+          get_context(), request, get_name(), partition_id);
+        spi::impl::ClientInvocation::invoke(invocation, result);
+        return invocation;
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
-    return std::pair<boost::future<protocol::ClientMessage>,
-                     std::shared_ptr<spi::impl::ClientInvocation>>();
+    return nullptr;
 }
 
-std::pair<boost::future<protocol::ClientMessage>,
-          std::shared_ptr<spi::impl::ClientInvocation>>
-iexecutor_service::invoke_on_partition_owner(protocol::ClientMessage&& request,
-                                             int partition_id)
+std::shared_ptr<spi::impl::ClientInvocation>
+iexecutor_service::invoke_on(
+  boost::uuids::uuid member,
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            get_context(), request, get_name(), partition_id);
-        return std::make_pair(clientInvocation->invoke(), clientInvocation);
+        auto invocation = spi::impl::ClientInvocation::create(
+          get_context(), request, get_name(), member);
+        spi::impl::ClientInvocation::invoke(invocation, result);
+        return invocation;
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
-    return std::pair<boost::future<protocol::ClientMessage>,
-                     std::shared_ptr<spi::impl::ClientInvocation>>();
+    return nullptr;
 }
 
 bool
@@ -1004,7 +1008,16 @@ const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "3";
 
 const std::string client_properties::RESPONSE_THREAD_COUNT =
   "hazelcast.client.response.thread.count";
-const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "2";
+const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "4";
+
+const std::string client_properties::RESPONSE_THREAD_DYNAMIC =
+  "hazelcast.client.response.thread.dynamic";
+const std::string client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT = "true";
+
+const std::string client_properties::RESPONSE_THREAD_SPIN_MICROS =
+  "hazelcast.client.response.thread.spin.micros";
+const std::string client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT =
+  "100";
 
 const std::string client_properties::SCHEMA_REPLICATION_POOL_SIZE =
   "hazelcast.client.schema.replication.pool.size";

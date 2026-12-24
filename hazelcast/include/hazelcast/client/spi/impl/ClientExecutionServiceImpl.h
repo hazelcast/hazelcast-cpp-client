@@ -49,15 +49,13 @@ public:
     template<typename CompletionToken>
     void execute(CompletionToken token)
     {
-        boost::asio::post(internal_executor_->get_executor(), token);
+        internal_executor_->submit(token);
     }
 
     template<typename CompletionToken>
-    std::shared_ptr<boost::asio::steady_timer> schedule(
-      CompletionToken token,
-      const std::chrono::milliseconds& delay)
+    void schedule(CompletionToken token, const std::chrono::milliseconds& delay)
     {
-        return schedule_with_repetition(token, delay, std::chrono::seconds(0));
+        internal_executor_->submit_after(delay, token);
     }
 
     template<typename CompletionToken>
@@ -72,15 +70,17 @@ public:
     }
 
     /**
-     * Cancels a timer returned by schedule() or schedule_with_repetition().
+     * Cancels a timer returned by schedule_with_repetition().
      * Use it instead of the timer's own cancel(): a repeating timer is armed
      * again on the thread pool, and a timer is not safe to use from two
-     * threads at once.
+     * threads at once. A task that runs now, or whose wait has already ended,
+     * completes and is not repeated.
      */
     void cancel(const std::shared_ptr<boost::asio::steady_timer>& timer)
     {
         std::lock_guard<std::mutex> guard(timers_mutex_);
-        timer->cancel();
+        // Ends the wait, and marks the timer as cancelled for a running task
+        timer->expires_at(boost::asio::steady_timer::time_point::min());
     }
 
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
@@ -125,7 +125,9 @@ private:
 
             if (period.count()) {
                 std::lock_guard<std::mutex> guard(timers_mutex_);
-                if (lifecycle_service_.is_running()) {
+                bool cancelled = timer->expiry() ==
+                                 boost::asio::steady_timer::time_point::min();
+                if (!cancelled && lifecycle_service_.is_running()) {
                     schedule_with_repetition_internal(
                       token, std::chrono::seconds(-1), period, timer);
                 }

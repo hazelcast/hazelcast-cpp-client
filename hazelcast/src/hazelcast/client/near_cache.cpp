@@ -122,13 +122,21 @@ KeyStateMarkerImpl::try_mark(const serialization::pimpl::data& key)
 bool
 KeyStateMarkerImpl::try_unmark(const serialization::pimpl::data& key)
 {
-    return cas_state(key, MARKED, UNMARKED);
+    return cas_state(key, FILLING, UNMARKED) ||
+           cas_state(key, MARKED, UNMARKED);
 }
 
 bool
 KeyStateMarkerImpl::try_remove(const serialization::pimpl::data& key)
 {
-    return cas_state(key, MARKED, REMOVED);
+    // All is well if the mark changes between the two attempts. The caller
+    // removes the entry after this, and with it a value that was put by then.
+    // And a read that takes the mark in between is sent after the entry has
+    // changed on the member, so it brings the new value. (A write that is only
+    // on its way has not changed it yet, but invalidates again when it
+    // completes.)
+    return cas_state(key, MARKED, REMOVED) ||
+           cas_state(key, FILLING, REMOVED_WHILE_FILLING);
 }
 
 void
@@ -141,9 +149,29 @@ KeyStateMarkerImpl::force_unmark(const serialization::pimpl::data& key)
 void
 KeyStateMarkerImpl::init()
 {
+    // A read that is under way keeps its mark until it completes. With the mark
+    // free another read could take it, and hide from the first one that its
+    // value is old.
     for (int i = 0; i < mark_count_; ++i) {
-        marks_[i] = UNMARKED;
+        int expected = MARKED;
+        if (!marks_[i].compare_exchange_strong(expected, REMOVED)) {
+            expected = FILLING;
+            marks_[i].compare_exchange_strong(expected, REMOVED_WHILE_FILLING);
+        }
     }
+}
+
+bool
+KeyStateMarkerImpl::try_fill(const serialization::pimpl::data& key)
+{
+    return cas_state(key, MARKED, FILLING);
+}
+
+bool
+KeyStateMarkerImpl::is_removed(int partition_hash) const
+{
+    return marks_[util::HashUtil::hash_to_index(partition_hash, mark_count_)] ==
+           REMOVED_WHILE_FILLING;
 }
 
 bool
@@ -207,6 +235,18 @@ TrueMarkerImpl::force_unmark(const serialization::pimpl::data& /* key */)
 void
 TrueMarkerImpl::init()
 {
+}
+
+bool
+TrueMarkerImpl::try_fill(const serialization::pimpl::data& /* key */)
+{
+    return true;
+}
+
+bool
+TrueMarkerImpl::is_removed(int /* partition_hash */) const
+{
+    return false;
 }
 
 const std::unique_ptr<KeyStateMarker> KeyStateMarker::TRUE_MARKER =

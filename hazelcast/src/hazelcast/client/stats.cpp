@@ -412,7 +412,6 @@ NearCacheStatsImpl::NearCacheStatsImpl()
   : creation_time_(util::current_time_millis())
   , owned_entry_count_(0)
   , owned_entry_memory_cost_(0)
-  , hits_(0)
   , misses_(0)
   , evictions_(0)
   , expirations_(0)
@@ -486,20 +485,20 @@ NearCacheStatsImpl::decrement_owned_entry_memory_cost(
 int64_t
 NearCacheStatsImpl::get_hits()
 {
-    return hits_;
+    return hits_.sum();
 }
 
 // just for testing
 void
 NearCacheStatsImpl::set_hits(int64_t hits)
 {
-    this->hits_ = hits;
+    hits_.set(hits);
 }
 
 void
 NearCacheStatsImpl::increment_hits()
 {
-    ++hits_;
+    hits_.increment();
 }
 
 int64_t
@@ -525,13 +524,13 @@ double
 NearCacheStatsImpl::get_ratio()
 {
     if (misses_ == (int64_t)0) {
-        if (hits_ == (int64_t)0) {
+        if (hits_.sum() == 0) {
             return std::numeric_limits<double>::signaling_NaN();
         } else {
             return std::numeric_limits<double>::infinity();
         }
     } else {
-        return ((double)hits_ / misses_) * PERCENTAGE;
+        return ((double)hits_.sum() / misses_) * PERCENTAGE;
     }
 }
 
@@ -646,7 +645,7 @@ NearCacheStatsImpl::to_string()
     out << "NearCacheStatsImpl{"
         << "ownedEntryCount=" << owned_entry_count_
         << ", ownedEntryMemoryCost=" << owned_entry_memory_cost_
-        << ", creationTime=" << creation_time_ << ", hits=" << hits_
+        << ", creationTime=" << creation_time_ << ", hits=" << hits_.sum()
         << ", misses=" << misses_ << ", ratio=" << std::setprecision(1)
         << get_ratio() << ", evictions=" << evictions_
         << ", expirations=" << expirations_

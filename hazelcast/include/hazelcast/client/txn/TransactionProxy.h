@@ -114,8 +114,15 @@ private:
 
     void check_timeout();
 
-    boost::future<protocol::ClientMessage> invoke(
-      protocol::ClientMessage& request);
+    /**
+     * Sends the request over the connection of the transaction. The handlers
+     * run whether or not the caller reads the future.
+     * @see spi::impl::handled_invocation_result
+     */
+    template<typename OnResponse, typename OnException>
+    boost::future<void> invoke(protocol::ClientMessage& request,
+                               OnResponse on_response,
+                               OnException on_exception);
 };
 } // namespace txn
 } // namespace client

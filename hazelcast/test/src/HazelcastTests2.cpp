@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <boost/thread/barrier.hpp>
@@ -37,9 +38,12 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/DefaultNearCache.h>
+#include <hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h>
 #include <hazelcast/client/internal/nearcache/impl/NearCacheRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
+#include <hazelcast/client/map/impl/nearcache/InvalidationAwareWrapper.h>
 #include <hazelcast/client/lifecycle_listener.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/serialization_config.h>
@@ -852,6 +856,53 @@ hazelcast_client* PipeliningTest::client = nullptr;
 const char* PipeliningTest::MAP_NAME = "PipeliningTestMap";
 std::vector<int>* PipeliningTest::expected = nullptr;
 
+TEST(pipelining_test, waits_until_one_of_the_calls_completes)
+{
+    auto calls = pipelining<int>::create(2);
+    std::vector<boost::promise<boost::optional<int>>> promises(3);
+    calls->add(promises[0].get_future());
+    calls->add(promises[1].get_future());
+
+    std::atomic<bool> added{ false };
+    std::thread caller([&]() {
+        calls->add(promises[2].get_future());
+        added = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_FALSE(added);
+
+    // Not the oldest one
+    promises[1].set_value(1);
+    caller.join();
+    ASSERT_TRUE(added);
+
+    promises[2].set_value(2);
+    promises[0].set_value(0);
+    ASSERT_EQ((std::vector<boost::optional<int>>{ 0, 1, 2 }), calls->results());
+}
+
+TEST(pipelining_test, reports_an_exception_after_every_call_completed)
+{
+    auto calls = pipelining<int>::create(5);
+    std::vector<boost::promise<boost::optional<int>>> promises(2);
+    calls->add(promises[0].get_future());
+    calls->add(promises[1].get_future());
+    promises[0].set_exception(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    std::atomic<bool> returned{ false };
+    std::thread caller([&]() {
+        EXPECT_THROW(calls->results(), std::runtime_error);
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(returned);
+
+    promises[1].set_value(1);
+    caller.join();
+    ASSERT_TRUE(returned);
+}
+
 TEST_F(PipeliningTest, testConstructor_whenNegativeDepth)
 {
     ASSERT_THROW(pipelining<std::string>::create(0),
@@ -1350,6 +1401,109 @@ TEST_F(ClientSerializationTest, testDifferentVersions)
     ASSERT_EQ(123, t1->k);
 }
 
+TEST_F(ClientSerializationTest, reads_an_object_from_bytes_it_does_not_own)
+{
+    serialization_config config;
+    serialization::pimpl::SerializationService service(config,
+                                                       get_schema_service());
+    TestNamedPortable portable{ "name", 5 };
+    std::string text("text");
+    int number = 3;
+    auto portable_data = service.to_data(portable);
+    auto text_data = service.to_data(text);
+    auto number_data = service.to_data(number);
+    auto null_data = service.to_data<TestNamedPortable>(nullptr);
+
+    using bytes = boost::span<const byte>;
+    auto read_portable = service.to_object<TestNamedPortable>(
+      bytes(portable_data.to_byte_array()));
+    ASSERT_TRUE(read_portable);
+    EXPECT_EQ(portable, *read_portable);
+    EXPECT_EQ(text,
+              service.to_object<std::string>(bytes(text_data.to_byte_array())));
+    EXPECT_EQ(number,
+              service.to_object<int>(bytes(number_data.to_byte_array())));
+    EXPECT_FALSE(
+      service.to_object<TestNamedPortable>(bytes(null_data.to_byte_array())));
+    EXPECT_FALSE(service.to_object<TestNamedPortable>(bytes()));
+}
+
+TEST_F(ClientSerializationTest,
+       a_small_object_does_not_keep_the_room_of_a_large_one_before_it)
+{
+    serialization_config serializationConfig;
+    serialization::pimpl::SerializationService serializationService(
+      serializationConfig, get_schema_service());
+
+    // The buffer of an object starts with the size which the object of its
+    // type took that this thread serialized before
+    const std::string large(60000, 'x');
+    auto large_data = serializationService.to_data<std::string>(&large);
+    ASSERT_EQ(large, *serializationService.to_object<std::string>(large_data));
+
+    const std::string small("small");
+    auto small_data = serializationService.to_data<std::string>(&small);
+    ASSERT_EQ(small, *serializationService.to_object<std::string>(small_data));
+    ASSERT_LT(small_data.to_byte_array().capacity(), 1024U);
+
+    auto large_again = serializationService.to_data<std::string>(large);
+    ASSERT_EQ(large, *serializationService.to_object<std::string>(large_again));
+
+    auto small_again = serializationService.to_data<std::string>(small);
+    ASSERT_EQ(small, *serializationService.to_object<std::string>(small_again));
+    ASSERT_LT(small_again.to_byte_array().capacity(), 1024U);
+}
+
+TEST_F(ClientSerializationTest, a_thread_reuses_the_bytes_of_data_it_freed)
+{
+    serialization_config serializationConfig;
+    serialization::pimpl::SerializationService serializationService(
+      serializationConfig, get_schema_service());
+
+    // The buffer of the next string starts with the size of this one
+    const std::string value(10000, 'x');
+    auto first = serializationService.to_data<std::string>(&value);
+
+    {
+        // The thread keeps these bytes when the data is freed
+        std::vector<byte> bytes;
+        bytes.reserve(16000);
+        bytes.resize(100);
+        serialization::pimpl::data freed(std::move(bytes));
+    }
+
+    auto second = serializationService.to_data<std::string>(&value);
+    ASSERT_EQ(value, *serializationService.to_object<std::string>(second));
+    ASSERT_EQ(first.to_byte_array(), second.to_byte_array());
+    ASSERT_GE(second.to_byte_array().capacity(), 16000U);
+
+    // a thread keeps the bytes of one data, and these are in use
+    auto third = serializationService.to_data<std::string>(&value);
+    ASSERT_EQ(first.to_byte_array(), third.to_byte_array());
+    ASSERT_LT(third.to_byte_array().capacity(), 16000U);
+}
+
+TEST_F(ClientSerializationTest, data_is_freed_after_the_bytes_of_its_thread)
+{
+    // Nothing to assert: an access to the bytes which the thread no longer
+    // has is found by the address sanitizer.
+    std::thread([]() {
+        struct frees_late
+        {
+            serialization::pimpl::data kept;
+
+            ~frees_late()
+            {
+                serialization::pimpl::data another(std::vector<byte>(3000));
+            }
+        };
+        // Made before the thread keeps any bytes, so destroyed after them
+        thread_local frees_late late;
+        late.kept = serialization::pimpl::data(std::vector<byte>(3000));
+        serialization::pimpl::data freed(std::vector<byte>(3000));
+    }).join();
+}
+
 TEST_F(ClientSerializationTest, testBasicFunctionality)
 {
     serialization_config serializationConfig;
@@ -1691,6 +1845,31 @@ TEST_F(ClientSerializationTest, testNullData)
                                                   get_schema_service());
     auto ptr = ss.to_object<int32_t>(data);
     ASSERT_FALSE(ptr.has_value());
+}
+
+TEST_F(ClientSerializationTest, testPortableClassRegisteredByManyThreads)
+{
+    serialization_config serializationConfig;
+    for (int round = 0; round < 50; ++round) {
+        // Knows no class yet
+        serialization::pimpl::SerializationService service(
+          serializationConfig, get_schema_service());
+        boost::latch start(1);
+        std::vector<std::future<bool>> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.push_back(std::async(std::launch::async, [&, i]() {
+                start.wait();
+                TestNamedPortable written{ "portable", i };
+                auto read = service.to_object<TestNamedPortable>(
+                  service.to_data<TestNamedPortable>(written));
+                return read && read->name == "portable" && read->k == i;
+            }));
+        }
+        start.count_down();
+        for (auto& thread : threads) {
+            ASSERT_TRUE(thread.get());
+        }
+    }
 }
 
 TEST_F(ClientSerializationTest, testMorphingPortableV1ToV2Conversion)
@@ -2757,6 +2936,75 @@ TEST_P(NearCacheRecordStoreTest, canCreateWithEntryCountMaxSizePolicy)
       GetParam(), config::eviction_config::ENTRY_COUNT, 1000);
 }
 
+namespace {
+using sampled_map =
+  hazelcast::util::SampleableConcurrentHashMap<serialization::pimpl::data,
+                                               serialization::pimpl::data,
+                                               serialization::pimpl::data,
+                                               int>;
+
+/// An entry for each number below count
+void
+fill_sampled_map(sampled_map& map, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        std::vector<byte> bytes(12);
+        std::memcpy(&bytes[8], &i, sizeof(i));
+        map.put(std::make_shared<serialization::pimpl::data>(std::move(bytes)),
+                std::make_shared<int>(i));
+    }
+}
+} // namespace
+
+TEST(SampleableConcurrentHashMapTest, mapEmptiedBeforeTheWalk)
+{
+    sampled_map map(1);
+    fill_sampled_map(map, 1);
+    map.clear();
+
+    hazelcast::util::read_section section;
+    ASSERT_TRUE(map.get_random_samples(15).empty());
+}
+
+TEST(SampleableConcurrentHashMapTest, mapEmptiedDuringTheWalk)
+{
+    // If a walk does not end, its thread goes on after the test
+    auto map = std::make_shared<sampled_map>(1);
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    auto walks = boost::async(boost::launch::async, [map, stop]() {
+        bool all_were_entries = true;
+        while (!*stop) {
+            hazelcast::util::read_section section;
+            for (const auto& sample : map->get_random_samples(15)) {
+                all_were_entries = all_were_entries && **sample.second < 100;
+            }
+        }
+        return all_were_entries;
+    });
+    for (int i = 0; i < 2000; ++i) {
+        fill_sampled_map(*map, 100);
+        map->clear();
+    }
+    *stop = true;
+
+    ASSERT_EQ(boost::future_status::ready,
+              walks.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(walks.get());
+}
+
+// Another thread may empty the store between the check of the size and the
+// eviction
+TEST_P(NearCacheRecordStoreTest, evictsNothingFromAnEmptyStore)
+{
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto store = create_near_cache_record_store(config, GetParam());
+
+    store->do_eviction();
+
+    ASSERT_EQ(0, store->size());
+    ASSERT_EQ(0, store->get_near_cache_stats()->get_evictions());
+}
+
 TEST_P(
   NearCacheRecordStoreTest,
   evictionTriggeredAndHandledSuccessfullyWithEntryCountMaxSizePolicyAndLRUEvictionPolicy)
@@ -2778,9 +3026,88 @@ TEST_P(
     do_eviction_with_entry_count_max_size_policy(GetParam(), config::RANDOM);
 }
 
+TEST_P(NearCacheRecordStoreTest, valueOfReadOvertakenByInvalidationIsNotSeen)
+{
+    using data = serialization::pimpl::data;
+    logger lg{ "", "", logger::level::off, nullptr };
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto cache = std::make_shared<hazelcast::client::internal::nearcache::impl::
+                                    DefaultNearCache<data, data, data>>(
+      DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
+    cache->initialize();
+    hazelcast::client::map::impl::nearcache::InvalidationAwareWrapper<data,
+                                                                      data>
+      near_cache(cache, 1);
+    auto* marker = near_cache.get_key_state_marker();
+    auto key = get_shared_key(1);
+
+    // The invalidation comes when the value has arrived, before it is put
+    ASSERT_TRUE(marker->try_mark(*key));
+    ASSERT_TRUE(marker->try_fill(*key));
+    near_cache.invalidate(key);
+    near_cache.put(key, get_shared_value(1));
+    ASSERT_FALSE(near_cache.get(key));
+    ASSERT_EQ(1, near_cache.get_near_cache_stats()->get_misses());
+
+    // What the read does then
+    ASSERT_FALSE(marker->try_unmark(*key));
+    near_cache.invalidate(key);
+    marker->force_unmark(*key);
+    ASSERT_FALSE(near_cache.get(key));
+
+    near_cache.put(key, get_shared_value(2));
+    ASSERT_TRUE(near_cache.get(key));
+}
+
+TEST_P(NearCacheRecordStoreTest, valueInvalidatedBeforeItArrivesIsNotPut)
+{
+    using data = serialization::pimpl::data;
+    logger lg{ "", "", logger::level::off, nullptr };
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto cache = std::make_shared<hazelcast::client::internal::nearcache::impl::
+                                    DefaultNearCache<data, data, data>>(
+      DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
+    cache->initialize();
+    using fill = hazelcast::client::map::impl::nearcache::near_cache_fill;
+    auto near_cache = std::make_shared<fill::near_cache_type>(cache, 1);
+    auto key = get_shared_key(1);
+    auto other_key = get_shared_key(2);
+    near_cache->put(other_key, get_shared_value(2));
+
+    fill read(near_cache, *key, true);
+    near_cache->invalidate(key);
+    ASSERT_FALSE(near_cache->get_key_state_marker()->try_fill(*key));
+    // The keys have the same mark, but only one has an old value on its way
+    ASSERT_TRUE(near_cache->get(other_key));
+
+    auto old_value = get_shared_value(1)->to_byte_array();
+    read.arrived(boost::span<const byte>(old_value));
+    ASSERT_FALSE(near_cache->get(key));
+    ASSERT_EQ(1, near_cache->size());
+    ASSERT_TRUE(near_cache->get_key_state_marker()->try_mark(*key));
+}
+
 INSTANTIATE_TEST_SUITE_P(BasicStoreTest,
                          NearCacheRecordStoreTest,
                          ::testing::Values(config::BINARY, config::OBJECT));
+
+TEST(key_state_marker_test, clear_does_not_free_the_mark_of_a_read)
+{
+    hazelcast::client::internal::nearcache::impl::KeyStateMarkerImpl marker(1);
+    serialization::pimpl::data first_key;
+    serialization::pimpl::data second_key;
+    ASSERT_TRUE(marker.try_mark(first_key));
+
+    // What a clear of the near cache does
+    marker.init();
+
+    ASSERT_FALSE(marker.try_mark(second_key));
+    // The first read learns that its value can be old, and frees the mark
+    ASSERT_FALSE(marker.try_unmark(first_key));
+    marker.force_unmark(first_key);
+    ASSERT_TRUE(marker.try_mark(second_key));
+    ASSERT_TRUE(marker.try_unmark(second_key));
+}
 
 } // namespace nearcache
 } // namespace internal

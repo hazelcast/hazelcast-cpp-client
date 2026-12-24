@@ -42,21 +42,20 @@ protected:
     boost::future<bool> contains_key_data(
       const serialization::pimpl::data& key);
 
-    boost::future<boost::optional<serialization::pimpl::data>> get_data(
-      const serialization::pimpl::data& key);
+    protocol::ClientMessage get_request(const serialization::pimpl::data& key);
 
-    boost::future<boost::optional<serialization::pimpl::data>> put_data(
+    protocol::ClientMessage put_request(
       const serialization::pimpl::data& key,
       const serialization::pimpl::data& value);
 
     boost::future<void> set_data(const serialization::pimpl::data& key,
                                  const serialization::pimpl::data& value);
 
-    boost::future<boost::optional<serialization::pimpl::data>>
-    put_if_absent_data(const serialization::pimpl::data& key,
-                       const serialization::pimpl::data& value);
+    protocol::ClientMessage put_if_absent_request(
+      const serialization::pimpl::data& key,
+      const serialization::pimpl::data& value);
 
-    boost::future<boost::optional<serialization::pimpl::data>> replace_data(
+    protocol::ClientMessage replace_request(
       const serialization::pimpl::data& key,
       const serialization::pimpl::data& value);
 
@@ -65,7 +64,7 @@ protected:
       const serialization::pimpl::data& old_value,
       const serialization::pimpl::data& new_value);
 
-    boost::future<boost::optional<serialization::pimpl::data>> remove_data(
+    protocol::ClientMessage remove_request(
       const serialization::pimpl::data& key);
 
     boost::future<void> delete_entry_data(
@@ -74,14 +73,14 @@ protected:
     boost::future<bool> remove_data(const serialization::pimpl::data& key,
                                     const serialization::pimpl::data& value);
 
-    boost::future<std::vector<serialization::pimpl::data>> key_set_data();
+    protocol::ClientMessage key_set_request();
 
-    boost::future<std::vector<serialization::pimpl::data>> key_set_data(
+    protocol::ClientMessage key_set_request(
       const serialization::pimpl::data& predicate);
 
-    boost::future<std::vector<serialization::pimpl::data>> values_data();
+    protocol::ClientMessage values_request();
 
-    boost::future<std::vector<serialization::pimpl::data>> values_data(
+    protocol::ClientMessage values_request(
       const serialization::pimpl::data& predicate);
 
     TransactionalMapImpl(const std::string& name,

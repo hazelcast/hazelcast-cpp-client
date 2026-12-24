@@ -56,15 +56,14 @@ public:
     template<typename T>
     static const std::shared_ptr<T>& check_not_null(
       const std::shared_ptr<T>& argument,
-      const std::string& error_message)
+      const char* error_message)
     {
         check_not_null<T>(argument.get(), error_message);
         return argument;
     }
 
     template<typename T>
-    static const T* check_not_null(const T* argument,
-                                   const std::string& error_message)
+    static const T* check_not_null(const T* argument, const char* error_message)
     {
         if (!argument) {
             throw client::exception::null_pointer(error_message);

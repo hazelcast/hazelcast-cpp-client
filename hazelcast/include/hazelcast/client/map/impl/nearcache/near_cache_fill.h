@@ -1,0 +1,274 @@
+/*
+ * Copyright (c) 2008-2025, Hazelcast, Inc. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include <boost/core/span.hpp>
+#include <boost/exception_ptr.hpp>
+#include <boost/optional.hpp>
+#include <boost/smart_ptr/shared_ptr.hpp>
+
+#include "hazelcast/client/internal/nearcache/NearCache.h"
+#include "hazelcast/client/map/impl/nearcache/InvalidationAwareWrapper.h"
+#include "hazelcast/client/protocol/ClientMessage.h"
+#include "hazelcast/client/serialization/serialization.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
+
+namespace hazelcast {
+namespace client {
+namespace map {
+namespace impl {
+namespace nearcache {
+/**
+ * A read of a key which the near cache does not have: puts the value into the
+ * near cache when it arrives, unless the key was invalidated in the meantime.
+ *
+ * An invalidation is noticed by the mark of the key, which one read at a time
+ * can have. A read without the mark does not put anything. The mark is freed
+ * when the value arrived or the read failed, at the latest when this object is
+ * destroyed.
+ *
+ * Owns the near cache and the mark, so it does not need the proxy, which may be
+ * gone when the read completes.
+ */
+class near_cache_fill
+{
+public:
+    using near_cache_type =
+      InvalidationAwareWrapper<serialization::pimpl::data,
+                               serialization::pimpl::data>;
+
+    /// Fills nothing
+    near_cache_fill() = default;
+
+    /// To be created before the request is sent
+    /// @param keep_null whether the near cache keeps that a key has no value
+    near_cache_fill(std::shared_ptr<near_cache_type> near_cache,
+                    const serialization::pimpl::data& key,
+                    bool keep_null)
+      : near_cache_(std::move(near_cache))
+      , keep_null_(keep_null)
+    {
+        if (near_cache_->get_key_state_marker()->try_mark(key)) {
+            key_ = std::make_shared<serialization::pimpl::data>(key);
+        }
+    }
+
+    near_cache_fill(near_cache_fill&&) = default;
+    near_cache_fill& operator=(near_cache_fill&&) = delete;
+
+    ~near_cache_fill()
+    {
+        try {
+            failed();
+        } catch (...) {
+            // Nobody is left to tell
+        }
+    }
+
+    /// Does not block, and runs no code of the user
+    /// @param value none if the map has no entry for the key
+    void arrived(boost::optional<boost::span<const byte>> value)
+    {
+        if (!key_) {
+            return;
+        }
+        // From here to the end of unmark an invalidation may miss the value.
+        // The near cache does not return it then, see KeyStateMarker.
+        if (!near_cache_->get_key_state_marker()->try_fill(*key_)) {
+            unmark({});
+            return;
+        }
+        try {
+            if (value) {
+                near_cache_->put(
+                  key_,
+                  std::make_shared<serialization::pimpl::data>(
+                    std::vector<byte>(value->begin(), value->end())));
+            } else if (keep_null_) {
+                near_cache_->put(key_, near_cache_type::NULL_OBJECT);
+            }
+        } catch (...) {
+            unmark({ &key_, 1 });
+            throw;
+        }
+        unmark({ &key_, 1 });
+    }
+
+    /// Like the one for a value, for a response which is a list of entries.
+    /// They are of the partition of the key, and so share its mark.
+    void arrived_entries(protocol::ClientMessage& response)
+    {
+        if (!key_) {
+            return;
+        }
+        if (!near_cache_->get_key_state_marker()->try_fill(*key_)) {
+            unmark({});
+            return;
+        }
+        std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
+        try {
+            response.wrap_for_read();
+            response.for_each_entry(
+              [&](boost::span<const byte> key, boost::span<const byte> value) {
+                  keys.push_back(std::make_shared<serialization::pimpl::data>(
+                    std::vector<byte>(key.begin(), key.end())));
+                  near_cache_->put(
+                    keys.back(),
+                    std::make_shared<serialization::pimpl::data>(
+                      std::vector<byte>(value.begin(), value.end())));
+              });
+        } catch (...) {
+            unmark(keys);
+            throw;
+        }
+        unmark(keys);
+    }
+
+    /// Called if no value arrives
+    void failed()
+    {
+        if (key_) {
+            unmark({});
+        }
+    }
+
+private:
+    /// @param keys what was put into the near cache
+    void unmark(
+      boost::span<const std::shared_ptr<serialization::pimpl::data>> keys)
+    {
+        auto* marker = near_cache_->get_key_state_marker();
+        if (!marker->try_unmark(*key_)) {
+            // Invalidated since the request was sent: the values may be old
+            for (const auto& key : keys) {
+                near_cache_->invalidate(key);
+            }
+            marker->force_unmark(*key_);
+        }
+        key_.reset();
+    }
+
+    std::shared_ptr<near_cache_type> near_cache_;
+    /// Null without the mark
+    std::shared_ptr<serialization::pimpl::data> key_;
+    bool keep_null_{ false };
+};
+
+/**
+ * Decodes the response to a read of a key which the near cache does not have.
+ * The value goes into the near cache on arrival, even if nobody reads the
+ * future.
+ */
+template<typename T>
+class near_cache_fill_decoder
+{
+public:
+    using observes_arrival = void;
+
+    near_cache_fill_decoder(
+      near_cache_fill fill,
+      serialization::pimpl::SerializationService& serialization_service)
+      : fill_(std::move(fill))
+      , serialization_service_(serialization_service)
+    {
+    }
+
+    void arrived(protocol::ClientMessage& response)
+    {
+        fill_.arrived(response.get_first_optional_var_sized_bytes());
+    }
+
+    boost::exception_ptr failed(const boost::exception_ptr& exception)
+    {
+        fill_.failed();
+        return exception;
+    }
+
+    void unread(protocol::ClientMessage&) {}
+
+    boost::optional<T> operator()(protocol::ClientMessage& response)
+    {
+        auto value = response.get_first_optional_var_sized_bytes();
+        return value ? serialization_service_.template to_object<T>(*value)
+                     : boost::none;
+    }
+
+private:
+    near_cache_fill fill_;
+    serialization::pimpl::SerializationService& serialization_service_;
+};
+
+/**
+ * Passes the outcome of an invocation on. The entries of the response go into
+ * the near cache first, on the thread which received it.
+ */
+class near_cache_fill_result final : public spi::impl::invocation_result
+{
+public:
+    near_cache_fill_result(near_cache_fill fill,
+                           boost::shared_ptr<spi::impl::invocation_result> to)
+      : fill_(std::move(fill))
+      , to_(std::move(to))
+    {
+    }
+
+    /// The next result does not need the invocation
+    void set_owner(std::shared_ptr<void>) override {}
+
+    bool is_needed_without_future() const override { return true; }
+
+    bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
+                   bool may_block) override
+    {
+        try {
+            // Does nothing when the call is repeated
+            fill_.arrived_entries(*response);
+        } catch (...) {
+            exception_ = boost::current_exception();
+        }
+        return exception_ ? to_->set_exception(exception_, may_block)
+                          : to_->set_value(response, may_block);
+    }
+
+    bool set_exception(const boost::exception_ptr& exception,
+                       bool may_block) override
+    {
+        fill_.failed();
+        return to_->set_exception(exception, may_block);
+    }
+
+    void abandon() override
+    {
+        fill_.failed();
+        to_->abandon();
+    }
+
+private:
+    near_cache_fill fill_;
+    boost::shared_ptr<spi::impl::invocation_result> to_;
+    /// If the response could not be read
+    boost::exception_ptr exception_;
+};
+} // namespace nearcache
+} // namespace impl
+} // namespace map
+} // namespace client
+} // namespace hazelcast

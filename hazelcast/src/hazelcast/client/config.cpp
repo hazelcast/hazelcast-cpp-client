@@ -1097,6 +1097,7 @@ client_config::get_load_balancer()
             auto i = index->fetch_add(1);
             return boost::make_optional(std::move(members[i % members.size()]));
         });
+        load_balancer_->round_robin_ = true;
     }
     return *load_balancer_;
 }

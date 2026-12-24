@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <unordered_set>
 
 #include "hazelcast/client/execution_callback.h"
 #include "hazelcast/client/lifecycle_event.h"
 #include "hazelcast/client/connection/AddressProvider.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/client/spi/impl/ClientResponseHandler.h"
 #include "hazelcast/client/internal/socket/BaseSocket.h"
@@ -29,6 +32,7 @@
 #include "hazelcast/client/connection/ClientConnectionManagerImpl.h"
 #include "hazelcast/client/connection/ConnectionListener.h"
 #include "hazelcast/client/connection/Connection.h"
+#include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 #include "hazelcast/client/serialization/serialization.h"
@@ -129,7 +133,10 @@ ClientConnectionManagerImpl::start()
 
     socket_interceptor_ = client_.get_client_config().get_socket_interceptor();
 
-    for (int i = 0; i < io_thread_count; ++i) {
+    // The second half of the contexts runs the writes, as the output threads of
+    // the Java client do: a busy connection reads on one thread and writes on
+    // another.
+    for (int i = 0; i < 2 * io_thread_count; ++i) {
         auto ctx =
           std::unique_ptr<boost::asio::io_context>(new boost::asio::io_context);
         io_guards_.push_back(std::unique_ptr<boost::asio::executor_work_guard<
@@ -158,6 +165,13 @@ ClientConnectionManagerImpl::start()
             }
         });
     }
+
+    std::vector<boost::asio::io_context*> write_contexts;
+    for (int i = io_thread_count; i < 2 * io_thread_count; ++i) {
+        write_contexts.push_back(io_contexts_[i].get());
+    }
+    write_threads_.reset(
+      new internal::socket::write_threads(std::move(write_contexts)));
 
     executor_.reset(
       new hazelcast::util::hz_thread_pool(EXECUTOR_CORE_POOL_SIZE));
@@ -552,8 +566,14 @@ ClientConnectionManagerImpl::connect_to_all_members()
                           get_or_connect(member_to_connect);
                       }
                       connecting_members_.remove(member_to_connect);
-                  } catch (std::exception&) {
+                  } catch (std::exception& e) {
                       connecting_members_.remove(member_to_connect);
+                      HZ_LOG(logger_,
+                             warning,
+                             (boost::format("Could not connect to member %1%: "
+                                            "%2%") %
+                              member_to_connect % e.what())
+                               .str());
                   }
               });
         }
@@ -1004,15 +1024,33 @@ ClientConnectionManagerImpl::trigger_cluster_reconnection()
     }
 }
 
+boost::optional<boost::uuids::uuid>
+ClientConnectionManagerImpl::next_member()
+{
+    if (!load_balancer_.round_robin_) {
+        auto member = load_balancer_.next_(client_.get_cluster());
+        return member ? boost::make_optional(member->get_uuid()) : boost::none;
+    }
+    using members = std::vector<const member*>;
+    return client_.get_client_cluster_service().visit_members(
+      [this](const members& all) -> boost::optional<boost::uuids::uuid> {
+          if (all.empty()) {
+              return boost::none;
+          }
+          auto turn = next_member_.fetch_add(1, std::memory_order_relaxed);
+          return all[turn % all.size()]->get_uuid();
+      });
+}
+
 std::shared_ptr<Connection>
 ClientConnectionManagerImpl::get_random_connection()
 {
     if (smart_routing_enabled_) {
-        auto member = load_balancer_.next_(client_.get_cluster());
+        auto member = next_member();
         if (!member) {
             return nullptr;
         }
-        auto connection = get_connection(member->get_uuid());
+        auto connection = get_connection(*member);
         if (connection) {
             return connection;
         }
@@ -1037,7 +1075,7 @@ ClientConnectionManagerImpl::check_invocation_allowed()
 {
     client_state state = client_state_;
     if (state == client_state::INITIALIZED_ON_CLUSTER &&
-        active_connections_.size() > 0) {
+        !active_connections_.empty()) {
         return;
     }
 
@@ -1095,7 +1133,8 @@ ClientConnectionManagerImpl::connect(const address& addr)
            info,
            boost::str(boost::format("Trying to connect to %1%.") % addr));
 
-    auto idx = next_io_index_.fetch_add(1) % io_contexts_.size();
+    auto io_count = io_contexts_.size() / 2;
+    auto idx = next_io_index_.fetch_add(1) % io_count;
     auto connection = std::make_shared<Connection>(
       addr,
       client_,
@@ -1105,15 +1144,23 @@ ClientConnectionManagerImpl::connect(const address& addr)
       client_.get_invocation_service().get_response_handler(),
       connection_timeout_millis_,
       *io_contexts_[idx],
+      *write_threads_,
       *io_resolvers_[idx]);
     connection->connect();
 
-    // call the interceptor from user thread
-    socket_interceptor_.connect_(connection->get_socket());
+    try {
+        // call the interceptor from user thread
+        socket_interceptor_.connect_(connection->get_socket());
 
-    auto result = authenticate_on_cluster(connection);
+        auto result = authenticate_on_cluster(connection);
 
-    return on_authenticated(connection, result);
+        return on_authenticated(connection, result);
+    } catch (...) {
+        // The pending read keeps the connection open, and the shutdown closes
+        // only the connections that are registered
+        connection->close("The connection attempt failed");
+        throw;
+    }
 }
 
 address
@@ -1149,7 +1196,8 @@ ClientConnectionManagerImpl::translate(const member& m)
 
 std::shared_ptr<connection::Connection>
 ClientConnectionManagerImpl::connection_for_sql(
-  std::function<boost::optional<member>()> member_of_large_same_version_group,
+  std::function<boost::optional<boost::uuids::uuid>()>
+    member_of_large_same_version_group,
   std::function<boost::optional<member>(boost::uuids::uuid)> get_cluster_member)
 {
     if (smart_routing_enabled_) {
@@ -1162,7 +1210,7 @@ ClientConnectionManagerImpl::connection_for_sql(
             if (!member) {
                 break;
             }
-            auto connection = active_connections_.get(member->get_uuid());
+            auto connection = active_connections_.get(*member);
             if (connection) {
                 return connection;
             }
@@ -1191,6 +1239,7 @@ ClientConnectionManagerImpl::connection_for_sql(
 ReadHandler::ReadHandler(Connection& connection, size_t buffer_size)
   : buffer(new char[buffer_size])
   , byte_buffer(buffer, buffer_size)
+  , connection_(connection)
   , builder_(connection)
   , last_read_time_(std::chrono::steady_clock::now().time_since_epoch())
 {
@@ -1214,8 +1263,10 @@ ReadHandler::handle()
     // it is important to check the on_data return value since there may be left
     // data less than a message header size, and this may cause an infinite
     // loop.
+    connection_.start_read();
     while (byte_buffer.has_remaining() && builder_.on_data(byte_buffer)) {
     }
+    connection_.end_read();
 
     if (byte_buffer.has_remaining()) {
         byte_buffer.compact();
@@ -1236,6 +1287,22 @@ AddressProvider::is_default_provider()
     return false;
 }
 
+namespace {
+size_t
+read_buffer_size(const config::socket_options& options)
+{
+    auto size = options.get_buffer_size_in_bytes();
+    if (size <= 0) {
+        // Leaves the buffers of the socket alone, but the client needs a buffer
+        // to read into
+        return config::socket_options::DEFAULT_BUFFER_SIZE_BYTE;
+    }
+    // A buffer that cannot hold the header of a frame would never be read
+    constexpr int MIN_READ_BUFFER_SIZE = 16 * 1024;
+    return size < MIN_READ_BUFFER_SIZE ? MIN_READ_BUFFER_SIZE : size;
+}
+} // namespace
+
 Connection::Connection(
   const address& address,
   spi::ClientContext& client_context,
@@ -1245,12 +1312,12 @@ Connection::Connection(
   spi::impl::ClientResponseHandler& response_handler,
   std::chrono::milliseconds& connect_timeout_in_millis,
   boost::asio::io_context& io,
+  internal::socket::write_threads& writers,
   boost::asio::ip::tcp::resolver& resolver)
   : read_handler(*this,
-                 client_context.get_client_config()
-                   .get_network_config()
-                   .get_socket_options()
-                   .get_buffer_size_in_bytes())
+                 read_buffer_size(client_context.get_client_config()
+                                    .get_network_config()
+                                    .get_socket_options()))
   , start_time_(std::chrono::system_clock::now())
   , closed_time_duration_()
   , client_context_(client_context)
@@ -1262,8 +1329,8 @@ Connection::Connection(
   , response_handler_(response_handler)
 {
     (void)client_connection_manager;
-    socket_ =
-      socket_factory.create(address, connect_timeout_in_millis, io, resolver);
+    socket_ = socket_factory.create(
+      address, connect_timeout_in_millis, io, writers, resolver);
 }
 
 Connection::~Connection() = default;
@@ -1324,14 +1391,110 @@ Connection::close(const std::string& reason, std::exception_ptr cause)
 
 void
 Connection::write(
-  const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation)
+  const std::shared_ptr<Connection>& connection,
+  const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation,
+  std::shared_ptr<protocol::ClientMessage> message)
 {
-    auto message = client_invocation->get_client_message();
     auto correlation_id = message->get_correlation_id();
-    auto* entry = new internal::socket::OutboundEntry{ correlation_id,
-                                                       message,
-                                                       client_invocation };
-    socket_->enqueue_write(shared_from_this(), entry);
+    auto* entry =
+      client_invocation ? client_invocation->acquire_write_entry() : nullptr;
+    if (entry) {
+        entry->embedded = true;
+    } else {
+        entry = new internal::socket::OutboundEntry;
+    }
+    entry->correlation_id = correlation_id;
+    entry->message = std::move(message);
+    entry->invocation = client_invocation;
+    if (auto* group = write_group::of_this_thread()) {
+        group->add(connection, entry);
+        return;
+    }
+    // The clock is read once for each attempt, when the invocation is created
+    auto now = client_invocation ? util::concurrency_detection::to_nanos(
+                                     client_invocation->recent_time())
+                                 : util::concurrency_detection::now();
+    write(connection,
+          entry,
+          entry,
+          now,
+          spi::impl::call_pattern::is_one_of_many(now));
+}
+
+void
+Connection::write(const std::shared_ptr<Connection>& connection,
+                  internal::socket::OutboundEntry* newest,
+                  internal::socket::OutboundEntry* oldest,
+                  int64_t now,
+                  bool one_of_many)
+{
+    // Mirrors the Java client: a thread writes only while the client is not
+    // used concurrently, so that busy threads do not wait for each other.
+    auto& detection = connection->client_context_.get_invocation_service()
+                        .get_concurrency_detection();
+    if (connection->socket_->enqueue_write(connection,
+                                           newest,
+                                           oldest,
+                                           !one_of_many &&
+                                             !detection.is_detected(now))) {
+        detection.on_detected(now);
+    }
+}
+
+namespace {
+thread_local write_group* group_of_this_thread = nullptr;
+} // namespace
+
+write_group::write_group()
+  : outer_(group_of_this_thread)
+{
+    group_of_this_thread = this;
+}
+
+write_group::~write_group()
+{
+    group_of_this_thread = outer_;
+    try {
+        write();
+    } catch (...) {
+        // Only after another exception, or without memory: the calls time out
+    }
+}
+
+write_group*
+write_group::of_this_thread()
+{
+    return group_of_this_thread;
+}
+
+void
+write_group::add(const std::shared_ptr<Connection>& connection,
+                 internal::socket::OutboundEntry* entry)
+{
+    for (auto& each : parts_) {
+        if (each.connection == connection) {
+            entry->next = each.newest;
+            each.newest = entry;
+            return;
+        }
+    }
+    parts_.push_back(part{ connection, entry, entry });
+}
+
+void
+write_group::write()
+{
+    if (parts_.empty()) {
+        return;
+    }
+    auto now = util::concurrency_detection::now();
+    bool one_of_many = spi::impl::call_pattern::is_one_of_many(now);
+    while (!parts_.empty()) {
+        auto each = std::move(parts_.back());
+        parts_.pop_back();
+        Connection::write(
+          each.connection, each.newest, each.oldest, now, one_of_many);
+    }
 }
 
 const boost::optional<address>&
@@ -1350,17 +1513,35 @@ void
 Connection::handle_client_message(
   const std::shared_ptr<protocol::ClientMessage>& message)
 {
-    if (message->is_flag_set(message->get_header_flags(),
-                             protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
-        response_handler_.accept(message);
-    } else if (message->is_flag_set(message->get_header_flags(),
-                                    protocol::ClientMessage::IS_EVENT_FLAG)) {
-        auto correlation_id = message->get_correlation_id();
-        auto handler = get_event_handler(correlation_id);
-        auto& listener_service = client_context_.get_client_listener_service();
-        listener_service.handle_client_message(std::move(handler), message);
+    auto flags = message->get_header_flags();
+    // A backup event acknowledges a backup of an invocation, so it goes where
+    // the responses go.
+    if (message->is_flag_set(flags, protocol::ClientMessage::IS_EVENT_FLAG) &&
+        !message->is_flag_set(flags,
+                              protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
+        events_.push_back(
+          { get_event_handler(message->get_correlation_id()), message });
+    } else if (offload_responses_) {
+        offloaded_responses_.push_back(message);
     } else {
-        response_handler_.accept(message);
+        response_handler_.process(message);
+    }
+}
+
+void
+Connection::start_read()
+{
+    offload_responses_ = response_handler_.offloads();
+}
+
+void
+Connection::end_read()
+{
+    if (!offloaded_responses_.empty()) {
+        response_handler_.enqueue(offloaded_responses_);
+    }
+    if (!events_.empty()) {
+        client_context_.get_client_listener_service().handle_events(events_);
     }
 }
 
@@ -1760,6 +1941,83 @@ wait_strategy::sleep()
 
 namespace internal {
 namespace socket {
+constexpr std::size_t write_threads::CONNECTIONS_PER_THREAD;
+
+write_threads::write_threads(std::vector<boost::asio::io_context*> contexts)
+  : contexts_(std::move(contexts))
+  , connections_(contexts_.size(), 0)
+{
+}
+
+std::size_t
+write_threads::take()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto chosen =
+      std::find_if(connections_.begin(), connections_.end(), [](std::size_t n) {
+          return n < CONNECTIONS_PER_THREAD;
+      });
+    if (chosen == connections_.end()) {
+        chosen = std::min_element(connections_.begin(), connections_.end());
+    }
+    ++*chosen;
+    return static_cast<std::size_t>(chosen - connections_.begin());
+}
+
+void
+write_threads::give_back(std::size_t index)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    --connections_[index];
+}
+
+write_threads::place::place(write_threads& threads)
+  : threads_(threads)
+  , index_(threads.take())
+{
+}
+
+write_threads::place::~place()
+{
+    give_back();
+}
+
+boost::asio::io_context&
+write_threads::place::context() const
+{
+    return *threads_.contexts_[index_];
+}
+
+void
+write_threads::place::give_back()
+{
+    if (is_taken_.exchange(false)) {
+        threads_.give_back(index_);
+    }
+}
+
+constexpr std::chrono::microseconds pause_meter::PAUSE;
+constexpr std::chrono::microseconds pause_meter::LONGEST_AVERAGE;
+constexpr int pause_meter::WEIGHT;
+
+void
+pause_meter::paused(clock::time_point start, clock::time_point end)
+{
+    // One pause during which the thread lost its processor says little
+    auto took = (std::min)(end - start, clock::duration(4 * LONGEST_AVERAGE));
+    average_ += (took - average_) / WEIGHT;
+    if (average_ > LONGEST_AVERAGE) {
+        // Tries again now and then: the machine may only have been busy
+        if (end - resume_at_ > std::chrono::minutes(1)) {
+            next_stop_ = std::chrono::seconds(1);
+        }
+        resume_at_ = end + next_stop_;
+        next_stop_ =
+          (std::min)(2 * next_stop_, clock::duration(std::chrono::minutes(1)));
+        average_ = PAUSE;
+    }
+}
+
 SocketFactory::SocketFactory(spi::ClientContext& client_context)
   : client_context_(client_context)
 {
@@ -1837,6 +2095,7 @@ std::unique_ptr<hazelcast::client::socket>
 SocketFactory::create(const address& address,
                       std::chrono::milliseconds& connect_timeout_in_millis,
                       boost::asio::io_context& io,
+                      write_threads& writers,
                       boost::asio::ip::tcp::resolver& resolver)
 {
 #ifdef HZ_BUILD_WITH_SSL
@@ -1855,6 +2114,7 @@ SocketFactory::create(const address& address,
 
     return std::unique_ptr<hazelcast::client::socket>(
       new internal::socket::TcpSocket(io,
+                                      writers,
                                       address,
                                       client_context_.get_client_config()
                                         .get_network_config()
@@ -1900,9 +2160,12 @@ SSLSocket::get_ciphers()
 }
 
 void
-SSLSocket::post_connect()
+SSLSocket::post_connect(
+  std::function<void(const boost::system::error_code&)> done)
 {
-    socket_.handshake(boost::asio::ssl::stream_base::client);
+    socket_.async_handshake(
+      boost::asio::ssl::stream_base::client,
+      boost::asio::bind_executor(socket_strand_, std::move(done)));
 }
 
 std::ostream&
@@ -1920,6 +2183,7 @@ operator<<(std::ostream& out, const SSLSocket::CipherInfo& info)
 #endif // HZ_BUILD_WITH_SSL
 
 TcpSocket::TcpSocket(boost::asio::io_context& io,
+                     write_threads& writers,
                      const address& address,
                      client::config::socket_options& socket_options,
                      std::chrono::milliseconds& connect_timeout_in_millis,
@@ -1928,6 +2192,7 @@ TcpSocket::TcpSocket(boost::asio::io_context& io,
                                              address,
                                              socket_options,
                                              io,
+                                             writers,
                                              connect_timeout_in_millis)
 {
 }

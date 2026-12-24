@@ -14,13 +14,21 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <atomic>
+#include <future>
+#include <iterator>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <ostream>
+#include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <boost/algorithm/string.hpp>
@@ -62,6 +70,8 @@
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/AddressUtil.h>
+#include <hazelcast/util/HashUtil.h>
+#include <hazelcast/util/concurrency_detection.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -243,9 +253,9 @@ protected:
 
         map->put(5, 10).get();
 
-        // 2 invalidation requests: One locally during map->put and one from
+        // 3 invalidation requests: Two locally during map->put and one from
         // server
-        ASSERT_EQ_EVENTUALLY(invalidationRequests + 2,
+        ASSERT_EQ_EVENTUALLY(invalidationRequests + 3,
                              nearCacheStatsImpl->get_invalidation_requests());
 
         ASSERT_EQ(10, (*map->get<int, int>(5).get()));
@@ -655,6 +665,45 @@ constexpr int64_t RingbufferTest::CAPACITY;
 HazelcastServer* RingbufferTest::instance = nullptr;
 hazelcast_client* RingbufferTest::client = nullptr;
 hazelcast_client* RingbufferTest::client2 = nullptr;
+
+TEST_F(RingbufferTest, first_calls_of_several_threads)
+{
+    // The first read_many() of a proxy asks for the capacity
+    for (int round = 0; round < 20; ++round) {
+        auto rb =
+          client->get_ringbuffer(get_test_name() + std::to_string(round)).get();
+        rb->add(1).get();
+        auto start = std::make_shared<std::atomic<bool>>(false);
+        std::vector<boost::future<int32_t>> counts;
+        for (int i = 0; i < 8; ++i) {
+            counts.push_back(boost::async(boost::launch::async, [start, rb]() {
+                while (!*start) {
+                    std::this_thread::yield();
+                }
+                return rb->read_many(0, 1, 10).get().read_count();
+            }));
+        }
+        *start = true;
+        for (auto& count : counts) {
+            ASSERT_EQ(boost::future_status::ready,
+                      count.wait_for(boost::chrono::seconds(60)));
+            ASSERT_EQ(1, count.get());
+        }
+        rb->destroy().get();
+    }
+}
+
+static_assert(std::is_copy_constructible<ringbuffer>::value,
+              "a program may copy a ringbuffer");
+
+TEST_F(RingbufferTest, add_with_overflow_policy)
+{
+    using hazelcast::client::rb::overflow_policy;
+
+    ASSERT_EQ(0, client_ringbuffer_->add(1, overflow_policy::OVERWRITE).get());
+    ASSERT_EQ(1, client_ringbuffer_->add(2, overflow_policy::FAIL).get());
+    ASSERT_EQ(2, client_ringbuffer_->read_one<int>(1).get().value());
+}
 
 TEST_F(RingbufferTest, testAPI)
 {
@@ -1080,6 +1129,213 @@ TEST_F(ssl_test, connect_without_any_certificate_if_no_verify_none)
     start_and_verify_client(std::move(config));
 }
 
+// Accepts TCP connections and never sends a byte, so a TLS handshake with it
+// gets no answer.
+class silent_tcp_server
+{
+public:
+    silent_tcp_server()
+      : acceptor_(io_,
+                  boost::asio::ip::tcp::endpoint(
+                    boost::asio::ip::address_v4::loopback(),
+                    0))
+      , port_(acceptor_.local_endpoint().port())
+    {
+        accept_next();
+        thread_ = std::thread([this]() { io_.run(); });
+    }
+
+    ~silent_tcp_server()
+    {
+        io_.stop();
+        thread_.join();
+    }
+
+    int port() const { return port_; }
+
+    int accepted() const { return accepted_count_; }
+
+    // Returns true when the connections accepted so far are closed.
+    bool close_accepted()
+    {
+        auto done = std::make_shared<std::promise<void>>();
+        boost::asio::post(io_, [this, done]() {
+            // the last one waits for the next connection
+            for (auto s = accepted_.begin(); s != std::prev(accepted_.end());
+                 ++s) {
+                boost::system::error_code ignored;
+                s->close(ignored);
+            }
+            done->set_value();
+        });
+        return done->get_future().wait_for(std::chrono::seconds(30)) ==
+               std::future_status::ready;
+    }
+
+private:
+    void accept_next()
+    {
+        accepted_.emplace_back(io_);
+        acceptor_.async_accept(accepted_.back(),
+                               [this](const boost::system::error_code& ec) {
+                                   if (!ec) {
+                                       ++accepted_count_;
+                                       accept_next();
+                                   }
+                               });
+    }
+
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    const int port_;
+    std::atomic<int> accepted_count_{ 0 };
+    std::list<boost::asio::ip::tcp::socket> accepted_;
+    std::thread thread_;
+};
+
+TEST(ssl_connect_test,
+     a_handshake_that_gets_no_answer_ends_at_the_connect_timeout)
+{
+    silent_tcp_server server;
+    // shared, because the client may still log after a wait below failed
+    auto log =
+      std::make_shared<std::pair<std::mutex, std::vector<std::string>>>();
+    client_config config;
+    config.get_logger_config().handler([log](const std::string&,
+                                             const std::string&,
+                                             logger::level,
+                                             const std::string& msg) {
+        std::lock_guard<std::mutex> g{ log->first };
+        log->second.push_back(msg);
+    });
+    // One io thread, so that the second attempt needs the thread that ran the
+    // one that timed out.
+    config.set_property(client_properties::IO_THREAD_COUNT, "1");
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(1));
+    config.get_network_config()
+      .add_address(address("127.0.0.1", server.port()))
+      .set_connection_timeout(std::chrono::milliseconds(200));
+    boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12);
+    config.get_network_config().get_ssl_config().set_context(std::move(ctx));
+
+    auto client = hazelcast::new_client(std::move(config));
+
+    ASSERT_EQ(boost::future_status::ready,
+              client.wait_for(boost::chrono::seconds(30)));
+    ASSERT_THROW(client.get(), exception::illegal_state);
+    // more than one attempt reached the handshake, and it was the connect
+    // timeout that ended them
+    ASSERT_GE(server.accepted(), 2);
+    const std::string timed_out =
+      boost::system::system_error(
+        boost::asio::error::make_error_code(boost::asio::error::timed_out),
+        "connect")
+        .what();
+    std::lock_guard<std::mutex> g{ log->first };
+    ASSERT_GE(std::count_if(log->second.begin(),
+                            log->second.end(),
+                            [&](const std::string& msg) {
+                                return msg.find(timed_out) != std::string::npos;
+                            }),
+              2);
+}
+
+// Connects a socket to a peer that does not answer the handshake. The test
+// runs the io context of the socket itself, so that it decides when the
+// completion of a step runs.
+class ssl_socket_connect_test : public ::testing::Test
+{
+protected:
+    ssl_socket_connect_test()
+      : work_(boost::asio::make_work_guard(io_))
+      , resolver_(io_)
+      , ssl_context_(boost::asio::ssl::context::tlsv12)
+      , socket_(io_,
+                ssl_context_,
+                address("127.0.0.1", server_.port()),
+                options_,
+                timeout_,
+                resolver_)
+    {
+        // a connect that fails does not use the connection
+        outcome_ = std::async(std::launch::async,
+                              [this]() { socket_.connect(nullptr); });
+    }
+
+    // Runs what is left of the connect and returns the error it failed with.
+    boost::system::error_code run_until_the_connect_failed()
+    {
+        work_.reset();
+        io_.run_for(std::chrono::seconds(30));
+        // the connecting thread returns after the io context finished
+        if (outcome_.wait_for(std::chrono::seconds(30)) !=
+            std::future_status::ready) {
+            ADD_FAILURE() << "the connect did not end";
+            return {};
+        }
+        try {
+            outcome_.get();
+            ADD_FAILURE() << "the connect did not fail";
+        } catch (const boost::system::system_error& e) {
+            return e.code();
+        }
+        return {};
+    }
+
+    silent_tcp_server server_;
+    std::chrono::milliseconds timeout_{ 200 };
+    // Before the io context, which is then destroyed first: it drops the
+    // steps that are pending, and that ends a connect a failed test left.
+    std::future<void> outcome_;
+    boost::asio::io_context io_;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type>
+      work_;
+    boost::asio::ip::tcp::resolver resolver_;
+    boost::asio::ssl::context ssl_context_;
+    config::socket_options options_;
+    internal::socket::SSLSocket socket_;
+};
+
+TEST_F(ssl_socket_connect_test,
+       the_connect_timeout_starts_when_the_address_is_resolved)
+{
+    // the step that starts the lookup, and nothing after it
+    ASSERT_EQ(1U, io_.run_one_for(std::chrono::seconds(30)));
+    // the answer of the lookup waits for longer than the timeout
+    std::this_thread::sleep_for(2 * timeout_);
+
+    const auto resolved = std::chrono::steady_clock::now();
+    ASSERT_EQ(boost::asio::error::timed_out, run_until_the_connect_failed());
+    ASSERT_GE(std::chrono::steady_clock::now() - resolved, timeout_);
+}
+
+TEST_F(ssl_socket_connect_test,
+       a_step_that_fails_when_the_timeout_expired_fails_the_attempt_once)
+{
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (server_.accepted() < 1 &&
+           std::chrono::steady_clock::now() < deadline) {
+        io_.run_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(1, server_.accepted());
+    // the handshake starts
+    io_.poll();
+    // Both become due while the io context does not run: the handshake fails
+    // and the timeout expires. On a host so slow that the timeout expired
+    // before this point, the attempt has failed already and the test passes
+    // without the two meeting.
+    ASSERT_TRUE(server_.close_accepted());
+    std::this_thread::sleep_for(2 * timeout_);
+
+    boost::system::error_code failure;
+    // an attempt that is finished twice throws in the io context
+    ASSERT_NO_THROW(failure = run_until_the_connect_failed());
+    ASSERT_TRUE(failure);
+}
+
 class mutual_authentication_test : public ssl_test
 {
 protected:
@@ -1283,6 +1539,23 @@ protected:
 
 #endif
 };
+
+TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    // no retry once a millisecond passed, so that none hides a failed attempt
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(0));
+    config.get_network_config().set_connection_timeout(
+      std::chrono::milliseconds(0));
+
+    auto client = new_client(std::move(config)).get();
+
+    ASSERT_TRUE(client.get_lifecycle_service().is_running());
+    client.shutdown().get();
+}
 
 TEST_F(ClientConnectionTest, testTcpSocketTimeoutToOutsideNetwork)
 {
@@ -1617,6 +1890,80 @@ TEST_F(SocketInterceptorTest, interceptBasic)
     interceptorLatch.wait_for(boost::chrono::seconds(2));
     hz.shutdown().get();
 }
+
+TEST_F(SocketInterceptorTest, shutdown_should_end_after_the_interceptor_threw)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    config.set_socket_interceptor(socket_interceptor().on_connect(
+      [calls](const hazelcast::client::socket&) {
+          switch (++*calls) {
+              case 1:
+                  throw exception::io("test", "refused");
+              case 2:
+                  throw std::runtime_error("refused");
+          }
+      }));
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    ASSERT_LE(3, *calls);
+
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(SocketInterceptorTest,
+       shutdown_should_end_after_a_different_partition_count)
+{
+    client_config config = get_config();
+    config.get_connection_strategy_config().set_async_start(true);
+    boost::latch third_attempt(3);
+    config.set_socket_interceptor(socket_interceptor().on_connect(
+      [&third_attempt](const hazelcast::client::socket&) {
+          third_attempt.try_count_down();
+      }));
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    // As if the client had been connected to a cluster with one partition
+    ASSERT_TRUE(spi::ClientContext(hz)
+                  .get_partition_service()
+                  .check_and_set_partition_count(1));
+    HazelcastServer instance(default_server_factory());
+    ASSERT_OPEN_EVENTUALLY(third_attempt);
+
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(SocketInterceptorTest, client_should_work_if_a_lifecycle_listener_throws)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto fail = [calls]() {
+        return [calls]() {
+            ++*calls;
+            throw std::runtime_error("listener");
+        };
+    };
+    config.add_listener(lifecycle_listener()
+                          .on_starting(fail())
+                          .on_started(fail())
+                          .on_connected(fail())
+                          .on_shutting_down(fail())
+                          .on_shutdown(fail()));
+    auto started = hazelcast::new_client(std::move(config));
+    ASSERT_EQ(boost::future_status::ready,
+              started.wait_for(boost::chrono::seconds(60)));
+    auto hz = started.get();
+
+    auto map = hz.get_map("my_map");
+    EXPECT_EQ(boost::future_status::ready,
+              map.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(map.get());
+    ASSERT_EQ(5, *calls);
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
@@ -1651,6 +1998,33 @@ TEST_F(SocketOptionsTest, testConfiguration)
     ASSERT_EQ(bufferSize, socketOptions.get_buffer_size_in_bytes());
 
     client.shutdown().get();
+}
+
+TEST_F(SocketOptionsTest, testBufferSizeThatIsNotSetOnTheSocket)
+{
+    HazelcastServer instance(default_server_factory());
+
+    for (int buffer_size : { 0, -1 }) {
+        client_config config;
+        config.get_network_config()
+          .get_socket_options()
+          .set_buffer_size_in_bytes(buffer_size);
+        config.get_connection_strategy_config()
+          .get_retry_config()
+          .set_cluster_connect_timeout(std::chrono::seconds(10));
+
+        auto connected = hazelcast::new_client(std::move(config));
+        ASSERT_EQ(boost::future_status::ready,
+                  connected.wait_for(boost::chrono::seconds(60)))
+          << "buffer size " << buffer_size;
+        auto client = connected.get();
+        auto map = client.get_map(get_test_name()).get();
+        // More than one read
+        const std::string value(1000 * 1000, 'x');
+        map->put(1, value).get();
+        ASSERT_EQ(value, (map->get<int, std::string>(1).get().value()));
+        client.shutdown().get();
+    }
 }
 } // namespace test
 } // namespace client
@@ -2411,6 +2785,19 @@ TEST_F(FlakeIdGeneratorApiTest, testStartingValue)
     ASSERT_NO_THROW(flake_id_generator_->new_id().get());
 }
 
+TEST_F(FlakeIdGeneratorApiTest, new_id_after_shutdown_throws)
+{
+    auto hz = new_client(get_config()).get();
+    auto generator = hz.get_flake_id_generator(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto id = generator->new_id();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
 TEST_F(FlakeIdGeneratorApiTest, testSmoke)
 {
     boost::latch startLatch(1);
@@ -2531,14 +2918,244 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     return ids;
 }
 
+static impl::auto_batcher::id_batch_supplier
+supply_from(const std::shared_ptr<sequential_batch_supplier>& supplier)
+{
+    return [supplier](int32_t size, auto on_batch, auto) {
+        on_batch((*supplier)(size).get());
+    };
+}
+
+/// @param f returns the future of a batch of the given size
+template<typename F>
+static impl::auto_batcher::id_batch_supplier
+supply_from_futures(F f)
+{
+    return [f](int32_t size, auto on_batch, auto on_exception) mutable {
+        f(size).then(boost::launch::sync,
+                     [on_batch, on_exception](boost::future<impl::id_batch> b) {
+                         if (b.has_exception()) {
+                             on_exception(b.get_exception_ptr());
+                         } else {
+                             on_batch(b.get());
+                         }
+                     });
+    };
+}
+
+TEST(HzThreadPoolTest, submit_on_a_closed_pool_runs_the_work)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+
+    bool ran = false;
+    pool.submit([&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+TEST(HzThreadPoolTest, submit_after_waits_for_the_delay)
+{
+    util::hz_thread_pool pool(1);
+    boost::latch done(1);
+    auto start = std::chrono::steady_clock::now();
+
+    pool.submit_after(std::chrono::milliseconds(50),
+                      [&done]() { done.count_down(); });
+
+    ASSERT_OPEN_EVENTUALLY(done);
+    ASSERT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(50));
+}
+
+TEST(HzThreadPoolTest, close_waits_for_delayed_work)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<bool> ran{ false };
+    pool.submit_after(std::chrono::milliseconds(200), [&ran]() { ran = true; });
+
+    pool.close();
+
+    ASSERT_TRUE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        util::hz_thread_pool pool(1);
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit([&ran]() { ++ran; });
+                pool.submit_after(std::chrono::milliseconds(0),
+                                  [&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        pool.close();
+        submitter.join();
+
+        ASSERT_EQ(2 * WORK_COUNT, ran.load()) << "round " << round;
+    }
+}
+
+TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
+{
+    // shared: a deadlocked thread must not outlive them
+    auto pool = std::make_shared<util::hz_thread_pool>(1);
+    auto done = std::make_shared<boost::latch>(1);
+    pool->submit([pool, done]() {
+        while (!pool->closed()) {
+            std::this_thread::yield();
+        }
+        pool->submit([pool, done]() {
+            pool->close();
+            done->count_down();
+        });
+    });
+    std::thread closer([pool]() { pool->close(); });
+
+    bool finished = done->wait_for(boost::chrono::seconds(120)) ==
+                    boost::cv_status::no_timeout;
+    if (finished) {
+        closer.join();
+    } else {
+        closer.detach();
+    }
+
+    ASSERT_TRUE(finished);
+}
+
+TEST(HzThreadPoolTest, destroying_the_pool_does_not_wait_for_delayed_work)
+{
+    std::atomic<bool> ran{ false };
+    {
+        util::hz_thread_pool pool(1);
+        pool.submit_after(std::chrono::seconds(30), [&ran]() { ran = true; });
+    }
+
+    ASSERT_FALSE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain. It fails on
+// macOS only: a destroyed lock still works with libstdc++.
+TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_is_destroyed)
+{
+    constexpr int ROUNDS = 2000;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        boost::latch started(1);
+        util::hz_thread_pool pool(1);
+        pool.submit([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit([]() {});
+            }
+        });
+        started.wait();
+    }
+}
+
+TEST(HzThreadPoolTest, running_work_can_use_the_executor_during_destruction)
+{
+    boost::latch started(1);
+    util::hz_thread_pool pool(1);
+    pool.submit([&]() {
+        started.count_down();
+        while (!pool.closed()) {
+            std::this_thread::yield();
+        }
+        // lets the destructor go on, so it must wait for this work
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        boost::asio::post(pool.get_executor(), []() {});
+    });
+    started.wait();
+}
+
+// A regression in the lifetime of the lock shows on macOS only, see above.
+TEST(HzThreadPoolTest, queued_work_can_use_the_pool_while_it_is_destroyed)
+{
+    boost::future<void> result;
+    {
+        util::hz_thread_pool pool(1);
+        // keeps the only thread busy until the pool stops, so the task stays
+        // queued
+        pool.submit([&pool]() {
+            auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!pool.closed() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        });
+        boost::packaged_task<void()> queued([]() {});
+        result = queued.get_future().then(
+          pool, [](boost::future<void> f) { f.get(); });
+        pool.submit(std::move(queued));
+    }
+
+    ASSERT_EQ(boost::future_status::ready,
+              result.wait_for(boost::chrono::seconds(120)));
+}
+
+// With one ID per batch some callers lose the race for it and must retry. The
+// race is not forced, but 100 rounds make it near certain.
+TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
+{
+    constexpr int ROUNDS = 100;
+    constexpr int NUM_THREADS = 4;
+    constexpr int IDS_IN_THREAD = 10;
+    for (int round = 0; round < ROUNDS; ++round) {
+        util::hz_thread_pool pool(1);
+        pool.close();
+        auto supplier = std::make_shared<sequential_batch_supplier>();
+        impl::auto_batcher batcher(
+          1, std::chrono::milliseconds(600000), pool, supply_from(supplier));
+
+        std::atomic<int> incomplete{ 0 };
+        std::mutex ids_mutex;
+        std::unordered_set<int64_t> ids;
+        boost::latch start(NUM_THREADS);
+        std::vector<std::thread> threads;
+        for (int i = 0; i < NUM_THREADS; ++i) {
+            threads.emplace_back([&]() {
+                start.count_down_and_wait();
+                for (int j = 0; j < IDS_IN_THREAD; ++j) {
+                    // Another thread may have fetched the batch
+                    auto id = batcher.new_id();
+                    if (id.wait_for(boost::chrono::seconds(120)) !=
+                        boost::future_status::ready) {
+                        ++incomplete;
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> guard(ids_mutex);
+                    ids.insert(id.get());
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+
+        ASSERT_EQ(0, incomplete.load()) << "round " << round;
+        ASSERT_EQ(static_cast<size_t>(NUM_THREADS) * IDS_IN_THREAD, ids.size())
+          << "round " << round;
+    }
+}
+
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
 {
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(10000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(10000), pool, supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     EXPECT_EQ(1, batcher.new_id().get());
@@ -2551,9 +3168,7 @@ TEST(AutoBatcherTest, when_notValid_then_fetchNew)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(100), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(100), pool, supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -2565,9 +3180,7 @@ TEST(AutoBatcherTest, validityZeroNeverExpires)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(0), pool, supply_from(supplier));
 
     int64_t prev = -1;
     for (int i = 0; i < 50; ++i) {
@@ -2586,9 +3199,7 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     util::hz_thread_pool pool(NUM_THREADS);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(600000), pool, supply_from(supplier));
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -2602,28 +3213,25 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     ASSERT_LE(supplier->calls(), NUM_THREADS * IDS_IN_THREAD / 3 + 1000);
 }
 
-// Regression test for the stack overflow reported in issue #1491. A waiter
-// that loses the race for the freshly fetched batch must retry without
-// nesting futures (unwrap-on-unwrap): otherwise the completion cascade
-// recurses once per lost round and overflows the executor thread's stack
-// (macOS gives secondary threads 512 KiB) after a few hundred lost rounds.
-//
-// A slow supplier makes every thread coalesce onto the in-flight fetch. When
-// it completes, the first three continuations win and their threads wake and
-// re-register on the next fetch while the remaining continuations are still
-// being run, i.e. ahead of them. The last loser therefore loses every round
-// until the other threads have used up their quota.
+// Regression test for issue #1491: with more waiting callers than IDs in a
+// batch, a caller had to wait for many batches, each of which nested one more
+// future, until the completion of the chain overflowed the stack. The callers
+// are served in the order of their calls now, and the next batch is fetched
+// from an empty stack.
 TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
 {
     constexpr int NUM_THREADS = 128;
     constexpr int IDS_IN_THREAD = 100;
     util::hz_thread_pool pool(4);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          return (*supplier)(s);
-      });
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               pool,
+                               [supplier](int32_t s, auto on_batch, auto) {
+                                   std::this_thread::sleep_for(
+                                     std::chrono::milliseconds(1));
+                                   on_batch((*supplier)(s).get());
+                               });
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -2631,6 +3239,200 @@ TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
     for (int64_t i = 0; i < static_cast<int64_t>(ids.size()); ++i) {
         ASSERT_TRUE(ids.count(i) > 0) << "Missing ID: " << i;
     }
+}
+
+/// Keeps the handlers of a fetch, so that a test decides when it completes
+struct pending_fetches
+{
+    std::vector<std::pair<impl::auto_batcher::batch_handler,
+                          impl::auto_batcher::exception_handler>>
+      handlers;
+
+    impl::auto_batcher::id_batch_supplier supplier()
+    {
+        return [this](int32_t, auto on_batch, auto on_exception) {
+            handlers.emplace_back(on_batch, on_exception);
+        };
+    }
+};
+
+TEST(AutoBatcherTest, waitingCallersAreServedInTheOrderOfTheirCalls)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+    ASSERT_EQ(1U, fetches.handlers.size());
+    ASSERT_FALSE(first.is_ready());
+
+    fetches.handlers[0].first(impl::id_batch(10, 1, 3));
+
+    ASSERT_EQ(10, first.get());
+    ASSERT_EQ(11, second.get());
+    ASSERT_EQ(12, batcher.new_id().get());
+    ASSERT_EQ(1U, fetches.handlers.size());
+}
+
+TEST(AutoBatcherTest, aFailedFetchReachesEveryWaitingCaller)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+
+    fetches.handlers[0].second(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    ASSERT_THROW(first.get(), std::runtime_error);
+    ASSERT_THROW(second.get(), std::runtime_error);
+
+    auto third = batcher.new_id();
+    ASSERT_EQ(2U, fetches.handlers.size());
+    fetches.handlers[1].first(impl::id_batch(20, 1, 3));
+    ASSERT_EQ(20, third.get());
+}
+
+TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+    auto runs_on =
+      batcher.new_id().then(boost::launch::sync, [](boost::future<int64_t> f) {
+          f.get();
+          return std::this_thread::get_id();
+      });
+
+    fetches.handlers[0].first(impl::id_batch(10, 1, 3));
+
+    ASSERT_NE(std::this_thread::get_id(), runs_on.get());
+}
+
+// The response of a batch request needs a thread of the user executor.
+TEST(AutoBatcherTest, fetch_should_leave_the_only_user_thread_to_the_response)
+{
+    util::hz_thread_pool pool(1);
+    boost::promise<impl::id_batch> response;
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               pool,
+                               supply_from_futures([&response](int32_t) {
+                                   return response.get_future();
+                               }));
+
+    auto id = batcher.new_id();
+    std::atomic<bool> responded{ false };
+    auto respond = [&response, &responded]() {
+        if (!responded.exchange(true)) {
+            response.set_value(impl::id_batch(5, 1, 3));
+        }
+    };
+    pool.submit(respond);
+    auto status = id.wait_for(boost::chrono::seconds(60));
+    // Releases the thread if it waits for the response
+    respond();
+    pool.close();
+
+    ASSERT_EQ(boost::future_status::ready, status);
+    ASSERT_EQ(5, id.get());
+}
+
+TEST(AutoBatcherTest, waiting_callers_should_share_a_fetch_and_its_failure)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<int> calls{ 0 };
+    boost::promise<impl::id_batch> failure;
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               pool,
+                               supply_from_futures([&](int32_t size) {
+                                   return ++calls == 1
+                                            ? failure.get_future()
+                                            : boost::make_ready_future(
+                                                impl::id_batch(5, 1, size));
+                               }));
+
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+    failure.set_exception(std::runtime_error("expected"));
+
+    ASSERT_EQ(boost::future_status::ready,
+              first.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              second.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(first.get(), std::runtime_error);
+    ASSERT_THROW(second.get(), std::runtime_error);
+    ASSERT_EQ(1, calls);
+
+    auto third = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              third.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(5, third.get());
+    ASSERT_EQ(2, calls);
+}
+
+TEST(AutoBatcherTest, new_id_should_fail_after_the_executor_was_closed)
+{
+    util::hz_thread_pool pool(1);
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      pool,
+      supply_from_futures([](int32_t) {
+          return boost::make_exceptional_future<impl::id_batch>(
+            std::runtime_error("expected"));
+      }));
+    pool.close();
+    auto id = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(id.get(), std::runtime_error);
+}
+
+TEST(AutoBatcherTest, supplier_that_throws_should_fail_the_id)
+{
+    util::hz_thread_pool pool(1);
+    int calls = 0;
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      pool,
+      supply_from_futures(
+        [&calls](int32_t size) -> boost::future<impl::id_batch> {
+            if (++calls == 1) {
+                throw std::runtime_error("expected");
+            }
+            return boost::make_ready_future(impl::id_batch(5, 1, size));
+        }));
+    boost::future<int64_t> failed;
+    ASSERT_NO_THROW(failed = batcher.new_id());
+    ASSERT_THROW(failed.get(), std::runtime_error);
+    ASSERT_EQ(5, batcher.new_id().get());
+}
+
+TEST(AutoBatcherTest, batch_without_ids_should_be_fetched_again)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<int> calls{ 0 };
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      pool,
+      supply_from_futures([&calls](int32_t size) {
+          return boost::make_ready_future(
+            impl::id_batch(5, 1, ++calls < 3 ? 0 : size));
+      }));
+    auto id = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(5, id.get());
+    ASSERT_EQ(3, calls);
 }
 
 TEST(FlakeIdBatchTest, getters)
@@ -3369,6 +4171,27 @@ TEST_F(ClientTxnTest, testTxnRollbackOnServerCrash)
     ASSERT_EQ(0, q->size().get());
 }
 
+TEST_F(ClientTxnTest, an_operation_fails_when_the_connection_is_lost)
+{
+    auto connections = [this]() {
+        return spi::ClientContext(*client_)
+          .get_connection_manager()
+          .get_active_connections()
+          .size();
+    };
+    ASSERT_EQ_EVENTUALLY(2U, connections());
+    auto context = client_->new_transaction_context();
+    context.begin_transaction().get();
+    auto queue = context.get_queue(random_string());
+
+    server_->shutdown();
+    ASSERT_EQ_EVENTUALLY(1U, connections());
+
+    // Not sent to the other member, which would not know the transaction
+    ASSERT_THROW(queue->offer(1).get(), exception::io);
+    ASSERT_THROW(queue->destroy().get(), exception::io);
+}
+
 TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
 {
     client_config clientConfig = get_config();
@@ -3397,6 +4220,25 @@ TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
       new hazelcast_client{ new_client(std::move(clientConfig)).get() });
 
     ASSERT_OPEN_EVENTUALLY(init_latch);
+}
+
+TEST_F(ClientTxnTest, a_function_replaces_the_default_load_balancer)
+{
+    client_config clientConfig = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    clientConfig.get_load_balancer().next([calls](cluster& c) {
+        ++*calls;
+        return boost::make_optional(c.get_members().at(0));
+    });
+    auto client = new_client(std::move(clientConfig)).get();
+    auto map = client.get_map(get_test_name()).get();
+
+    auto before = calls->load();
+    // A request which any member may answer
+    ASSERT_EQ(0, map->size().get());
+
+    ASSERT_LT(before, calls->load());
+    client.shutdown().get();
 }
 
 TEST_F(ClientTxnTest, testTxnInitAndNextMethodRValue)
@@ -3437,6 +4279,110 @@ namespace client {
 class hazelcast_client;
 
 namespace test {
+/**
+ * With more than one member, only the one on which a transaction was started
+ * knows it.
+ */
+class ClientTxnOnTwoMembersTest : public ClientTest
+{
+protected:
+    ClientTxnOnTwoMembersTest()
+      : first_(default_server_factory())
+      , second_(default_server_factory())
+      , client_(get_new_client())
+    {
+    }
+
+    void SetUp() override
+    {
+        ASSERT_EQ_EVENTUALLY(2U,
+                             spi::ClientContext(client_)
+                               .get_connection_manager()
+                               .get_active_connections()
+                               .size());
+    }
+
+    ~ClientTxnOnTwoMembersTest() override { client_.shutdown().get(); }
+
+    HazelcastServer first_;
+    HazelcastServer second_;
+    hazelcast_client client_;
+};
+
+TEST_F(ClientTxnOnTwoMembersTest, every_structure_takes_part_in_a_transaction)
+{
+    const int transactions = 4;
+    for (int i = 0; i < transactions; ++i) {
+        auto context = client_.new_transaction_context();
+        context.begin_transaction().get();
+
+        auto map = context.get_map("txn-map");
+        ASSERT_FALSE((map->get<int, int>(i).get().has_value()));
+        ASSERT_FALSE((map->put<int, int>(i, i).get().has_value()));
+        ASSERT_EQ(i, (map->get<int, int>(i).get().value()));
+        ASSERT_EQ(static_cast<size_t>(i + 1), map->key_set<int>().get().size());
+
+        auto multi_map = context.get_multi_map("txn-multi-map");
+        ASSERT_TRUE((multi_map->put<int, int>(i, i).get()));
+        ASSERT_EQ((std::vector<int>{ i }), (multi_map->get<int, int>(i).get()));
+
+        ASSERT_TRUE(context.get_set("txn-set")->add(i).get());
+        ASSERT_TRUE(context.get_list("txn-list")->add(i).get());
+
+        ASSERT_TRUE(context.get_queue("txn-queue")->offer(i).get());
+        auto polled_queue = context.get_queue("txn-polled-queue");
+        ASSERT_TRUE(polled_queue->offer(i).get());
+        ASSERT_EQ(i, polled_queue->poll<int>().get().value());
+
+        context.commit_transaction().get();
+    }
+
+    auto map = client_.get_map("txn-map").get();
+    auto multi_map = client_.get_multi_map("txn-multi-map").get();
+    auto set = client_.get_set("txn-set").get();
+    auto list = client_.get_list("txn-list").get();
+    auto queue = client_.get_queue("txn-queue").get();
+    for (int i = 0; i < transactions; ++i) {
+        ASSERT_EQ(i, (map->get<int, int>(i).get().value()));
+        ASSERT_EQ((std::vector<int>{ i }), (multi_map->get<int, int>(i).get()));
+        ASSERT_TRUE(set->contains(i).get());
+        ASSERT_EQ(i, list->get<int>(i).get().value());
+        ASSERT_EQ(i, queue->poll<int>().get().value());
+    }
+    ASSERT_TRUE(queue->is_empty().get());
+}
+
+// These two do not decode a response, so they have a way of their own
+TEST_F(ClientTxnOnTwoMembersTest, map_set_and_delete_entry_take_part)
+{
+    auto map = client_.get_map("txn-map").get();
+    map->put<int, int>(0, 0).get();
+    map->put<int, int>(1, 1).get();
+
+    for (int i = 0; i < 2; ++i) {
+        auto context = client_.new_transaction_context();
+        context.begin_transaction().get();
+        auto txn_map = context.get_map("txn-map");
+        txn_map->set<int, int>(i + 10, i).get();
+        txn_map->delete_entry<int>(i).get();
+        context.commit_transaction().get();
+
+        ASSERT_EQ(i, (map->get<int, int>(i + 10).get().value()));
+        ASSERT_FALSE((map->contains_key<int>(i).get()));
+    }
+}
+
+TEST_F(ClientTxnOnTwoMembersTest, a_rollback_undoes_the_changes)
+{
+    auto context = client_.new_transaction_context();
+    context.begin_transaction().get();
+    context.get_map("txn-map")->put<int, int>(1, 1).get();
+
+    context.rollback_transaction().get();
+
+    ASSERT_EQ(0, client_.get_map("txn-map").get()->size().get());
+}
+
 class ClientTxnListTest : public ClientTest
 {
 public:
@@ -3812,6 +4758,82 @@ TEST_F(DataInputTest, testReadByteArray)
     auto readBytes = dataInput.read<std::vector<byte>>();
     ASSERT_TRUE(readBytes.has_value());
     ASSERT_EQ(actualDataBytes, *readBytes);
+}
+
+TEST_F(DataInputTest, read_byte_array_advances_the_position)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x12, 0x34, 0x56 };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_EQ((std::vector<byte>{ 0x12, 0x34 }),
+              input.read<std::vector<byte>>().value());
+    ASSERT_EQ(0x56, input.read<byte>());
+}
+
+TEST_F(DataInputTest, read_signed_byte_array)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x7F, 0xFF };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_EQ((std::vector<int8_t>{ 127, -1 }),
+              input.read<std::vector<int8_t>>().value());
+}
+
+TEST_F(DataInputTest, read_byte_array_longer_than_the_buffer_fails)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x03, 0x12, 0x34 };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_THROW(input.read<std::vector<byte>>(), exception::io);
+}
+
+TEST(concurrency_detection_test, is_not_detected_before_any_detection)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(100));
+    ASSERT_FALSE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, is_detected_within_the_window)
+{
+    hazelcast::util::concurrency_detection detection(std::chrono::seconds(60));
+    detection.on_detected();
+    ASSERT_TRUE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, is_not_detected_after_the_window)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(1));
+    detection.on_detected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_FALSE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, a_new_detection_extends_the_window)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(200));
+    detection.on_detected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    detection.on_detected();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    ASSERT_TRUE(detection.is_detected());
+}
+
+TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)
+{
+    ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(13, 5));
+    ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(-13, 5));
+    ASSERT_EQ(0, hazelcast::util::HashUtil::hash_to_index(INT_MIN, 5));
+}
+
+TEST(HashUtilTest, hash_to_index_rejects_a_length_which_is_not_positive)
+{
+    ASSERT_THROW(hazelcast::util::HashUtil::hash_to_index(13, 0),
+                 exception::illegal_argument);
+    ASSERT_THROW(hazelcast::util::HashUtil::hash_to_index(13, -1),
+                 exception::illegal_argument);
 }
 
 TEST_F(DataInputTest, testReadBooleanArray)

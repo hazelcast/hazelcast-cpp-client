@@ -105,16 +105,10 @@ protected:
                                 }
     */
 
-    std::shared_ptr<V> record_to_value(
-      const record::NearCacheDataRecord* record) override
+    const std::shared_ptr<V>* null_value() override
     {
-        const std::shared_ptr<serialization::pimpl::data> value =
-          record->get_value();
-        if (value.get() == NULL) {
-            ANCRS::near_cache_stats_->increment_misses();
-            return std::static_pointer_cast<V>(NearCache<K, V>::NULL_OBJECT);
-        }
-        return ANCRS::data_to_value(value, (V*)NULL);
+        ANCRS::near_cache_stats_->increment_misses();
+        return ANCRS::null_value();
     }
 
     void put_to_record(std::shared_ptr<record::NearCacheDataRecord>& record,

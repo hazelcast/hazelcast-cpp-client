@@ -36,15 +36,30 @@ namespace pimpl {
 class HAZELCAST_API data_output
 {
 public:
-    static constexpr const size_t DEFAULT_SIZE = 4 * 1024;
+    static constexpr const size_t DEFAULT_SIZE = 256;
 
-    data_output(boost::endian::order byte_order, bool dont_write = false);
+    /**
+     * @param initial_capacity the bytes to reserve; more are taken as needed
+     * @param room_ahead whether room is made for more than the write that
+     * needs it. Only for an output which nobody reads before it is complete:
+     * any other one has the written bytes and no others in its buffer after
+     * every write.
+     */
+    data_output(boost::endian::order byte_order,
+                bool dont_write = false,
+                size_t initial_capacity = DEFAULT_SIZE,
+                bool room_ahead = false);
 
     /**
      *
      * @return reference to the internal byte buffer.
      */
-    inline const std::vector<byte>& to_byte_array() const;
+    inline const std::vector<byte>& to_byte_array() const&;
+
+    /**
+     * Moves the internal byte buffer out.
+     */
+    inline std::vector<byte> to_byte_array() &&;
 
     /**
      *
@@ -145,9 +160,127 @@ public:
     void write(int32_t value, boost::endian::order byte_order);
 
 protected:
+    template<typename T>
+    void write_elements(const std::vector<T>& values)
+    {
+        for (typename std::vector<T>::const_reference item : values) {
+            write<T>(item);
+        }
+    }
+
+    void write_elements(const std::vector<int16_t>& values)
+    {
+        write_numbers(values);
+    }
+
+    void write_elements(const std::vector<int32_t>& values)
+    {
+        write_numbers(values);
+    }
+
+    void write_elements(const std::vector<int64_t>& values)
+    {
+        write_numbers(values);
+    }
+
+    void write_elements(const std::vector<float>& values)
+    {
+        write_numbers(values);
+    }
+
+    void write_elements(const std::vector<double>& values)
+    {
+        write_numbers(values);
+    }
+
+    template<typename T>
+    void write_numbers(const std::vector<T>& values)
+    {
+        const size_t number_of_bytes = values.size() * sizeof(T);
+        if (number_of_bytes > room_) {
+            make_room(number_of_bytes);
+        }
+        byte* to = output_stream_.data() + position();
+        // Read once: as far as the compiler knows, the bytes written below
+        // could be those of byte_order_
+        const bool reverse = byte_order_ != boost::endian::order::native;
+        for (T value : values) {
+            if (reverse) {
+                boost::endian::endian_reverse_inplace(value);
+            }
+            std::memcpy(to, &value, sizeof(T));
+            to += sizeof(T);
+        }
+        room_ -= number_of_bytes;
+    }
+
+    void write_elements(const std::vector<byte>& values)
+    {
+        append_bytes(values);
+    }
+
+    void write_elements(const std::vector<int8_t>& values)
+    {
+        append(reinterpret_cast<const byte*>(values.data()), values.size());
+    }
+
+    /**
+     * For a number, which is in the byte order of the output already: one
+     * comparison and one store. The vector cannot do that: it takes a byte
+     * with a comparison and a store, and a range through a call that costs
+     * more than the few bytes of a number do.
+     */
+    template<typename T>
+    void append_few(T value)
+    {
+        if (sizeof(T) > room_) {
+            append_few_past_room(reinterpret_cast<const byte*>(&value),
+                                 sizeof(T));
+            return;
+        }
+        std::memcpy(output_stream_.data() + position(), &value, sizeof(T));
+        room_ -= sizeof(T);
+    }
+
+    void append_few_past_room(const byte* bytes, size_t number_of_bytes);
+
+    void append(const byte* bytes, size_t number_of_bytes)
+    {
+        if (number_of_bytes > room_) {
+            // Not through the room: it would be filled with zeros first
+            drop_room();
+            output_stream_.insert(
+              output_stream_.end(), bytes, bytes + number_of_bytes);
+        } else if (number_of_bytes) {
+            std::memcpy(
+              output_stream_.data() + position(), bytes, number_of_bytes);
+            room_ -= number_of_bytes;
+        }
+    }
+
+    /**
+     * Makes room_ at least the given number of bytes.
+     */
+    void make_room(size_t number_of_bytes);
+
+    void drop_room()
+    {
+        if (room_) {
+            output_stream_.erase(output_stream_.end() - room_,
+                                 output_stream_.end());
+            room_ = 0;
+        }
+    }
+
     boost::endian::order byte_order_;
     bool is_no_write_;
+    bool room_ahead_;
     std::vector<byte> output_stream_;
+    /**
+     * The bytes at the end of output_stream_ which are not written yet. They
+     * are zero, and the position is before them.
+     */
+    size_t room_{ 0 };
 
     void check_available(size_t index, int requested_length);
     void write_boolean_bit_at(size_t index, size_t offset_in_bits, bool value);
@@ -205,27 +338,39 @@ protected:
 };
 
 const std::vector<byte>&
-data_output::to_byte_array() const
+data_output::to_byte_array() const&
 {
+    // Changes an output with room ahead only, which is not a shared one
+    const_cast<data_output*>(this)->drop_room();
     return output_stream_;
+}
+
+std::vector<byte>
+data_output::to_byte_array() &&
+{
+    drop_room();
+    return std::move(output_stream_);
 }
 
 void
 data_output::append_bytes(const std::vector<byte>& bytes)
 {
-    output_stream_.insert(output_stream_.end(), bytes.begin(), bytes.end());
+    append(bytes.data(), bytes.size());
 }
 
 void
 data_output::write_zero_bytes(size_t number_of_bytes)
 {
-    output_stream_.insert(output_stream_.end(), number_of_bytes, 0);
+    if (number_of_bytes > room_) {
+        make_room(number_of_bytes);
+    }
+    room_ -= number_of_bytes;
 }
 
 size_t
 data_output::position() const
 {
-    return output_stream_.size();
+    return output_stream_.size() - room_;
 }
 
 void
@@ -234,50 +379,138 @@ data_output::position(size_t new_pos)
     if (is_no_write_) {
         return;
     }
-    if (output_stream_.size() < new_pos) {
-        output_stream_.resize(new_pos, 0);
+    if (position() < new_pos) {
+        write_zero_bytes(new_pos - position());
     }
 }
 
 template<>
-HAZELCAST_API void
-data_output::write(byte value);
+inline void
+data_output::write(byte i)
+{
+    if (is_no_write_) {
+        return;
+    }
+    append_few(i);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(char value);
+inline void
+data_output::write(int16_t value)
+{
+    if (is_no_write_) {
+        return;
+    }
+    if (byte_order_ == boost::endian::order::big) {
+        boost::endian::native_to_big_inplace(value);
+    } else {
+        boost::endian::native_to_little_inplace(value);
+    }
+    append_few(value);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(char16_t value);
+inline void
+data_output::write(char i)
+{
+    // C++ `char` is one byte only, `char16_t` is two bytes
+    write<int16_t>(i);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(bool value);
+inline void
+data_output::write(char16_t i)
+{
+    write<int16_t>(i);
+}
+
+inline void
+data_output::write(int32_t value, boost::endian::order byte_order)
+{
+    if (is_no_write_) {
+        return;
+    }
+    if (byte_order == boost::endian::order::big) {
+        boost::endian::native_to_big_inplace(value);
+    } else {
+        boost::endian::native_to_little_inplace(value);
+    }
+    append_few(value);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(int8_t value);
+inline void
+data_output::write(int32_t value)
+{
+    write(value, byte_order_);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(int16_t value);
+inline void
+data_output::write(int64_t value)
+{
+    if (is_no_write_) {
+        return;
+    }
+    if (byte_order_ == boost::endian::order::big) {
+        boost::endian::native_to_big_inplace(value);
+    } else {
+        boost::endian::native_to_little_inplace(value);
+    }
+    append_few(value);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(int32_t value);
+inline void
+data_output::write(float x)
+{
+    if (is_no_write_) {
+        return;
+    }
+    union
+    {
+        float f;
+        int32_t i;
+    } u;
+    u.f = x;
+    write<int32_t>(u.i);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(int64_t value);
+inline void
+data_output::write(double v)
+{
+    if (is_no_write_) {
+        return;
+    }
+    union
+    {
+        double d;
+        int64_t l;
+    } u;
+    u.d = v;
+    write<int64_t>(u.l);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(float value);
+inline void
+data_output::write(bool value)
+{
+    if (is_no_write_) {
+        return;
+    }
+    write<byte>(value);
+}
 
 template<>
-HAZELCAST_API void
-data_output::write(double value);
+inline void
+data_output::write(int8_t value)
+{
+    if (is_no_write_) {
+        return;
+    }
+    write<byte>(value);
+}
 
 template<>
 HAZELCAST_API void
@@ -339,11 +572,7 @@ data_output::write(const T& value)
     }
     int32_t len = (int32_t)value.size();
     write<int32_t>(len);
-    if (len > 0) {
-        for (typename T::const_reference item : value) {
-            write<typename T::value_type>(item);
-        }
-    }
+    write_elements(value);
 }
 
 template<typename T>

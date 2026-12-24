@@ -17,10 +17,12 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/strand.hpp>
 
 #include "hazelcast/client/connection/ConnectionListener.h"
+#include "hazelcast/client/spi/impl/listener/arrived_event.h"
 #include "hazelcast/util/SynchronizedMap.h"
 #include "hazelcast/logger.h"
 
@@ -69,9 +71,14 @@ public:
 
     boost::future<bool> deregister_listener(boost::uuids::uuid registration_id);
 
-    void handle_client_message(
-      std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
-      const std::shared_ptr<protocol::ClientMessage>& event_message);
+    /**
+     * Hands the events of one read of a connection to the event threads. The
+     * ones which are handled one after the other go together: that takes one
+     * task and wakes one thread, however many they are.
+     *
+     * @param events in the order of their arrival; empty afterwards
+     */
+    void handle_events(std::vector<arrived_event>& events);
 
     void connection_added(
       const std::shared_ptr<connection::Connection> connection) override;
@@ -98,9 +105,11 @@ private:
           registrations;
     };
 
-    void process_event_message(
-      std::shared_ptr<EventHandler<protocol::ClientMessage>> handler,
-      const std::shared_ptr<protocol::ClientMessage> response);
+    void process_event(const arrived_event& event);
+
+    template<typename Executor>
+    void post_events(const Executor& executor,
+                     std::vector<arrived_event>&& events);
 
     void remove_event_handler(
       int64_t call_id,

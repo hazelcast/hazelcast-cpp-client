@@ -41,55 +41,53 @@ proxy_session_manager::proxy_session_manager(
 int64_t
 proxy_session_manager::acquire_session(const raft_group_id& group_id)
 {
-    return get_or_create_session(group_id).acquire(1);
+    return acquire_session(group_id, 1);
 }
 
 int64_t
 proxy_session_manager::acquire_session(const raft_group_id& group_id,
                                        int32_t count)
 {
-    return get_or_create_session(group_id).acquire(count);
+    auto session_id = try_acquire_session(group_id, count);
+    if (session_id != NO_SESSION_ID) {
+        return session_id;
+    }
+
+    // lock_ is not held during the request: the thread which delivers its
+    // response may need lock_ for another response first
+    boost::lock_guard<boost::mutex> creation(creation_mutex_);
+    session_id = try_acquire_session(group_id, count);
+    if (session_id != NO_SESSION_ID) {
+        return session_id;
+    }
+    auto response = request_new_session(group_id);
+    {
+        boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+        session_state state{ response.id, response.ttl_millis };
+        auto result = sessions_.emplace(group_id, state);
+        if (!result.second) {
+            result.first->second = state;
+        }
+        session_id = result.first->second.acquire(count);
+    }
+    schedule_heartbeat_task(response.heartbeat_millis);
+    return session_id;
 }
 
-proxy_session_manager::session_state&
-proxy_session_manager::get_or_create_session(const raft_group_id& group_id)
+int64_t
+proxy_session_manager::try_acquire_session(const raft_group_id& group_id,
+                                           int32_t count)
 {
-    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
-
+    boost::shared_lock<boost::shared_mutex> read_lock(lock_);
     if (!running_) {
         BOOST_THROW_EXCEPTION(client::exception::hazelcast_instance_not_active(
-          "proxy_session_manager::get_or_create_session",
+          "proxy_session_manager::acquire_session",
           "Session manager is already shut down!"));
     }
-
     auto session = sessions_.find(group_id);
-    if (session == sessions_.end() || !session->second.is_valid()) {
-        // upgrade to write lock
-        boost::upgrade_to_unique_lock<boost::shared_mutex> write_lock(
-          read_lock);
-        session = sessions_.find(group_id);
-        if (session == sessions_.end() || !session->second.is_valid()) {
-            session = create_new_session(group_id);
-        }
-    }
-    return session->second;
-}
-
-std::unordered_map<raft_group_id,
-                   proxy_session_manager::session_state>::iterator
-proxy_session_manager::create_new_session(const raft_group_id& group_id)
-{
-    // the lock_ is already acquired as write lock
-    auto response = request_new_session(group_id);
-    session_state state{ response.id, response.ttl_millis };
-
-    auto result = sessions_.emplace(group_id, state);
-
-    if (!result.second)
-        result.first->second = state;
-
-    schedule_heartbeat_task(response.heartbeat_millis);
-    return result.first;
+    return session != sessions_.end() && session->second.is_valid()
+             ? session->second.acquire(count)
+             : NO_SESSION_ID;
 }
 
 proxy_session_manager::session_response
@@ -122,7 +120,7 @@ proxy_session_manager::schedule_heartbeat_task(int64_t hearbeat_millis)
                 prev_heartbeats->clear();
                 std::vector<std::tuple<raft_group_id, int64_t, bool>> sessions;
                 {
-                    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
+                    boost::shared_lock<boost::shared_mutex> read_lock(lock_);
                     for (const auto& s : sessions_) {
                         sessions.emplace_back(
                           s.first, s.second.id, s.second.is_in_use());
@@ -171,17 +169,13 @@ proxy_session_manager::heartbeat(const raft_group_id& group_id,
 
 void
 proxy_session_manager::invalidate_session(const raft_group_id& group_id,
-                                          int64_t /* session_id */)
+                                          int64_t session_id)
 {
-    {
-        boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
-        auto session = sessions_.find(group_id);
-        if (session != sessions_.end()) {
-            // upgrade to write lock
-            boost::upgrade_to_unique_lock<boost::shared_mutex> write_lock(
-              read_lock);
-            sessions_.erase(session);
-        }
+    boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+    auto session = sessions_.find(group_id);
+    // Another call may have replaced the closed session already
+    if (session != sessions_.end() && session->second.id == session_id) {
+        sessions_.erase(session);
     }
 }
 
@@ -197,7 +191,7 @@ proxy_session_manager::release_session(const raft_group_id& group_id,
                                        int64_t session_id,
                                        int32_t count)
 {
-    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
+    boost::shared_lock<boost::shared_mutex> read_lock(lock_);
     auto session = sessions_.find(group_id);
     if (session != sessions_.end() && session->second.id == session_id) {
         session->second.release(count);
@@ -207,7 +201,7 @@ proxy_session_manager::release_session(const raft_group_id& group_id,
 int64_t
 proxy_session_manager::get_session(const raft_group_id& group_id)
 {
-    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
+    boost::shared_lock<boost::shared_mutex> read_lock(lock_);
     auto session = sessions_.find(group_id);
     return session == sessions_.end() ? NO_SESSION_ID : session->second.id;
 }
@@ -216,36 +210,37 @@ int64_t
 proxy_session_manager::get_or_create_unique_thread_id(
   const raft_group_id& group_id)
 {
-    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
     auto key = std::make_pair(group_id, util::get_current_thread_id());
-    auto global_thread_id_it = thread_ids_.find(key);
-    if (global_thread_id_it != thread_ids_.end()) {
-        return global_thread_id_it->second;
+    {
+        boost::shared_lock<boost::shared_mutex> read_lock(lock_);
+        auto global_thread_id_it = thread_ids_.find(key);
+        if (global_thread_id_it != thread_ids_.end()) {
+            return global_thread_id_it->second;
+        }
     }
 
     auto global_thread_id = generate_thread_id(group_id);
 
-    // upgrade to write lock
-    boost::upgrade_to_unique_lock<boost::shared_mutex> write_lock(read_lock);
-    global_thread_id_it = thread_ids_.find(key);
-    if (global_thread_id_it != thread_ids_.end()) {
-        return global_thread_id_it->second;
-    }
-
-    thread_ids_.emplace(std::move(key), global_thread_id);
-    return global_thread_id;
+    boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+    return thread_ids_.emplace(std::move(key), global_thread_id).first->second;
 }
 
 void
 proxy_session_manager::shutdown()
 {
-    boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+    boost::lock_guard<boost::mutex> creation(creation_mutex_);
+    std::unordered_map<raft_group_id, session_state> sessions;
+    {
+        boost::unique_lock<boost::shared_mutex> write_lock(lock_);
+        running_ = false;
+        sessions.swap(sessions_);
+    }
     if (scheduled_heartbeat_ && heartbeat_timer_) {
         client_.get_client_execution_service().cancel(heartbeat_timer_);
     }
 
     std::vector<boost::future<client::protocol::ClientMessage>> invocations;
-    for (const auto& s : sessions_) {
+    for (const auto& s : sessions) {
         invocations.emplace_back(close_session(s.first, s.second.id));
     }
 
@@ -253,9 +248,6 @@ proxy_session_manager::shutdown()
       boost::when_all(invocations.begin(), invocations.end());
 
     waiting_future.wait_for(boost::chrono::seconds(SHUTDOWN_TIMEOUT_SECONDS));
-
-    sessions_.clear();
-    running_ = false;
 }
 
 boost::future<client::protocol::ClientMessage>
@@ -273,7 +265,7 @@ int64_t
 proxy_session_manager::get_session_acquire_count(const raft_group_id& group_id,
                                                  int64_t session_id)
 {
-    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
+    boost::shared_lock<boost::shared_mutex> read_lock(lock_);
     auto session = sessions_.find(group_id);
     return session != sessions_.end() && session->second.id == session_id
              ? session->second.acquire_count.load()

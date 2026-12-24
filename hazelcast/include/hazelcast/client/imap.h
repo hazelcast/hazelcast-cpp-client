@@ -25,14 +25,17 @@
 
 #include <boost/container/vector.hpp>
 
+#include "hazelcast/client/connection/write_group.h"
 #include "hazelcast/client/monitor/local_map_stats.h"
 #include "hazelcast/client/monitor/impl/NearCacheStatsImpl.h"
 #include "hazelcast/client/monitor/impl/LocalMapStatsImpl.h"
 #include "hazelcast/client/proxy/IMapImpl.h"
 #include "hazelcast/client/impl/EntryEventHandler.h"
 #include "hazelcast/client/entry_listener.h"
+#include "hazelcast/client/serialization/pimpl/lookup_key.h"
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/util/exception_util.h"
+#include "hazelcast/util/read_section.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
 #include "hazelcast/client/spi/ClientContext.h"
 
@@ -97,7 +100,21 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        return to_object<V>(get_internal(to_data(key)));
+        if (is_near_cached()) {
+            return get_through_near_cache<K, V>(
+              key,
+              [this](const serialization::pimpl::lookup_key& k) {
+                  return find_near_cached(k);
+              },
+              [this](const serialization::pimpl::data& key_data) {
+                  return invoke_and_fill_near_cache<V>(
+                    start_near_cache_fill(key_data),
+                    get_request(key_data),
+                    key_data);
+              });
+        }
+        auto key_data = to_data(key);
+        return invoke_and_get_object<V>(get_request(key_data), key_data);
     }
 
     /**
@@ -130,7 +147,10 @@ public:
                                           const V& value,
                                           std::chrono::milliseconds ttl)
     {
-        return to_object<R>(put_internal(to_data(key), to_data(value), ttl));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        return invoke_change<R>(put_request(key_data, value_data, ttl),
+                                key_data);
     }
 
     /**
@@ -142,7 +162,8 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> remove(const K& key)
     {
-        return to_object<V>(remove_internal(to_data(key)));
+        auto key_data = to_data(key);
+        return invoke_change<V>(remove_request(key_data), key_data);
     }
 
     /**
@@ -172,7 +193,7 @@ public:
     template<typename P>
     boost::future<void> remove_all(const P& predicate)
     {
-        return to_void_future(remove_all_internal(to_data<P>(predicate)));
+        return remove_all_internal(to_data<P>(predicate));
     }
 
     /**
@@ -183,7 +204,7 @@ public:
     template<typename K>
     boost::future<void> delete_entry(const K& key)
     {
-        return to_void_future(delete_internal(to_data(key)));
+        return delete_internal(to_data(key));
     }
 
     /**
@@ -237,8 +258,7 @@ public:
                                       const V& value,
                                       std::chrono::milliseconds ttl)
     {
-        return to_void_future(
-          try_put_transient_internal(to_data(key), to_data(value), ttl));
+        return try_put_transient_internal(to_data(key), to_data(value), ttl);
     }
 
     /**
@@ -272,8 +292,10 @@ public:
     boost::future<boost::optional<V>>
     put_if_absent(const K& key, const V& value, std::chrono::milliseconds ttl)
     {
-        return to_object<R>(
-          put_if_absent_internal(to_data(key), to_data(value), ttl));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        return invoke_change<R>(
+          put_if_absent_request(key_data, value_data, ttl), key_data);
     }
 
     /**
@@ -302,7 +324,10 @@ public:
     template<typename K, typename V, typename R = V>
     boost::future<boost::optional<R>> replace(const K& key, const V& value)
     {
-        return to_object<R>(replace_internal(to_data(key), to_data(value)));
+        auto key_data = to_data(key);
+        auto value_data = to_data(value);
+        return invoke_change<R>(replace_request(key_data, value_data),
+                                key_data);
     }
 
     /**
@@ -629,8 +654,9 @@ public:
     boost::future<boost::optional<entry_view<K, V>>> get_entry_view(
       const K& key)
     {
-        auto f = proxy::IMapImpl::get_entry_view_data(to_data(key));
-        return to_object_entry_view<K, V>(std::move(f));
+        auto key_data = to_data(key);
+        return invoke_and_get_entry_view<K, V>(get_entry_view_request(key_data),
+                                               key_data);
     }
 
     /**
@@ -663,23 +689,82 @@ public:
             return boost::make_ready_future(std::unordered_map<K, V>());
         }
 
+        const bool has_near_cache = is_near_cached();
+        std::unordered_map<K, V> near_cached;
         std::unordered_map<int, std::vector<serialization::pimpl::data>>
           partition_to_key_data;
         // group the request per server
         for (auto& key : keys) {
+            if (has_near_cache) {
+                try {
+                    auto value = find_in_near_cache<V>(
+                      key, [this](const serialization::pimpl::lookup_key& k) {
+                          return find_near_cached(k);
+                      });
+                    if (value) {
+                        near_cached.emplace(
+                          copy_of_key(key, std::is_copy_constructible<K>()),
+                          std::move(*value));
+                        continue;
+                    }
+                } catch (...) {
+                    return boost::make_exceptional_future<
+                      std::unordered_map<K, V>>(boost::current_exception());
+                }
+            }
             auto key_data = to_data<K>(key);
 
             auto partitionId = get_partition_id(key_data);
             partition_to_key_data[partitionId].push_back(std::move(key_data));
         }
-
-        std::vector<boost::future<EntryVector>> futures;
-        futures.reserve(partition_to_key_data.size());
-        for (auto& entry : partition_to_key_data) {
-            futures.push_back(get_all_internal(entry.first, entry.second));
+        if (partition_to_key_data.empty()) {
+            return spi::impl::ready_future(std::move(near_cached));
         }
 
-        return to_object_map<K, V>(futures);
+        auto collector = boost::make_shared<spi::impl::response_collector>(
+          partition_to_key_data.size());
+        // The merger may run after the proxy is destroyed
+        auto& serialization_service = serialization_service_;
+        auto number_of_keys = keys.size();
+        auto merger = [&serialization_service,
+                       number_of_keys,
+                       near_cached = std::move(near_cached)](
+                        spi::impl::response_collector& responses) mutable {
+            auto result = std::move(near_cached);
+            result.reserve(number_of_keys);
+            responses.for_each_response([&](protocol::ClientMessage& response) {
+                response.for_each_entry([&](boost::span<const byte> key,
+                                            boost::span<const byte> value) {
+                    // it is guaranteed that all values are non-null
+                    result.emplace(
+                      std::move(serialization_service.template to_object<K>(key)
+                                  .value()),
+                      std::move(
+                        serialization_service.template to_object<V>(value)
+                          .value()));
+                });
+            });
+            return result;
+        };
+        auto future = spi::impl::future_of_collected<std::unordered_map<K, V>>(
+          collector,
+          std::move(merger),
+          invocation_anchors_->guard_of_this_thread());
+        std::size_t index = 0;
+        connection::write_group requests;
+        for (auto& entry : partition_to_key_data) {
+            auto result =
+              spi::impl::response_collector::part_result(collector, index++);
+            if (has_near_cache) {
+                result = boost::make_shared<
+                  map::impl::nearcache::near_cache_fill_result>(
+                  start_near_cache_fill(entry.second.front()),
+                  std::move(result));
+            }
+            proxy::IMapImpl::get_all_data(entry.first, entry.second, result);
+        }
+        requests.write();
+        return future;
     }
 
     /**
@@ -693,7 +778,7 @@ public:
     template<typename K>
     boost::future<std::vector<K>> key_set()
     {
-        return to_object_vector<K>(proxy::IMapImpl::key_set_data());
+        return invoke_and_get_object_vector<K>(key_set_request());
     }
 
     /**
@@ -714,8 +799,8 @@ public:
         !std::is_base_of<query::paging_predicate_marker, P>::value>::type>
     boost::future<std::vector<K>> key_set(const P& predicate)
     {
-        return to_object_vector<K>(
-          proxy::IMapImpl::key_set_data(to_data(predicate)));
+        return invoke_and_get_object_vector<K>(
+          key_set_request(to_data(predicate)));
     }
 
     /**
@@ -734,11 +819,10 @@ public:
       query::paging_predicate<K, V>& predicate)
     {
         predicate.set_iteration_type(query::iteration_type::KEY);
-        auto future = key_set_for_paging_predicate_data(
-          protocol::codec::holder::paging_predicate_holder::of(
-            predicate, serialization_service_));
-        return keys_to_object_vector_with_predicate(std::move(future),
-                                                    predicate);
+        return invoke_and_get_page<K>(
+          key_set_request(protocol::codec::holder::paging_predicate_holder::of(
+            predicate, serialization_service_)),
+          predicate);
     }
 
     /**
@@ -752,7 +836,7 @@ public:
     template<typename V>
     boost::future<std::vector<V>> values()
     {
-        return to_object_vector<V>(proxy::IMapImpl::values_data());
+        return invoke_and_get_object_vector<V>(values_request());
     }
 
     /**
@@ -771,8 +855,8 @@ public:
         !std::is_base_of<query::paging_predicate_marker, P>::value>::type>
     boost::future<std::vector<V>> values(const P& predicate)
     {
-        return to_object_vector<V>(
-          proxy::IMapImpl::values_data(to_data(predicate)));
+        return invoke_and_get_object_vector<V>(
+          values_request(to_data(predicate)));
     }
 
     /**
@@ -790,11 +874,10 @@ public:
       query::paging_predicate<K, V>& predicate)
     {
         predicate.set_iteration_type(query::iteration_type::VALUE);
-        auto future = values_for_paging_predicate_data(
-          protocol::codec::holder::paging_predicate_holder::of(
-            predicate, serialization_service_));
-        return values_to_object_vector_with_predicate(std::move(future),
-                                                      predicate);
+        return invoke_and_get_page<V>(
+          values_request(protocol::codec::holder::paging_predicate_holder::of(
+            predicate, serialization_service_)),
+          predicate);
     }
 
     /**
@@ -807,7 +890,7 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<std::pair<K, V>>> entry_set()
     {
-        return to_entry_object_vector<K, V>(proxy::IMapImpl::entry_set_data());
+        return invoke_and_get_entry_vector<K, V>(entry_set_request());
     }
 
     /**
@@ -828,8 +911,8 @@ public:
         !std::is_base_of<query::paging_predicate_marker, P>::value>::type>
     boost::future<std::vector<std::pair<K, V>>> entry_set(const P& predicate)
     {
-        return to_entry_object_vector<K, V>(
-          proxy::IMapImpl::entry_set_data(to_data(predicate)));
+        return invoke_and_get_entry_vector<K, V>(
+          entry_set_request(to_data(predicate)));
     }
 
     /**
@@ -847,11 +930,11 @@ public:
       query::paging_predicate<K, V>& predicate)
     {
         predicate.set_iteration_type(query::iteration_type::ENTRY);
-        auto future = entry_set_for_paging_predicate_data(
-          protocol::codec::holder::paging_predicate_holder::of(
-            predicate, serialization_service_));
-        return entry_set_to_object_vector_with_predicate<K, V>(
-          std::move(future), predicate);
+        return invoke_and_get_entry_page(
+          entry_set_request(
+            protocol::codec::holder::paging_predicate_holder::of(
+              predicate, serialization_service_)),
+          predicate);
     }
 
     /**
@@ -896,7 +979,7 @@ public:
      */
     boost::future<void> add_index(const config::index_config& config)
     {
-        return to_void_future(proxy::IMapImpl::add_index_data(config));
+        return proxy::IMapImpl::add_index_data(config);
     }
 
     /**
@@ -916,7 +999,11 @@ public:
 
     boost::future<void> clear()
     {
-        return to_void_future(proxy::IMapImpl::clear_data());
+        if (get_near_cache()) {
+            return to_void_future(proxy::IMapImpl::clear_data());
+        }
+        auto request = protocol::codec::map_clear_encode(get_name());
+        return invoke_and_get_future<void>(request);
     }
 
     /**
@@ -939,8 +1026,9 @@ public:
       const K& key,
       const EntryProcessor& entry_processor)
     {
-        return to_object<ResultType>(
-          execute_on_key_internal(to_data(key), to_data(entry_processor)));
+        auto key_data = to_data(key);
+        return invoke_change<ResultType>(
+          execute_on_key_request(key_data, to_data(entry_processor)), key_data);
     }
 
     /**
@@ -957,8 +1045,9 @@ public:
       const K& key,
       const EntryProcessor& entry_processor)
     {
-        return to_object<ResultType>(
-          submit_to_key_internal(to_data(key), to_data(entry_processor)));
+        auto key_data = to_data(key);
+        return invoke_change<ResultType>(
+          submit_to_key_request(key_data, to_data(entry_processor)), key_data);
     }
 
     /**
@@ -979,8 +1068,19 @@ public:
     execute_on_keys(const std::unordered_set<K>& keys,
                     const EntryProcessor& entry_processor)
     {
-        return to_object_map<K, ResultType>(
-          execute_on_keys_internal<K, EntryProcessor>(keys, entry_processor));
+        if (keys.empty()) {
+            return boost::make_ready_future(
+              std::unordered_map<K, boost::optional<ResultType>>());
+        }
+        std::vector<serialization::pimpl::data> keys_data;
+        keys_data.reserve(keys.size());
+        near_cache_write write(get_near_cache());
+        for (const auto& k : keys) {
+            keys_data.push_back(to_data<K>(k));
+            write.add(keys_data.back());
+        }
+        return invoke_and_get_object_map<K, ResultType>(
+          execute_on_keys_request(keys_data, to_data(entry_processor)), write);
     }
 
     /**
@@ -1000,8 +1100,8 @@ public:
     boost::future<std::unordered_map<K, boost::optional<ResultType>>>
     execute_on_entries(const EntryProcessor& entry_processor)
     {
-        return to_object_map<K, ResultType>(
-          proxy::IMapImpl::execute_on_entries_data(to_data(entry_processor)));
+        return invoke_on_entries<K, ResultType>(
+          execute_on_entries_request(to_data(entry_processor)));
     }
 
     /**
@@ -1027,9 +1127,8 @@ public:
     execute_on_entries(const EntryProcessor& entry_processor,
                        const P& predicate)
     {
-        return to_object_map<K, ResultType>(
-          proxy::IMapImpl::execute_on_entries_data(to_data(entry_processor),
-                                                   to_data(predicate)));
+        return invoke_on_entries<K, ResultType>(execute_on_entries_request(
+          to_data(entry_processor), to_data(predicate)));
     }
 
     /**
@@ -1053,20 +1152,39 @@ public:
               std::make_pair(key_data, to_data(entry.second)));
         }
 
-        std::vector<boost::future<protocol::ClientMessage>> resultFutures;
-        for (auto&& partitionEntry : entryMap) {
-            auto partitionId = partitionEntry.first;
-            resultFutures.push_back(
-              put_all_internal(partitionId, std::move(partitionEntry.second)));
+        if (entryMap.empty()) {
+            return boost::make_ready_future();
         }
-        return boost::when_all(resultFutures.begin(), resultFutures.end())
-          .then(boost::launch::sync,
-                [](boost::future<boost::csbl::vector<
-                     boost::future<protocol::ClientMessage>>> futures) {
-                    for (auto& f : futures.get()) {
-                        f.get();
-                    }
-                });
+
+        auto collector =
+          boost::make_shared<spi::impl::response_collector>(entryMap.size());
+        auto future = spi::impl::future_of_collected<void>(
+          collector, [](spi::impl::response_collector&) {}, nullptr);
+        std::size_t index = 0;
+        near_cache_write all(get_near_cache());
+        for (auto& partitionEntry : entryMap) {
+            for (auto& entry : partitionEntry.second) {
+                all.add(entry.first);
+            }
+        }
+        // Not before the requests are written: until then another thread can
+        // read an old value and put it into the near cache
+        all.invalidate_after([&]() {
+            connection::write_group requests;
+            for (auto& partitionEntry : entryMap) {
+                near_cache_write write(get_near_cache());
+                for (auto& entry : partitionEntry.second) {
+                    write.add(entry.first);
+                }
+                proxy::IMapImpl::put_all_data(
+                  partitionEntry.first,
+                  partitionEntry.second,
+                  write.before(spi::impl::response_collector::part_result(
+                    collector, index++)));
+            }
+            requests.write();
+        });
+        return future;
     }
 
     /**
@@ -1133,22 +1251,75 @@ protected:
 
     monitor::impl::LocalMapStatsImpl local_map_stats_;
 
-    virtual boost::future<boost::optional<serialization::pimpl::data>>
-    get_internal(const serialization::pimpl::data& key_data)
+    /**
+     * The caller must have a util::read_section and may use the result until
+     * that ends.
+     *
+     * @return null if the key is not in the near cache. The pointer which it
+     * refers to is null if the near cache knows that the map has no entry for
+     * the key.
+     */
+    virtual const std::shared_ptr<serialization::pimpl::data>* find_near_cached(
+      const serialization::pimpl::lookup_key& /* key */)
     {
-        return proxy::IMapImpl::get_data(key_data);
+        return nullptr;
+    }
+
+    /**
+     * @return true if the map has a near cache
+     */
+    virtual bool is_near_cached() const { return false; }
+
+    /// Called for a key that is not in the near cache, before it is requested
+    virtual near_cache_fill start_near_cache_fill(
+      const serialization::pimpl::data& /* key_data */)
+    {
+        return near_cache_fill();
+    }
+
+    /// For a request that changes the entry of the key and returns a value
+    template<typename R>
+    boost::future<boost::optional<R>> invoke_change(
+      protocol::ClientMessage request,
+      const serialization::pimpl::data& key_data)
+    {
+        return invoke_and_get_object<R>(
+          std::move(request),
+          near_cache_write(get_near_cache(), key_data),
+          key_data);
+    }
+
+    /// For an entry processor which may change any entry: the result does not
+    /// name all entries that it changed
+    template<typename K, typename R>
+    boost::future<std::unordered_map<K, boost::optional<R>>> invoke_on_entries(
+      protocol::ClientMessage request)
+    {
+        auto near_cache = get_near_cache();
+        if (!near_cache) {
+            return invoke_and_get_object_map<K, R>(std::move(request));
+        }
+        using result_type = std::unordered_map<K, boost::optional<R>>;
+        boost::future<result_type> call;
+        try {
+            call = invoke_and_get_object_map<K, R>(std::move(request));
+        } catch (...) {
+            near_cache->clear();
+            throw;
+        }
+        near_cache->clear();
+        // As in near_cache_write; the continuation runs on the user executor
+        return call.then(boost::launch::sync,
+                         [near_cache](boost::future<result_type> f) {
+                             near_cache->clear();
+                             return f.get();
+                         });
     }
 
     virtual boost::future<bool> contains_key_internal(
       const serialization::pimpl::data& key_data)
     {
         return proxy::IMapImpl::contains_key(key_data);
-    }
-
-    virtual boost::future<boost::optional<serialization::pimpl::data>>
-    remove_internal(const serialization::pimpl::data& key_data)
-    {
-        return proxy::IMapImpl::remove_data(key_data);
     }
 
     virtual boost::future<bool> remove_internal(
@@ -1158,13 +1329,13 @@ protected:
         return proxy::IMapImpl::remove(key_data, value_data);
     }
 
-    virtual boost::future<protocol::ClientMessage> remove_all_internal(
+    virtual boost::future<void> remove_all_internal(
       const serialization::pimpl::data& predicate_data)
     {
         return proxy::IMapImpl::remove_all(predicate_data);
     }
 
-    virtual boost::future<protocol::ClientMessage> delete_internal(
+    virtual boost::future<void> delete_internal(
       const serialization::pimpl::data& key_data)
     {
         return proxy::IMapImpl::delete_entry(key_data);
@@ -1185,28 +1356,12 @@ protected:
         return proxy::IMapImpl::try_put(key_data, value_data, timeout);
     }
 
-    virtual boost::future<boost::optional<serialization::pimpl::data>>
-    put_internal(const serialization::pimpl::data& key_data,
-                 const serialization::pimpl::data& value_data,
-                 std::chrono::milliseconds ttl)
-    {
-        return proxy::IMapImpl::put_data(key_data, value_data, ttl);
-    }
-
-    virtual boost::future<protocol::ClientMessage> try_put_transient_internal(
+    virtual boost::future<void> try_put_transient_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
       std::chrono::milliseconds ttl)
     {
         return proxy::IMapImpl::put_transient(key_data, value_data, ttl);
-    }
-
-    virtual boost::future<boost::optional<serialization::pimpl::data>>
-    put_if_absent_internal(const serialization::pimpl::data& key_data,
-                           const serialization::pimpl::data& value_data,
-                           std::chrono::milliseconds ttl)
-    {
-        return proxy::IMapImpl::put_if_absent_data(key_data, value_data, ttl);
     }
 
     virtual boost::future<bool> replace_if_same_internal(
@@ -1217,14 +1372,7 @@ protected:
         return proxy::IMapImpl::replace(key_data, value_data, new_value_data);
     }
 
-    virtual boost::future<boost::optional<serialization::pimpl::data>>
-    replace_internal(const serialization::pimpl::data& key_data,
-                     const serialization::pimpl::data& value_data)
-    {
-        return proxy::IMapImpl::replace_data(key_data, value_data);
-    }
-
-    virtual boost::future<protocol::ClientMessage> set_internal(
+    virtual boost::future<void> set_internal(
       const serialization::pimpl::data& key_data,
       const serialization::pimpl::data& value_data,
       std::chrono::milliseconds ttl)
@@ -1236,50 +1384,6 @@ protected:
       const serialization::pimpl::data& key_data)
     {
         return proxy::IMapImpl::evict(key_data);
-    }
-
-    virtual boost::future<EntryVector> get_all_internal(
-      int partition_id,
-      const std::vector<serialization::pimpl::data>& partition_keys)
-    {
-        return proxy::IMapImpl::get_all_data(partition_id, partition_keys);
-    }
-
-    virtual boost::future<boost::optional<serialization::pimpl::data>>
-    execute_on_key_internal(const serialization::pimpl::data& key_data,
-                            const serialization::pimpl::data& processor)
-    {
-        return proxy::IMapImpl::execute_on_key_data(key_data, processor);
-    }
-
-    boost::future<boost::optional<serialization::pimpl::data>>
-    submit_to_key_internal(const serialization::pimpl::data& key_data,
-                           const serialization::pimpl::data& processor)
-    {
-        return submit_to_key_data(key_data, processor);
-    }
-
-    template<typename K, typename EntryProcessor>
-    boost::future<EntryVector> execute_on_keys_internal(
-      const std::unordered_set<K>& keys,
-      const EntryProcessor& entry_processor)
-    {
-        if (keys.empty()) {
-            return boost::make_ready_future(EntryVector());
-        }
-        std::vector<serialization::pimpl::data> keysData;
-        for (const auto& k : keys) {
-            keysData.push_back(to_data<K>(k));
-        }
-        return proxy::IMapImpl::execute_on_keys_data(
-          keysData, to_data<EntryProcessor>(entry_processor));
-    }
-
-    virtual boost::future<protocol::ClientMessage> put_all_internal(
-      int partition_id,
-      const EntryVector& entries)
-    {
-        return proxy::IMapImpl::put_all_data(partition_id, entries);
     }
 
 private:

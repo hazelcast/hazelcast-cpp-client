@@ -22,6 +22,7 @@
 #include <boost/asio.hpp>
 #include <boost/unordered/concurrent_flat_map.hpp>
 
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/client/socket.h"
 #include "hazelcast/client/connection/ReadHandler.h"
 #include "hazelcast/util/SynchronizedMap.h"
@@ -30,6 +31,7 @@
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/client/spi/impl/ClientResponseHandler.h"
+#include "hazelcast/client/spi/impl/listener/arrived_event.h"
 #include "hazelcast/logger.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
@@ -73,6 +75,7 @@ public:
                spi::impl::ClientResponseHandler& response_handler,
                std::chrono::milliseconds& connect_timeout_in_millis,
                boost::asio::io_context& io,
+               internal::socket::write_threads& writers,
                boost::asio::ip::tcp::resolver& resolver);
 
     ~Connection() override;
@@ -85,8 +88,26 @@ public:
 
     void close(const std::string& reason, std::exception_ptr cause);
 
-    void write(
-      const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation);
+    /**
+     * Queues the request of the invocation for writing. Takes the pointers
+     * which the caller already holds, so that a call does not count a
+     * reference on the connection, which every calling thread shares.
+     */
+    static void write(
+      const std::shared_ptr<Connection>& connection,
+      const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation,
+      std::shared_ptr<protocol::ClientMessage> message);
+
+    /**
+     * Hands requests to the socket.
+     * @param newest linked through next up to the oldest one
+     * @param now when they are written, for the concurrency_detection
+     */
+    static void write(const std::shared_ptr<Connection>& connection,
+                      internal::socket::OutboundEntry* newest,
+                      internal::socket::OutboundEntry* oldest,
+                      int64_t now,
+                      bool one_of_many);
 
     const boost::optional<address>& get_remote_address() const;
 
@@ -98,6 +119,12 @@ public:
 
     void handle_client_message(
       const std::shared_ptr<protocol::ClientMessage>& message);
+
+    /// Called by the IO thread before it handles the messages of one read
+    void start_read();
+
+    /// Called by the IO thread after it handled the messages of one read
+    void end_read();
 
     int get_connection_id() const;
 
@@ -163,6 +190,12 @@ private:
     std::atomic_bool alive_;
     std::atomic<std::chrono::steady_clock::duration> last_write_time_;
     spi::impl::ClientResponseHandler& response_handler_;
+    // Only the IO thread of the connection uses these three: the responses of
+    // one read go to the response threads together, and the events to the event
+    // threads.
+    bool offload_responses_ = false;
+    std::vector<std::shared_ptr<protocol::ClientMessage>> offloaded_responses_;
+    std::vector<spi::impl::listener::arrived_event> events_;
     boost::concurrent_flat_map<
       int64_t,
       std::shared_ptr<spi::EventHandler<protocol::ClientMessage>>>

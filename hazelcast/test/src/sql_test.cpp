@@ -2,13 +2,17 @@
 
 #include <limits>
 #include <future>
+#include <set>
+#include <thread>
 #include <boost/algorithm/string.hpp>
+#include <boost/uuid/uuid_generators.hpp>
 
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/protocol/codec/codecs.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/sql/sql_statement.h>
 #include <hazelcast/client/sql/hazelcast_sql_exception.h>
+#include <hazelcast/client/sql/impl/query_utils.h>
 #include <hazelcast/client/sql/impl/sql_error_code.h>
 #include <hazelcast/client/sql/impl/read_optimized_lru_cache.h>
 
@@ -961,6 +965,43 @@ TEST_F(SqlTest, calling_iterator_next_consecutively)
     ASSERT_TRUE_EVENTUALLY(handler());
 }
 
+TEST_F(SqlTest, iterator_is_up_to_date_when_the_page_is_ready)
+{
+    create_mapping();
+    (void)populate_map(map, 100);
+
+    sql::sql_statement statement{
+        client, (boost::format(R"(SELECT * FROM %1%)") % map_name).str()
+    };
+    statement.cursor_buffer_size(10);
+
+    auto result = client.get_sql().execute(statement).get();
+    auto itr = result->iterator();
+    std::vector<boost::future<std::shared_ptr<sql::sql_page>>> pages;
+    while (itr.has_next()) {
+        // the pages are read later
+        pages.push_back(itr.next());
+        pages.back().wait();
+    }
+
+    size_t rows = 0;
+    for (auto& page : pages) {
+        rows += page.get()->row_count();
+    }
+    ASSERT_EQ(100, rows);
+    // the member closed the cursor, so this makes no request
+    ASSERT_NO_THROW(result->close().get());
+}
+
+TEST_F(SqlTest, future_has_the_error_when_it_is_ready)
+{
+    auto future = client.get_sql().execute("SELECT * FROM no_such_mapping");
+    future.wait();
+
+    ASSERT_TRUE(future.has_exception());
+    ASSERT_THROW(future.get(), sql::hazelcast_sql_exception);
+}
+
 TEST_F(SqlTest, calling_next_after_last_page_is_retrieved)
 {
     create_mapping();
@@ -1083,6 +1124,109 @@ TEST_F(SqlTest, sql_result_public_apis_should_throw_after_close)
     EXPECT_THROW_FN(execution_2(), sql::hazelcast_sql_exception, handler);
 }
 
+TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    std::shared_ptr<sql::sql_result> result;
+    std::shared_ptr<sql::sql_result> open_result;
+    std::shared_ptr<sql::sql_page> page;
+    std::shared_ptr<sql::sql_page> fetched_page;
+
+    {
+        auto short_lived = new_client(get_config()).get();
+        auto& service = short_lived.get_sql();
+
+        result =
+          service.execute("SELECT * FROM TABLE(generate_stream(100))").get();
+        open_result =
+          service.execute("SELECT * FROM TABLE(generate_stream(100))").get();
+        page = service.execute("SELECT CAST('foo' AS OBJECT), 'bar'")
+                 .get()
+                 ->iterator()
+                 .next()
+                 .get();
+
+        sql::sql_statement two_pages(
+          short_lived,
+          "SELECT CAST('foo' AS OBJECT) FROM TABLE(generate_series(1, 20))");
+        two_pages.cursor_buffer_size(10);
+        auto pages = service.execute(two_pages).get()->iterator();
+        pages.next().get();
+        fetched_page = pages.next().get();
+        ASSERT_EQ(
+          "foo", fetched_page->rows().at(0).get_object<std::string>(0).value());
+    }
+    // the client is destroyed at this point
+
+    auto& row = page->rows().at(0);
+    EXPECT_THROW(row.get_object<std::string>(0),
+                 exception::hazelcast_client_not_active);
+    EXPECT_EQ("bar", row.get_object<std::string>(1).value());
+    EXPECT_THROW(fetched_page->rows().at(0).get_object<std::string>(0),
+                 exception::hazelcast_client_not_active);
+
+    auto it = result->iterator();
+    // the first page came with the result
+    EXPECT_NO_THROW(it.next().get());
+    EXPECT_THROW_FN(it.next().get(),
+                    sql::hazelcast_sql_exception,
+                    [](const sql::hazelcast_sql_exception& e) {
+                        EXPECT_EQ("The client is destroyed", e.get_message());
+                    });
+
+    EXPECT_NO_THROW(result->close().get());
+    EXPECT_THROW_FN(
+      it.has_next(),
+      sql::hazelcast_sql_exception,
+      [](const sql::hazelcast_sql_exception& e) {
+          EXPECT_EQ(
+            static_cast<int32_t>(sql::impl::sql_error_code::CANCELLED_BY_USER),
+            e.code());
+      });
+
+    // the destructor closes the result
+    open_result.reset();
+}
+
+TEST_F(SqlTest, futures_that_are_not_read_can_outlive_the_client)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    boost::future<std::shared_ptr<sql::sql_result>> result;
+    boost::future<std::shared_ptr<sql::sql_result>> dropped_result;
+    boost::future<std::shared_ptr<sql::sql_page>> page;
+    boost::future<void> closed;
+
+    {
+        auto short_lived = new_client(get_config()).get();
+        auto& service = short_lived.get_sql();
+        const char* query = "SELECT * FROM TABLE(generate_stream(100))";
+
+        result = service.execute(query);
+        dropped_result = service.execute(query);
+        closed = service.execute(query).get()->close();
+        auto pages = service.execute(query).get()->iterator();
+        pages.next().get();
+        page = pages.next();
+        result.wait();
+        dropped_result.wait();
+        closed.wait();
+        page.wait();
+    }
+    // the client is destroyed at this point; what the futures hold uses it as
+    // little as they do
+
+    dropped_result = {};
+    EXPECT_THROW(result.get(), exception::hazelcast_client_not_active);
+    EXPECT_THROW(page.get(), exception::hazelcast_client_not_active);
+    EXPECT_NO_THROW(closed.get());
+}
+
 TEST_F(SqlTest, statement_with_params)
 {
     // `SELECT` query without FROM clause is not supported before 5,0,0
@@ -1141,6 +1285,71 @@ TEST_P(SqlTest, test_execute_with_params)
     for_each_row(result,
                  assert_row_count(expected_row_count),
                  assert_entries_equal<int>{ expecteds });
+}
+
+TEST_P(SqlTest, test_execute_without_rows)
+{
+    create_mapping();
+    (void)populate_map(map);
+
+    auto result =
+      client.get_sql()
+        .execute(
+          (boost::format("SELECT * FROM %1% WHERE this <> this") % map_name)
+            .str())
+        .get();
+
+    for_each_row(result, assert_row_count{ 0 });
+}
+
+TEST_P(SqlTest, test_streaming_sql_query_without_rows)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    // the first page of a streaming query is empty, but it is not the last one
+    auto result =
+      client.get_sql()
+        .execute("SELECT * FROM TABLE(generate_stream(100)) LIMIT 0")
+        .get();
+
+    for_each_row(result, assert_row_count{ 0 });
+}
+
+TEST_P(SqlTest, test_streaming_sql_query_with_limit)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    // the first page is empty, the rows come later
+    auto result =
+      client.get_sql()
+        .execute("SELECT * FROM TABLE(generate_stream(100)) LIMIT 25")
+        .get();
+
+    for_each_row(result, assert_row_count{ 25 });
+}
+
+TEST_F(SqlTest, row_iterator_sync_can_be_used_after_a_timeout)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    // the first page is empty and the first row comes after a second
+    auto result =
+      client.get_sql().execute("SELECT * FROM TABLE(generate_stream(1))").get();
+    auto it = result->begin(std::chrono::milliseconds{ 1 });
+
+    ASSERT_THROW((void)(it == result->end()),
+                 hazelcast::client::exception::no_such_element);
+    ASSERT_THROW(++it, hazelcast::client::exception::no_such_element);
+
+    it.set_timeout(std::chrono::seconds{ 60 });
+    ASSERT_TRUE(it != result->end());
+    EXPECT_EQ(0, it->get_object<int64_t>(0).value());
 }
 
 TEST_F(SqlTest, test_execute_with_mismatched_params_when_sql_has_more)
@@ -1710,6 +1919,54 @@ TEST_P(SqlTest, test_timestamp_with_timezone)
     for_each_row(result,
                  assert_row_count(expecteds.size()),
                  assert_entries_equal<offset_date_time>{ expecteds });
+}
+
+TEST_P(SqlTest, test_decimal)
+{
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    const std::unordered_map<std::string, big_decimal> expecteds{
+        { "9.25", { 925, 2 } },
+        { "-9.25", { -925, 2 } },
+        { "0", { 0, 0 } },
+        { "12E+20", { 12, -20 } },
+        { "-1E-30", { -1, 30 } },
+        { "-10000000000000000000000000000000000000007",
+          { boost::multiprecision::cpp_int(
+              "-10000000000000000000000000000000000000007"),
+            0 } },
+    };
+
+    std::string values = "(CAST(NULL AS VARCHAR))";
+    for (const auto& expected : expecteds) {
+        values += ", ('" + expected.first + "')";
+    }
+
+    // the column after the decimals tells which one is expected
+    auto result =
+      client.get_sql()
+        .execute(
+          (boost::format("SELECT CAST(v AS DECIMAL), v FROM (VALUES %1%) "
+                         "AS X(v)") %
+           values)
+            .str())
+        .get();
+
+    EXPECT_EQ(sql::sql_column_type::decimal,
+              result->row_metadata().column(0).type);
+
+    for_each_row(result,
+                 assert_row_count(expecteds.size() + 1),
+                 [&expecteds](const sql::sql_page::sql_row& row) {
+                     auto value = row.get_object<big_decimal>(0);
+                     auto text = row.get_object<std::string>(1);
+
+                     ASSERT_EQ(text.has_value(), value.has_value());
+                     if (text) {
+                         EXPECT_EQ(expecteds.at(*text), *value);
+                     }
+                 });
 }
 
 TEST_F(SqlTest, exception)
@@ -2524,6 +2781,109 @@ TEST_F(read_optimized_lru_cache_test, eviction_test)
     EXPECT_EQ(2, lru.get_cache_size());
     EXPECT_EQ(44, lru.get_cache_value(44));
     EXPECT_EQ(47, lru.get_cache_value(47));
+}
+
+class query_utils_test : public ::testing::Test
+{
+protected:
+    static member member_with(member::version version, bool lite = false)
+    {
+        return { address{}, boost::uuids::random_generator{}(), lite, {}, {},
+                 version };
+    }
+
+    static boost::optional<boost::uuids::uuid> choose_from(
+      const std::vector<member>& members)
+    {
+        std::vector<const member*> pointers;
+        for (const auto& m : members) {
+            pointers.push_back(&m);
+        }
+        return sql::impl::query_utils::member_of_same_larger_version_group(
+          pointers);
+    }
+
+    // the members that are chosen when it is asked many times
+    static std::set<boost::uuids::uuid> chosen_from(
+      const std::vector<member>& members)
+    {
+        std::set<boost::uuids::uuid> chosen;
+        for (int i = 0; i < 1000; ++i) {
+            chosen.insert(choose_from(members).value());
+        }
+        return chosen;
+    }
+};
+
+TEST_F(query_utils_test, members_that_differ_in_the_patch_are_one_group)
+{
+    auto a = member_with({ 5, 7, 0 });
+    auto b = member_with({ 5, 7, 1 });
+    auto c = member_with({ 5, 7, 2 });
+
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid(), b.get_uuid() }),
+              chosen_from({ a, b }));
+    EXPECT_EQ((std::set<boost::uuids::uuid>{
+                a.get_uuid(), b.get_uuid(), c.get_uuid() }),
+              chosen_from({ a, b, c }));
+}
+
+TEST_F(query_utils_test, members_that_differ_in_the_minor_are_two_groups)
+{
+    auto a = member_with({ 5, 6, 0 });
+    auto b = member_with({ 5, 6, 1 });
+    auto c = member_with({ 5, 7, 0 });
+    auto lite = member_with({ 5, 7, 0 }, true);
+
+    // the larger group, lite members do not count
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid(), b.get_uuid() }),
+              chosen_from({ a, b, c, lite }));
+    // the newer one of two groups of the same size
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ c.get_uuid() }),
+              chosen_from({ b, c }));
+}
+
+TEST_F(query_utils_test, the_newer_group_and_lite_members_in_any_order)
+{
+    auto a = member_with({ 5, 7, 0 });
+    auto b = member_with({ 5, 7, 1 });
+    auto lite = member_with({ 5, 7, 0 }, true);
+
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid(), b.get_uuid() }),
+              chosen_from({ lite, a, b }));
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid() }),
+              chosen_from({ a, member_with({ 5, 6, 9 }) }));
+    EXPECT_EQ((std::set<boost::uuids::uuid>{ a.get_uuid() }),
+              chosen_from({ member_with({ 4, 7, 0 }), a }));
+    EXPECT_FALSE(choose_from({ lite }));
+}
+
+TEST_F(query_utils_test, three_minor_versions_are_an_error_that_names_them)
+{
+    try {
+        chosen_from({ member_with({ 5, 6, 3 }),
+                      member_with({ 5, 7, 0 }),
+                      member_with({ 5, 8, 1 }) });
+        FAIL() << "should have thrown";
+    } catch (const exception::runtime& e) {
+        EXPECT_EQ(
+          "More than 2 distinct member versions found: 5.6.3, 5.7.0, 5.8.1",
+          e.get_message());
+    }
+}
+
+TEST_F(query_utils_test, new_threads_do_not_all_choose_the_same_member)
+{
+    const std::vector<member> members{ member_with({ 5, 7, 0 }),
+                                       member_with({ 5, 7, 0 }),
+                                       member_with({ 5, 7, 0 }) };
+    std::set<boost::uuids::uuid> chosen;
+    for (int i = 0; i < 100; ++i) {
+        std::thread([&] {
+            chosen.insert(choose_from(members).value());
+        }).join();
+    }
+    EXPECT_LT(1U, chosen.size());
 }
 
 } // namespace test

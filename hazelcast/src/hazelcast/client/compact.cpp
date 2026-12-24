@@ -2455,19 +2455,18 @@ compact_reader::is_field_exists(const std::string& field_name,
 }
 
 const pimpl::field_descriptor&
-compact_reader::get_field_descriptor(const std::string& field_name) const
+compact_reader::get_field_descriptor(const std::string& field_name)
 {
-    const auto& fields = schema.fields();
-    const auto& field_descriptor = fields.find(field_name);
-    if (field_descriptor == fields.end()) {
+    const auto* field_descriptor = schema.find_field(field_name, next_field_);
+    if (!field_descriptor) {
         BOOST_THROW_EXCEPTION(unknown_field(field_name));
     }
-    return field_descriptor->second;
+    return *field_descriptor;
 }
 
 const pimpl::field_descriptor&
 compact_reader::get_field_descriptor(const std::string& field_name,
-                                     field_kind kind) const
+                                     field_kind kind)
 {
     const auto& field_descriptor = get_field_descriptor(field_name);
     if (field_descriptor.kind != kind) {
@@ -2477,7 +2476,7 @@ compact_reader::get_field_descriptor(const std::string& field_name,
     return field_descriptor;
 }
 
-std::function<int32_t(serialization::object_data_input&, uint32_t, uint32_t)>
+compact_reader::offset_func
 compact_reader::get_offset_reader(int32_t data_length)
 {
     if (data_length < pimpl::offset_reader::BYTE_OFFSET_READER_RANGE) {
@@ -2491,7 +2490,7 @@ compact_reader::get_offset_reader(int32_t data_length)
 
 exception::hazelcast_serialization
 compact_reader::unexpected_null_value_in_array(const std::string& field_name,
-                                               const std::string& method_suffix)
+                                               const char* method_suffix)
 {
     return {
         "compact_reader",
@@ -2524,7 +2523,7 @@ compact_reader::unexpected_field_kind(field_kind kind,
 
 exception::hazelcast_serialization
 compact_reader::unexpected_null_value(const std::string& field_name,
-                                      const std::string& method_suffix)
+                                      const char* method_suffix)
 {
     return { "compact_reader",
              (boost::format(
@@ -3269,7 +3268,7 @@ default_compact_writer::end()
 size_t
 default_compact_writer::get_fixed_size_field_position(
   const std::string& field_name,
-  enum field_kind field_kind) const
+  enum field_kind field_kind)
 {
     const field_descriptor& field_descriptor =
       check_field_definition(field_name, field_kind);
@@ -3278,29 +3277,29 @@ default_compact_writer::get_fixed_size_field_position(
 
 const field_descriptor&
 default_compact_writer::check_field_definition(const std::string& field_name,
-                                               field_kind kind) const
+                                               field_kind kind)
 {
-    auto iterator = schema_.fields().find(field_name);
-    if (iterator == schema_.fields().end()) {
+    const auto* descriptor = schema_.find_field(field_name, next_field_);
+    if (!descriptor) {
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
           "default_compact_writer",
           (boost::format("Invalid field name %1% for %2%") % field_name %
            schema_)
             .str()));
     }
-    if (iterator->second.kind != kind) {
+    if (descriptor->kind != kind) {
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
           "default_compact_writer",
           (boost::format("Invalid field type %1% for %2%") % field_name %
            schema_)
             .str()));
     }
-    return iterator->second;
+    return *descriptor;
 }
 
 void
 default_compact_writer::write_offsets(size_t data_length,
-                                      const std::vector<int32_t>& offsets)
+                                      const offsets_t& offsets)
 {
     if (data_length < offset_reader::BYTE_OFFSET_READER_RANGE) {
         for (int32_t offset : offsets) {
@@ -3416,6 +3415,14 @@ kind_size_comparator(const field_descriptor* i, const field_descriptor* j)
 schema::schema(
   std::string type_name,
   std::unordered_map<std::string, field_descriptor>&& field_definition_map)
+  : schema(std::move(type_name), std::move(field_definition_map), {})
+{
+}
+
+schema::schema(
+  std::string type_name,
+  std::unordered_map<std::string, field_descriptor>&& field_definition_map,
+  const std::vector<std::string>& field_names)
   : type_name_(std::move(type_name))
   , field_definition_map_(std::move(field_definition_map))
 {
@@ -3484,7 +3491,14 @@ schema::schema(
 
     number_of_var_size_fields_ = index;
     schema_id_ = rabin_finger_print::fingerprint64(type_name_, sorted_fields);
+
+    fields_in_order_.reserve(field_names.size());
+    for (const auto& name : field_names) {
+        fields_in_order_.emplace_back(name, field_definition_map_.at(name));
+    }
 }
+
+schema::~schema() = default;
 
 int64_t
 schema::schema_id() const
@@ -3525,6 +3539,19 @@ schema::get_field(const std::string& field_name) const
         return boost::none;
 
     return descriptor_itr->second;
+}
+
+const field_descriptor*
+schema::find_field(const std::string& field_name, size_t& next) const
+{
+    if (next < fields_in_order_.size() &&
+        fields_in_order_[next].first == field_name) {
+        return &fields_in_order_[next++].second;
+    }
+    auto descriptor_itr = field_definition_map_.find(field_name);
+    return descriptor_itr == end(field_definition_map_)
+             ? nullptr
+             : &descriptor_itr->second;
 }
 
 bool
@@ -3598,6 +3625,7 @@ schema_writer::add_field(std::string field_name, enum field_kind kind)
           "Field with the name '" + field_name + "' already exists." });
     }
 
+    field_names_.push_back(field_name);
     field_definition_map_.emplace(std::move(field_name),
                                   field_descriptor{ kind });
 }
@@ -3605,7 +3633,7 @@ schema_writer::add_field(std::string field_name, enum field_kind kind)
 schema
 schema_writer::build() &&
 {
-    return schema{ type_name_, std::move(field_definition_map_) };
+    return schema{ type_name_, std::move(field_definition_map_), field_names_ };
 }
 
 default_schema_service::default_schema_service(spi::ClientContext& context)

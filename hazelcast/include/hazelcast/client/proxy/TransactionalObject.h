@@ -47,6 +47,38 @@ protected:
 
     std::chrono::milliseconds get_timeout() const;
 
+    /**
+     * The functions below send the request to the member on which the
+     * transaction was started. The other members do not know the transaction.
+     */
+    template<typename T>
+    boost::future<T> invoke_and_get_future(protocol::ClientMessage& request)
+    {
+        return invoke_and_decode<T>(
+          response_decoder<T>(), request, context_.get_connection());
+    }
+
+    template<typename T>
+    boost::future<boost::optional<T>> invoke_and_get_object(
+      protocol::ClientMessage request)
+    {
+        return SerializingProxy::invoke_and_get_object<T>(
+          std::move(request), context_.get_connection());
+    }
+
+    template<typename T>
+    boost::future<std::vector<T>> invoke_and_get_object_vector(
+      protocol::ClientMessage request)
+    {
+        return SerializingProxy::invoke_and_get_object_vector<T>(
+          std::move(request), context_.get_connection());
+    }
+
+    /// Hides the functions of the base class, which let the load balancer
+    /// choose the member
+    template<typename... Args>
+    void invoke(Args&&...) = delete;
+
     const std::string service_name_;
     const std::string name_;
     txn::TransactionProxy& context_;

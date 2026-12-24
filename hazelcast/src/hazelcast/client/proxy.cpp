@@ -145,13 +145,11 @@ MultiMapImpl::put(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request, key);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-MultiMapImpl::get_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+MultiMapImpl::get_request(const serialization::pimpl::data& key)
 {
-    auto request = protocol::codec::multimap_get_encode(
+    return protocol::codec::multimap_get_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, key);
 }
 
 boost::future<bool>
@@ -163,36 +161,32 @@ MultiMapImpl::remove(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request, key);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-MultiMapImpl::remove_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+MultiMapImpl::remove_request(const serialization::pimpl::data& key)
 {
-    auto request = protocol::codec::multimap_remove_encode(
+    return protocol::codec::multimap_remove_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, key);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-MultiMapImpl::key_set_data()
+protocol::ClientMessage
+MultiMapImpl::key_set_request()
 {
     auto request = protocol::codec::multimap_keyset_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-MultiMapImpl::values_data()
+protocol::ClientMessage
+MultiMapImpl::values_request()
 {
     auto request = protocol::codec::multimap_values_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<EntryVector>
-MultiMapImpl::entry_set_data()
+protocol::ClientMessage
+MultiMapImpl::entry_set_request()
 {
     auto request = protocol::codec::multimap_entryset_encode(get_name());
-    return invoke_and_get_future<EntryVector>(request);
+    return request;
 }
 
 boost::future<bool>
@@ -231,7 +225,7 @@ boost::future<void>
 MultiMapImpl::clear()
 {
     auto request = protocol::codec::multimap_clear_encode(get_name());
-    return to_void_future(invoke(request));
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int>
@@ -286,7 +280,7 @@ MultiMapImpl::lock(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(lease_time).count(),
       lock_reference_id_generator_->get_next_reference_id());
-    return to_void_future(invoke_on_partition(request, get_partition_id(key)));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<bool>
@@ -339,7 +333,7 @@ MultiMapImpl::unlock(const serialization::pimpl::data& key)
       key,
       util::get_current_thread_id(),
       lock_reference_id_generator_->get_next_reference_id());
-    return to_void_future(invoke_on_partition(request, get_partition_id(key)));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<void>
@@ -347,7 +341,7 @@ MultiMapImpl::force_unlock(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::multimap_forceunlock_encode(
       get_name(), key, lock_reference_id_generator_->get_next_reference_id());
-    return to_void_future(invoke_on_partition(request, get_partition_id(key)));
+    return invoke_and_get_future<void>(request, key);
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -456,7 +450,10 @@ PNCounterImpl::get()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_get_internal(EMPTY_ADDRESS_LIST, nullptr, target);
+    return invoke_on_replica(target, [this](const member& replica) {
+        return protocol::codec::pncounter_get_encode(
+          get_name(), observed_clock_.get()->entry_set(), replica.get_uuid());
+    });
 }
 
 boost::future<int64_t>
@@ -470,8 +467,7 @@ PNCounterImpl::get_and_add(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      delta, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(delta, true, target);
 }
 
 boost::future<int64_t>
@@ -485,8 +481,7 @@ PNCounterImpl::add_and_get(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      delta, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(delta, false, target);
 }
 
 boost::future<int64_t>
@@ -500,8 +495,7 @@ PNCounterImpl::get_and_subtract(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      -delta, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-delta, true, target);
 }
 
 boost::future<int64_t>
@@ -515,8 +509,7 @@ PNCounterImpl::subtract_and_get(int64_t delta)
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(
-      -delta, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-delta, false, target);
 }
 
 boost::future<int64_t>
@@ -530,7 +523,7 @@ PNCounterImpl::decrement_and_get()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(-1, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-1, false, target);
 }
 
 boost::future<int64_t>
@@ -544,7 +537,7 @@ PNCounterImpl::increment_and_get()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(1, false, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(1, false, target);
 }
 
 boost::future<int64_t>
@@ -558,7 +551,7 @@ PNCounterImpl::get_and_decrement()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(-1, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(-1, true, target);
 }
 
 boost::future<int64_t>
@@ -572,7 +565,7 @@ PNCounterImpl::get_and_increment()
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_add_internal(1, true, EMPTY_ADDRESS_LIST, nullptr, target);
+    return add(1, true, target);
 }
 
 boost::future<void>
@@ -655,139 +648,95 @@ PNCounterImpl::get_max_configured_replica_count()
     return max_configured_replica_count_;
 }
 
-boost::shared_ptr<member>
-PNCounterImpl::try_choose_a_new_target(
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
-  boost::shared_ptr<member> last_target,
-  const exception::hazelcast_& last_exception)
+boost::future<int64_t>
+PNCounterImpl::add(int64_t delta,
+                   bool get_before_update,
+                   const boost::shared_ptr<member>& target)
 {
-    HZ_LOG(
-      logger_,
-      finest,
-      boost::str(boost::format(
-                   "Exception occurred while invoking operation on target %1%, "
-                   "choosing different target. Cause: %2%") %
-                 last_target % last_exception));
-    if (excluded_addresses == EMPTY_ADDRESS_LIST) {
-        // TODO: Make sure that this only affects the local variable of the
-        // method
-        excluded_addresses = std::make_shared<std::unordered_set<member>>();
-    }
-    excluded_addresses->insert(*last_target);
-    return get_crdt_operation_target(*excluded_addresses);
+    return invoke_on_replica(
+      target, [this, delta, get_before_update](const member& replica) {
+          return protocol::codec::pncounter_add_encode(
+            get_name(),
+            delta,
+            get_before_update,
+            observed_clock_.get()->entry_set(),
+            replica.get_uuid());
+      });
 }
 
 boost::future<int64_t>
-PNCounterImpl::invoke_get_internal(
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
-  std::exception_ptr last_exception,
-  const boost::shared_ptr<member>& target)
+PNCounterImpl::invoke_on_replica(
+  const boost::shared_ptr<member>& target,
+  std::function<protocol::ClientMessage(const member&)> new_request)
 {
-    if (!target) {
-        if (last_exception) {
-            std::rethrow_exception(last_exception);
-        } else {
-            BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
-              "ClientPNCounterProxy::invokeGetInternal",
-              "Cannot invoke operations on a CRDT because the cluster does not "
-              "contain any data members"));
-        }
-    }
-    try {
-        auto timestamps = observed_clock_.get()->entry_set();
-        auto request = protocol::codec::pncounter_get_encode(
-          get_name(), timestamps, target->get_uuid());
-        return invoke_on_member(request, target->get_uuid())
-          .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-                try {
-                    return get_and_update_timestamps(std::move(f));
-                } catch (exception::hazelcast_& e) {
-                    return invoke_get_internal(excluded_addresses,
-                                               std::current_exception(),
-                                               try_choose_a_new_target(
-                                                 excluded_addresses, target, e))
-                      .get();
-                }
-            });
-    } catch (exception::hazelcast_& e) {
-        return invoke_get_internal(
-          excluded_addresses,
-          std::current_exception(),
-          try_choose_a_new_target(excluded_addresses, target, e));
-    }
+    auto request = new_request(*target);
+    return invoke_and_handle<int64_t>(
+      [this](protocol::ClientMessage& response) {
+          return get_and_update_timestamps(response);
+      },
+      [this, target, new_request](const boost::exception_ptr& exception) {
+          return retry_on_other_replicas(*target, new_request, exception);
+      },
+      request,
+      target->get_uuid());
 }
 
-boost::future<int64_t>
-PNCounterImpl::invoke_add_internal(
-  int64_t delta,
-  bool getBeforeUpdate,
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
-  std::exception_ptr last_exception,
-  const boost::shared_ptr<member>& target)
+int64_t
+PNCounterImpl::retry_on_other_replicas(
+  member last_target,
+  const std::function<protocol::ClientMessage(const member&)>& new_request,
+  boost::exception_ptr exception)
 {
-    if (!target) {
-        if (last_exception) {
-            std::rethrow_exception(last_exception);
-        } else {
-            BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
-              "ClientPNCounterProxy::invokeGetInternal",
-              "Cannot invoke operations on a CRDT because the cluster does not "
-              "contain any data members"));
+    std::unordered_set<member> excluded;
+    for (;;) {
+        try {
+            boost::rethrow_exception(exception);
+        } catch (exception::hazelcast_& e) {
+            HZ_LOG(logger_,
+                   finest,
+                   boost::str(boost::format("Exception occurred while invoking "
+                                            "operation on target %1%, choosing "
+                                            "different target. Cause: %2%") %
+                              last_target % e));
+            excluded.insert(last_target);
+            auto target = get_crdt_operation_target(excluded);
+            if (!target) {
+                throw;
+            }
+            last_target = *target;
         }
-    }
-
-    try {
-        auto request = protocol::codec::pncounter_add_encode(
-          get_name(),
-          delta,
-          getBeforeUpdate,
-          observed_clock_.get()->entry_set(),
-          target->get_uuid());
-        return invoke_on_member(request, target->get_uuid())
-          .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-                try {
-                    return get_and_update_timestamps(std::move(f));
-                } catch (exception::hazelcast_& e) {
-                    return invoke_add_internal(delta,
-                                               getBeforeUpdate,
-                                               excluded_addresses,
-                                               std::current_exception(),
-                                               try_choose_a_new_target(
-                                                 excluded_addresses, target, e))
-                      .get();
-                }
-            });
-    } catch (exception::hazelcast_& e) {
-        return invoke_add_internal(
-          delta,
-          getBeforeUpdate,
-          excluded_addresses,
-          std::current_exception(),
-          try_choose_a_new_target(excluded_addresses, target, e));
+        try {
+            auto request = new_request(last_target);
+            return invoke_and_decode<int64_t>(
+                     [this](protocol::ClientMessage& response) {
+                         return get_and_update_timestamps(response);
+                     },
+                     request,
+                     last_target.get_uuid())
+              .get();
+        } catch (...) {
+            exception = boost::current_exception();
+        }
     }
 }
 
 int64_t
-PNCounterImpl::get_and_update_timestamps(
-  boost::future<protocol::ClientMessage> f)
+PNCounterImpl::get_and_update_timestamps(protocol::ClientMessage& response)
 {
-    auto msg = f.get();
-    auto value = msg.get_first_fixed_sized_field<int64_t>();
+    auto value = response.get_first_fixed_sized_field<int64_t>();
     // skip replica count
-    msg.get<int32_t>();
+    response.get<int32_t>();
     update_observed_replica_timestamps(
-      msg.get<impl::vector_clock::timestamp_vector>());
+      response.get<impl::vector_clock::timestamp_vector>());
     return value;
 }
 
 void
 PNCounterImpl::update_observed_replica_timestamps(
-  const impl::vector_clock::timestamp_vector& received_logical_timestamps)
+  impl::vector_clock::timestamp_vector received_logical_timestamps)
 {
-    std::shared_ptr<impl::vector_clock> received =
-      to_vector_clock(received_logical_timestamps);
+    auto received = std::make_shared<impl::vector_clock>(
+      std::move(received_logical_timestamps));
     for (;;) {
         std::shared_ptr<impl::vector_clock> currentClock =
           this->observed_clock_;
@@ -798,14 +747,6 @@ PNCounterImpl::update_observed_replica_timestamps(
             break;
         }
     }
-}
-
-std::shared_ptr<impl::vector_clock>
-PNCounterImpl::to_vector_clock(
-  const impl::vector_clock::timestamp_vector& replica_logical_timestamps)
-{
-    return std::shared_ptr<impl::vector_clock>(
-      new impl::vector_clock(replica_logical_timestamps));
 }
 
 boost::shared_ptr<member>
@@ -852,12 +793,11 @@ IListImpl::contains(const serialization::pimpl::data& element)
     return invoke_and_get_future<bool>(request, partition_id_);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IListImpl::to_array_data()
+protocol::ClientMessage
+IListImpl::to_array_request()
 {
     auto request = protocol::codec::list_getall_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return request;
 }
 
 boost::future<bool>
@@ -921,23 +861,19 @@ boost::future<void>
 IListImpl::clear()
 {
     auto request = protocol::codec::list_clear_encode(get_name());
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IListImpl::get_data(int index)
+protocol::ClientMessage
+IListImpl::get_request(int index)
 {
-    auto request = protocol::codec::list_get_encode(get_name(), index);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::list_get_encode(get_name(), index);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IListImpl::set_data(int index, const serialization::pimpl::data& element)
+protocol::ClientMessage
+IListImpl::set_request(int index, const serialization::pimpl::data& element)
 {
-    auto request = protocol::codec::list_set_encode(get_name(), index, element);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::list_set_encode(get_name(), index, element);
 }
 
 boost::future<void>
@@ -945,16 +881,13 @@ IListImpl::add(int index, const serialization::pimpl::data& element)
 {
     auto request =
       protocol::codec::list_addwithindex_encode(get_name(), index, element);
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IListImpl::remove_data(int index)
+protocol::ClientMessage
+IListImpl::remove_request(int index)
 {
-    auto request =
-      protocol::codec::list_removewithindex_encode(get_name(), index);
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::list_removewithindex_encode(get_name(), index);
 }
 
 boost::future<int>
@@ -972,13 +905,12 @@ IListImpl::last_index_of(const serialization::pimpl::data& element)
     return invoke_and_get_future<int>(request, partition_id_);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IListImpl::sub_list_data(int from_index, int to_index)
+protocol::ClientMessage
+IListImpl::sub_list_request(int from_index, int to_index)
 {
     auto request =
       protocol::codec::list_sub_encode(get_name(), from_index, to_index);
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return request;
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -1150,8 +1082,13 @@ auto_batcher::auto_batcher(int32_t batch_size,
   , executor_(executor)
   , supplier_(std::move(supplier))
   , block_(nullptr)
-  , fetch_generation_(0)
+  , fetching_(false)
 {
+}
+
+auto_batcher::~auto_batcher()
+{
+    fetch_failed(boost::copy_exception(boost::broken_promise()));
 }
 
 boost::future<int64_t>
@@ -1162,109 +1099,106 @@ auto_batcher::new_id()
     if (b) {
         int64_t v = b->next();
         if (v != INT64_MIN) {
-            return boost::make_ready_future(v);
+            return spi::impl::ready_future(v);
         }
     }
 
-    auto p = boost::make_shared<boost::promise<int64_t>>();
-    auto f = p->get_future();
-    try_get_id(p);
-    return f;
-}
-
-void
-auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
-{
-    auto b = block_.load();
-    if (b) {
-        int64_t v = b->next();
-        if (v != INT64_MIN) {
-            p->set_value(v);
-            return;
-        }
-    }
-
-    // Slow path: elect a single fetcher; concurrent callers coalesce onto
-    // one outstanding batch request (single-flight, no thundering herd).
-    boost::shared_future<boost::shared_ptr<block>> fetch;
-    uint64_t gen;
+    auto waiting = boost::make_shared<spi::impl::direct_state<int64_t>>();
+    auto future = spi::impl::future_of(waiting);
     {
         std::lock_guard<std::mutex> g(mutex_);
-
         // Double-check: another thread may have installed a fresh block
         // while we were contending (Java's `if (block != this.block)`).
         auto b2 = block_.load();
         if (b2 && b2 != b) {
             int64_t v = b2->next();
             if (v != INT64_MIN) {
-                p->set_value(v);
-                return;
+                return spi::impl::ready_future(v);
             }
         }
-
-        if (fetch_in_progress_.valid()) {
-            gen = fetch_generation_;
-        } else {
-            gen = ++fetch_generation_;
-            int32_t size = batch_size_;
-            std::chrono::milliseconds validity = validity_;
-            id_batch_supplier supplier = supplier_;
-            // The winner fetches (and retries) on the user executor, so the
-            // caller thread and IO threads are never blocked. The blocking
-            // for(;;) mirrors Java's AutoBatcher loop.
-            fetch_in_progress_ =
-              boost::async(
-                executor_,
-                [this, size, validity, supplier]() -> boost::shared_ptr<block> {
-                    for (;;) {
-                        id_batch batch = supplier(size).get();
-                        auto nb =
-                          boost::make_shared<block>(std::move(batch), validity);
-                        if (nb->usable()) {
-                            block_.store(nb);
-                            return nb;
-                        }
-                    }
-                })
-                .share();
+        waiters_.push_back(std::move(waiting));
+        if (fetching_) {
+            return future;
         }
-        fetch = fetch_in_progress_;
+        fetching_ = true;
     }
+    fetch();
+    return future;
+}
 
-    // The continuation completes the caller's promise directly. Its own
-    // future is intentionally discarded: nothing waits on it, so a lost
-    // race never leaves a future layer behind (see try_get_id docs).
-    fetch.then(
-      boost::launch::sync,
-      [this, gen, p](boost::shared_future<boost::shared_ptr<block>> f) {
-          {
-              std::lock_guard<std::mutex> g(mutex_);
-              if (fetch_generation_ == gen && fetch_in_progress_.valid()) {
-                  fetch_in_progress_ =
-                    boost::shared_future<boost::shared_ptr<block>>();
-              }
-          }
-          boost::shared_ptr<block> nb;
-          try {
-              // Rethrows a supplier/server error to every coalesced caller.
-              nb = f.get();
-          } catch (...) {
-              p->set_exception(boost::current_exception());
-              return;
-          }
-          int64_t v = nb->next();
-          if (v != INT64_MIN) {
-              p->set_value(v);
-              return;
-          }
-          // More concurrent waiters than the batch could serve: retry from
-          // an empty stack (async analogue of Java's for(;;)). Posting, rather
-          // than calling try_get_id inline, also covers the case where the
-          // next fetch is already complete and a sync continuation would run
-          // immediately on this thread.
-          boost::asio::post(executor_.get_executor(),
-                            [this, p]() { try_get_id(p); });
-      });
+void
+auto_batcher::fetch()
+{
+    try {
+        supplier_(
+          batch_size_,
+          [this](id_batch batch) { batch_arrived(std::move(batch)); },
+          [this](const boost::exception_ptr& exception) {
+              fetch_failed(exception);
+          });
+    } catch (...) {
+        fetch_failed(boost::current_exception());
+    }
+}
+
+void
+auto_batcher::batch_arrived(id_batch batch)
+{
+    auto fresh = boost::make_shared<block>(std::move(batch), validity_);
+    std::vector<std::pair<waiter, int64_t>> served;
+    bool fetch_again;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        while (!waiters_.empty()) {
+            int64_t v = fresh->next();
+            if (v == INT64_MIN) {
+                break;
+            }
+            served.emplace_back(std::move(waiters_.front()), v);
+            waiters_.pop_front();
+        }
+        fetch_again = !waiters_.empty();
+        fetching_ = fetch_again;
+        if (fresh->usable()) {
+            block_.store(fresh);
+        }
+    }
+    for (auto& each : served) {
+        auto& state = each.first;
+        auto v = each.second;
+        complete([state, v](bool may_block) {
+            return state->set_value(v, may_block);
+        });
+    }
+    if (fetch_again) {
+        // On this thread if the executor is closed; the fetch then fails
+        executor_.submit([this]() { fetch(); });
+    }
+}
+
+void
+auto_batcher::fetch_failed(const boost::exception_ptr& exception)
+{
+    std::deque<waiter> failed;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        failed.swap(waiters_);
+        fetching_ = false;
+    }
+    for (auto& state : failed) {
+        complete([state, exception](bool may_block) {
+            return state->set_exception(exception, may_block);
+        });
+    }
+}
+
+template<typename F>
+void
+auto_batcher::complete(F set)
+{
+    if (!set(false)) {
+        executor_.submit([set]() { set(true); });
+    }
 }
 
 } // namespace impl
@@ -1285,7 +1219,12 @@ flake_id_generator_impl::flake_id_generator_impl(
                .find_flake_id_generator_config(object_name)
                ->get_prefetch_validity_duration(),
              execution_service_->get_user_executor(),
-             [this](int32_t size) { return new_id_batch(size); })
+             [this](int32_t size,
+                    impl::auto_batcher::batch_handler on_batch,
+                    impl::auto_batcher::exception_handler on_exception) {
+                 fetch_batch(
+                   size, std::move(on_batch), std::move(on_exception));
+             })
 {
 }
 
@@ -1295,21 +1234,24 @@ flake_id_generator_impl::new_id()
     return batcher_.new_id();
 }
 
-boost::future<impl::id_batch>
-flake_id_generator_impl::new_id_batch(int32_t size)
+void
+flake_id_generator_impl::fetch_batch(
+  int32_t size,
+  impl::auto_batcher::batch_handler on_batch,
+  impl::auto_batcher::exception_handler on_exception)
 {
     auto request =
       protocol::codec::flakeidgenerator_newidbatch_encode(get_name(), size);
-    return invoke(request).then(
-      boost::launch::sync, [](boost::future<protocol::ClientMessage> f) {
-          auto msg = f.get();
-          msg.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN);
-
-          auto base = msg.get<int64_t>();
-          auto increment = msg.get<int64_t>();
-          auto batch_size = msg.get<int32_t>();
-          return impl::id_batch(base, increment, batch_size);
-      });
+    invoke_and_handle<void>(
+      [on_batch](protocol::ClientMessage& response) {
+          response.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN);
+          auto base = response.get<int64_t>();
+          auto increment = response.get<int64_t>();
+          auto batch_size = response.get<int32_t>();
+          on_batch(impl::id_batch(base, increment, batch_size));
+      },
+      std::move(on_exception),
+      request);
 }
 
 IQueueImpl::IQueueImpl(const std::string& instance_name,
@@ -1344,17 +1286,15 @@ boost::future<void>
 IQueueImpl::put(const serialization::pimpl::data& element)
 {
     auto request = protocol::codec::queue_put_encode(get_name(), element);
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IQueueImpl::poll_data(std::chrono::milliseconds timeout)
+protocol::ClientMessage
+IQueueImpl::poll_request(std::chrono::milliseconds timeout)
 {
-    auto request = protocol::codec::queue_poll_encode(
+    return protocol::codec::queue_poll_encode(
       get_name(),
       std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, partition_id_);
 }
 
 boost::future<int>
@@ -1378,38 +1318,29 @@ IQueueImpl::contains(const serialization::pimpl::data& element)
     return invoke_and_get_future<bool>(request, partition_id_);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IQueueImpl::drain_to_data(size_t max_elements)
+protocol::ClientMessage
+IQueueImpl::drain_to_request(size_t max_elements)
 {
-    auto request = protocol::codec::queue_draintomaxsize_encode(
-      get_name(), (int32_t)max_elements);
-
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::queue_draintomaxsize_encode(
+      get_name(), static_cast<int32_t>(max_elements));
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IQueueImpl::drain_to_data()
+protocol::ClientMessage
+IQueueImpl::drain_to_request()
 {
-    auto request = protocol::codec::queue_drainto_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::queue_drainto_encode(get_name());
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IQueueImpl::take_data()
+protocol::ClientMessage
+IQueueImpl::take_request()
 {
-    auto request = protocol::codec::queue_take_encode(get_name());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::queue_take_encode(get_name());
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IQueueImpl::peek_data()
+protocol::ClientMessage
+IQueueImpl::peek_request()
 {
-    auto request = protocol::codec::queue_peek_encode(get_name());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, partition_id_);
+    return protocol::codec::queue_peek_encode(get_name());
 }
 
 boost::future<int>
@@ -1426,12 +1357,11 @@ IQueueImpl::is_empty()
     return invoke_and_get_future<bool>(request, partition_id_);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IQueueImpl::to_array_data()
+protocol::ClientMessage
+IQueueImpl::to_array_request()
 {
     auto request = protocol::codec::queue_iterator_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return request;
 }
 
 boost::future<bool>
@@ -1473,7 +1403,7 @@ boost::future<void>
 IQueueImpl::clear()
 {
     auto request = protocol::codec::queue_clear_encode(get_name());
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -1522,6 +1452,7 @@ SerializingProxy::SerializingProxy(spi::ClientContext& context,
   , partition_service_(context.get_partition_service())
   , object_name_(object_name)
   , client_context_(context)
+  , invocation_anchors_(context.get_invocation_anchors())
 {
 }
 
@@ -1537,10 +1468,7 @@ SerializingProxy::invoke_on_partition(protocol::ClientMessage& request,
 {
     try {
         return spi::impl::ClientInvocation::create(
-                 client_context_,
-                 std::make_shared<protocol::ClientMessage>(std::move(request)),
-                 object_name_,
-                 partition_id)
+                 client_context_, request, object_name_, partition_id)
           ->invoke();
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1553,9 +1481,7 @@ SerializingProxy::invoke(protocol::ClientMessage& request)
 {
     try {
         return spi::impl::ClientInvocation::create(
-                 client_context_,
-                 std::make_shared<protocol::ClientMessage>(std::move(request)),
-                 object_name_)
+                 client_context_, request, object_name_)
           ->invoke();
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1570,10 +1496,7 @@ SerializingProxy::invoke_on_connection(
 {
     try {
         return spi::impl::ClientInvocation::create(
-                 client_context_,
-                 std::make_shared<protocol::ClientMessage>(std::move(request)),
-                 object_name_,
-                 connection)
+                 client_context_, request, object_name_, connection)
           ->invoke();
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
@@ -1594,6 +1517,53 @@ SerializingProxy::invoke_on_key_owner(
     }
 }
 
+void
+SerializingProxy::invoke_on_key_owner(
+  protocol::ClientMessage& request,
+  const serialization::pimpl::data& key_data,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_, get_partition_id(key_data)),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
+void
+SerializingProxy::invoke(
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
+void
+SerializingProxy::invoke_on_partition(
+  protocol::ClientMessage& request,
+  int partition_id,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_, partition_id),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
 boost::future<protocol::ClientMessage>
 SerializingProxy::invoke_on_member(protocol::ClientMessage& request,
                                    boost::uuids::uuid uuid)
@@ -1611,21 +1581,44 @@ SerializingProxy::invoke_on_member(protocol::ClientMessage& request,
     }
 }
 
+void
+SerializingProxy::invoke_on_connection(
+  protocol::ClientMessage& request,
+  std::shared_ptr<connection::Connection> connection,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_, std::move(connection)),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
+void
+SerializingProxy::invoke_on_member(
+  protocol::ClientMessage& request,
+  boost::uuids::uuid uuid,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
+{
+    try {
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_, request, object_name_, uuid),
+          result);
+    } catch (exception::iexception&) {
+        util::exception_util::rethrow(std::current_exception());
+    }
+}
+
 template<>
 boost::future<boost::optional<serialization::pimpl::data>>
 SerializingProxy::invoke_and_get_future(protocol::ClientMessage& request)
 {
     return decode_optional_var_sized<serialization::pimpl::data>(
       invoke(request));
-}
-
-template<>
-boost::future<boost::optional<map::data_entry_view>>
-SerializingProxy::invoke_and_get_future(protocol::ClientMessage& request,
-                                        const serialization::pimpl::data& key)
-{
-    return decode_optional_var_sized<map::data_entry_view>(
-      invoke_on_key_owner(request, key));
 }
 
 template<>
@@ -1685,22 +1678,70 @@ IMapImpl::contains_value(const serialization::pimpl::data& value)
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::get_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+IMapImpl::get_request(const serialization::pimpl::data& key)
 {
-    auto request = protocol::codec::map_get_encode(
+    return protocol::codec::map_get_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::remove_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+IMapImpl::put_request(const serialization::pimpl::data& key,
+                      const serialization::pimpl::data& value,
+                      std::chrono::milliseconds ttl)
 {
-    auto request = protocol::codec::map_remove_encode(
+    return protocol::codec::map_put_encode(
+      get_name(), key, value, util::get_current_thread_id(), ttl.count());
+}
+
+protocol::ClientMessage
+IMapImpl::remove_request(const serialization::pimpl::data& key)
+{
+    return protocol::codec::map_remove_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
+}
+
+protocol::ClientMessage
+IMapImpl::put_if_absent_request(const serialization::pimpl::data& key,
+                                const serialization::pimpl::data& value,
+                                std::chrono::milliseconds ttl)
+{
+    return protocol::codec::map_putifabsent_encode(
+      get_name(), key, value, util::get_current_thread_id(), ttl.count());
+}
+
+protocol::ClientMessage
+IMapImpl::replace_request(const serialization::pimpl::data& key,
+                          const serialization::pimpl::data& value)
+{
+    return protocol::codec::map_replace_encode(
+      get_name(), key, value, util::get_current_thread_id());
+}
+
+boost::future<protocol::ClientMessage>
+IMapImpl::invoke_and_clear_near_cache(protocol::ClientMessage& request)
+{
+    auto near_cache = get_near_cache();
+    if (!near_cache) {
+        return invoke(request);
+    }
+    boost::future<protocol::ClientMessage> call;
+    try {
+        call = invoke(request);
+    } catch (...) {
+        near_cache->clear();
+        throw;
+    }
+    near_cache->clear();
+    // As in near_cache_write. Not on the thread which receives the response,
+    // since a clear frees all entries.
+    auto clear_again = [near_cache](boost::future<protocol::ClientMessage> f) {
+        near_cache->clear();
+        return f.get();
+    };
+    return call.then(
+      get_context().get_client_execution_service().get_user_executor(),
+      std::move(clear_again));
 }
 
 boost::future<bool>
@@ -1709,23 +1750,26 @@ IMapImpl::remove(const serialization::pimpl::data& key,
 {
     auto request = protocol::codec::map_removeifsame_encode(
       get_name(), key, value, util::get_current_thread_id());
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::remove_all(const serialization::pimpl::data& predicate_data)
 {
     auto request =
       protocol::codec::map_removeall_encode(get_name(), predicate_data);
-    return invoke(request);
+    if (get_near_cache()) {
+        return to_void_future(invoke_and_clear_near_cache(request));
+    }
+    return invoke_and_get_future<void>(request);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::delete_entry(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_delete_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_write_and_get_future<void>(request, key);
 }
 
 boost::future<protocol::ClientMessage>
@@ -1745,7 +1789,7 @@ IMapImpl::try_remove(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
 
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<bool>
@@ -1760,25 +1804,10 @@ IMapImpl::try_put(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
 
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::put_data(const serialization::pimpl::data& key,
-                   const serialization::pimpl::data& value,
-                   std::chrono::milliseconds ttl)
-{
-    auto request = protocol::codec::map_put_encode(
-      get_name(),
-      key,
-      value,
-      util::get_current_thread_id(),
-      std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
-}
-
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::put_transient(const serialization::pimpl::data& key,
                         const serialization::pimpl::data& value,
                         std::chrono::milliseconds ttl)
@@ -1789,22 +1818,7 @@ IMapImpl::put_transient(const serialization::pimpl::data& key,
       value,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_on_partition(request, get_partition_id(key));
-}
-
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::put_if_absent_data(const serialization::pimpl::data& key,
-                             const serialization::pimpl::data& value,
-                             std::chrono::milliseconds ttl)
-{
-    auto request = protocol::codec::map_putifabsent_encode(
-      get_name(),
-      key,
-      value,
-      util::get_current_thread_id(),
-      std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
+    return invoke_write_and_get_future<void>(request, key);
 }
 
 boost::future<bool>
@@ -1815,21 +1829,10 @@ IMapImpl::replace(const serialization::pimpl::data& key,
     auto request = protocol::codec::map_replaceifsame_encode(
       get_name(), key, old_value, new_value, util::get_current_thread_id());
 
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::replace_data(const serialization::pimpl::data& key,
-                       const serialization::pimpl::data& value)
-{
-    auto request = protocol::codec::map_replace_encode(
-      get_name(), key, value, util::get_current_thread_id());
-
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, key);
-}
-
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::set(const serialization::pimpl::data& key,
               const serialization::pimpl::data& value,
               std::chrono::milliseconds ttl)
@@ -1840,16 +1843,16 @@ IMapImpl::set(const serialization::pimpl::data& key,
       value,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(ttl).count());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_write_and_get_future<void>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::lock(const serialization::pimpl::data& key)
 {
     return lock(key, std::chrono::milliseconds(-1));
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::lock(const serialization::pimpl::data& key,
                std::chrono::milliseconds lease_time)
 {
@@ -1859,7 +1862,7 @@ IMapImpl::lock(const serialization::pimpl::data& key,
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(lease_time).count(),
       lock_reference_id_generator_->get_next_reference_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<bool>
@@ -1892,7 +1895,7 @@ IMapImpl::try_lock(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::unlock(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_unlock_encode(
@@ -1900,15 +1903,15 @@ IMapImpl::unlock(const serialization::pimpl::data& key)
       key,
       util::get_current_thread_id(),
       lock_reference_id_generator_->get_next_reference_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::force_unlock(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_forceunlock_encode(
       get_name(), key, lock_reference_id_generator_->get_next_reference_id());
-    return invoke_on_partition(request, get_partition_id(key));
+    return invoke_and_get_future<void>(request, key);
 }
 
 boost::future<std::string>
@@ -1964,13 +1967,11 @@ IMapImpl::add_entry_listener(
                              std::move(entry_event_handler));
 }
 
-boost::future<boost::optional<map::data_entry_view>>
-IMapImpl::get_entry_view_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+IMapImpl::get_entry_view_request(const serialization::pimpl::data& key)
 {
-    auto request = protocol::codec::map_getentryview_encode(
+    return protocol::codec::map_getentryview_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<boost::optional<map::data_entry_view>>(request,
-                                                                        key);
 }
 
 boost::future<bool>
@@ -1978,118 +1979,100 @@ IMapImpl::evict(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::map_evict_encode(
       get_name(), key, util::get_current_thread_id());
-    return invoke_and_get_future<bool>(request, key);
+    return invoke_write_and_get_future<bool>(request, key);
 }
 
 boost::future<protocol::ClientMessage>
 IMapImpl::evict_all()
 {
     auto request = protocol::codec::map_evictall_encode(get_name());
-    return invoke(request);
+    return invoke_and_clear_near_cache(request);
 }
 
-boost::future<EntryVector>
-IMapImpl::get_all_data(int partition_id,
-                       const std::vector<serialization::pimpl::data>& keys)
+void
+IMapImpl::get_all_data(
+  int partition_id,
+  const std::vector<serialization::pimpl::data>& keys,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     auto request = protocol::codec::map_getall_encode(get_name(), keys);
-    return invoke_and_get_future<EntryVector>(request, partition_id);
+    invoke_on_partition(request, partition_id, result);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IMapImpl::key_set_data()
+protocol::ClientMessage
+IMapImpl::key_set_request()
 {
     auto request = protocol::codec::map_keyset_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IMapImpl::key_set_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+IMapImpl::key_set_request(const serialization::pimpl::data& predicate)
 {
     auto request =
       protocol::codec::map_keysetwithpredicate_encode(get_name(), predicate);
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<
-  std::pair<std::vector<serialization::pimpl::data>, query::anchor_data_list>>
-IMapImpl::key_set_for_paging_predicate_data(
+protocol::ClientMessage
+IMapImpl::key_set_request(
   protocol::codec::holder::paging_predicate_holder const& predicate)
 {
-    auto request = protocol::codec::map_keysetwithpagingpredicate_encode(
-      get_name(), predicate);
-    return invoke(request).then(
-      boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-          return get_paging_predicate_response<
-            std::vector<serialization::pimpl::data>>(std::move(f));
-      });
+    return protocol::codec::map_keysetwithpagingpredicate_encode(get_name(),
+                                                                 predicate);
 }
 
-boost::future<EntryVector>
-IMapImpl::entry_set_data()
+protocol::ClientMessage
+IMapImpl::entry_set_request()
 {
     auto request = protocol::codec::map_entryset_encode(get_name());
-    return invoke_and_get_future<EntryVector>(request);
+    return request;
 }
 
-boost::future<EntryVector>
-IMapImpl::entry_set_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+IMapImpl::entry_set_request(const serialization::pimpl::data& predicate)
 {
     auto request =
       protocol::codec::map_entrieswithpredicate_encode(get_name(), predicate);
-    return invoke_and_get_future<EntryVector>(request);
+    return request;
 }
 
-boost::future<std::pair<EntryVector, query::anchor_data_list>>
-IMapImpl::entry_set_for_paging_predicate_data(
+protocol::ClientMessage
+IMapImpl::entry_set_request(
   protocol::codec::holder::paging_predicate_holder const& predicate)
 {
-    auto request = protocol::codec::map_entrieswithpagingpredicate_encode(
-      get_name(), predicate);
-    return invoke(request).then(
-      boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-          return get_paging_predicate_response<EntryVector>(std::move(f));
-      });
+    return protocol::codec::map_entrieswithpagingpredicate_encode(get_name(),
+                                                                  predicate);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IMapImpl::values_data()
+protocol::ClientMessage
+IMapImpl::values_request()
 {
     auto request = protocol::codec::map_values_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-IMapImpl::values_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+IMapImpl::values_request(const serialization::pimpl::data& predicate)
 {
     auto request =
       protocol::codec::map_valueswithpredicate_encode(get_name(), predicate);
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<
-  std::pair<std::vector<serialization::pimpl::data>, query::anchor_data_list>>
-IMapImpl::values_for_paging_predicate_data(
+protocol::ClientMessage
+IMapImpl::values_request(
   protocol::codec::holder::paging_predicate_holder const& predicate)
 {
-    auto request = protocol::codec::map_valueswithpagingpredicate_encode(
-      get_name(), predicate);
-    return invoke(request).then(
-      boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-          return get_paging_predicate_response<
-            std::vector<serialization::pimpl::data>>(std::move(f));
-      });
+    return protocol::codec::map_valueswithpagingpredicate_encode(get_name(),
+                                                                 predicate);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::add_index_data(const config::index_config& config)
 {
     auto request = protocol::codec::map_addindex_encode(get_name(), config);
-    return invoke(request);
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<int>
@@ -2106,53 +2089,48 @@ IMapImpl::is_empty()
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<protocol::ClientMessage>
-IMapImpl::put_all_data(int partition_id, const EntryVector& entries)
+void
+IMapImpl::put_all_data(
+  int partition_id,
+  const EntryVector& entries,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     auto request =
       protocol::codec::map_putall_encode(get_name(), entries, true);
-    return invoke_on_partition(request, partition_id);
+    invoke_on_partition(request, partition_id, result);
 }
 
 boost::future<protocol::ClientMessage>
 IMapImpl::clear_data()
 {
     auto request = protocol::codec::map_clear_encode(get_name());
-    return invoke(request);
+    return invoke_and_clear_near_cache(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::execute_on_key_data(const serialization::pimpl::data& key,
-                              const serialization::pimpl::data& processor)
+protocol::ClientMessage
+IMapImpl::execute_on_key_request(const serialization::pimpl::data& key,
+                                 const serialization::pimpl::data& processor)
 {
-    auto request = protocol::codec::map_executeonkey_encode(
+    return protocol::codec::map_executeonkey_encode(
       get_name(), processor, key, util::get_current_thread_id());
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request, get_partition_id(key));
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-IMapImpl::submit_to_key_data(const serialization::pimpl::data& key,
-                             const serialization::pimpl::data& processor)
+protocol::ClientMessage
+IMapImpl::submit_to_key_request(const serialization::pimpl::data& key,
+                                const serialization::pimpl::data& processor)
 {
-    auto request = protocol::codec::map_submittokey_encode(
+    return protocol::codec::map_submittokey_encode(
       get_name(), processor, key, util::get_current_thread_id());
-    return invoke_on_partition(request, get_partition_id(key))
-      .then(boost::launch::sync, [](boost::future<protocol::ClientMessage> f) {
-          auto msg = f.get();
-          msg.skip_frame();
-          return msg.get_nullable<serialization::pimpl::data>();
-      });
 }
 
-boost::future<EntryVector>
-IMapImpl::execute_on_keys_data(
+protocol::ClientMessage
+IMapImpl::execute_on_keys_request(
   const std::vector<serialization::pimpl::data>& keys,
   const serialization::pimpl::data& processor)
 {
     auto request =
       protocol::codec::map_executeonkeys_encode(get_name(), processor, keys);
-    return invoke_and_get_future<EntryVector>(request);
+    return request;
 }
 
 boost::future<protocol::ClientMessage>
@@ -2163,23 +2141,23 @@ IMapImpl::remove_interceptor(const std::string& id)
     return invoke(request);
 }
 
-boost::future<EntryVector>
-IMapImpl::execute_on_entries_data(
+protocol::ClientMessage
+IMapImpl::execute_on_entries_request(
   const serialization::pimpl::data& entry_processor)
 {
     auto request =
       protocol::codec::map_executeonallkeys_encode(get_name(), entry_processor);
-    return invoke_and_get_future<EntryVector>(request);
+    return request;
 }
 
-boost::future<EntryVector>
-IMapImpl::execute_on_entries_data(
+protocol::ClientMessage
+IMapImpl::execute_on_entries_request(
   const serialization::pimpl::data& entry_processor,
   const serialization::pimpl::data& predicate)
 {
     auto request = protocol::codec::map_executewithpredicate_encode(
       get_name(), entry_processor, predicate);
-    return invoke_and_get_future<EntryVector>(request);
+    return request;
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -2331,8 +2309,8 @@ TransactionalQueueImpl::offer(const serialization::pimpl::data& e,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalQueueImpl::poll_data(std::chrono::milliseconds timeout)
+protocol::ClientMessage
+TransactionalQueueImpl::poll_request(std::chrono::milliseconds timeout)
 {
     auto request = protocol::codec::transactionalqueue_poll_encode(
       get_name(),
@@ -2340,8 +2318,7 @@ TransactionalQueueImpl::poll_data(std::chrono::milliseconds timeout)
       util::get_current_thread_id(),
       std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<int>
@@ -2391,12 +2368,11 @@ ISetImpl::contains(const serialization::pimpl::data& element)
     return invoke_and_get_future<bool>(request, partition_id_);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-ISetImpl::to_array_data()
+protocol::ClientMessage
+ISetImpl::to_array_request()
 {
     auto request = protocol::codec::set_getall_encode(get_name());
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request, partition_id_);
+    return request;
 }
 
 boost::future<bool>
@@ -2448,7 +2424,7 @@ boost::future<void>
 ISetImpl::clear()
 {
     auto request = protocol::codec::set_clear_encode(get_name());
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 std::shared_ptr<spi::impl::ListenerMessageCodec>
@@ -2491,7 +2467,7 @@ boost::future<void>
 ITopicImpl::publish(const serialization::pimpl::data& data)
 {
     auto request = protocol::codec::topic_publish_encode(get_name(), data);
-    return to_void_future(invoke_on_partition(request, partition_id_));
+    return invoke_and_get_future<void>(request, partition_id_);
 }
 
 boost::future<boost::uuids::uuid>
