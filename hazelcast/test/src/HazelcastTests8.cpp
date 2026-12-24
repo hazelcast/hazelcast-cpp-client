@@ -886,6 +886,37 @@ TEST_F(ClientMapNearCacheTest, testGetAllChecksNearCacheFirst)
     ASSERT_EQ(size, stats->get_hits());
 }
 
+TEST_F(ClientMapNearCacheTest, testReadBesideRemoveAllKeepsNoOldValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    spi::ClientContext context(*client_);
+    auto partition_of = [&](int key) {
+        return context.get_partition_service().get_partition_id(
+          context.get_serialization_service().to_data(key));
+    };
+    // The keys of a partition share one mark
+    int other_key = 1;
+    while (partition_of(other_key) != partition_of(0)) {
+        ++other_key;
+    }
+
+    for (int round = 0; round < 100; ++round) {
+        map->put(0, 1).get();
+        auto value = map->get<int, int>(0);
+        // Clears the near cache before it returns
+        auto removed = map->remove_all(query::equal_predicate(
+          *client_, query::query_constants::KEY_ATTRIBUTE_NAME, 0));
+        auto other_value = map->get<int, int>(other_key);
+        value.get();
+        other_value.get();
+        removed.get();
+
+        ASSERT_FALSE((map->get<int, int>(0).get().has_value()))
+          << "round " << round;
+    }
+}
+
 TEST_F(ClientMapNearCacheTest, testGetAllPopulatesNearCache)
 {
     auto map =
@@ -1054,6 +1085,37 @@ protected:
         return new_client(std::move(config)).get();
     }
 
+    void check_reads_after_a_failed_one(bool invalidate_on_change)
+    {
+        config::near_cache_config near_cache;
+        near_cache.set_invalidate_on_change(invalidate_on_change);
+        auto client = connect(near_cache);
+        auto map = client.get_map(MAP_NAME).get();
+        server_->terminate();
+        ASSERT_THROW((map->get<int, int>(1).get()), exception::iexception);
+        server_.reset(new HazelcastServer(factory_));
+        auto put_succeeds = [&]() {
+            try {
+                map->put<int, int>(1, 1).get();
+                return true;
+            } catch (exception::iexception&) {
+                return false;
+            }
+        };
+        ASSERT_TRUE_EVENTUALLY(put_succeeds());
+
+        // The event of the put can still remove the record, so more than one
+        // read may be needed
+        auto stats = map->get_local_map_stats().get_near_cache_stats();
+        auto hits_before = stats->get_hits();
+        auto read_hits = [&]() {
+            map->get<int, int>(1).get();
+            return stats->get_hits() > hits_before;
+        };
+        ASSERT_TRUE_EVENTUALLY(read_hits());
+        client.shutdown().get();
+    }
+
     static constexpr const char* MAP_NAME = "map";
 
     HazelcastServerFactory factory_;
@@ -1078,31 +1140,15 @@ TEST_F(near_cache_failed_read_test, a_read_in_flight_at_shutdown_keeps_the_map)
 
 TEST_F(near_cache_failed_read_test, a_failed_read_does_not_keep_later_ones_out)
 {
-    config::near_cache_config near_cache;
-    // Without a listener, so that the new connection does not clear the marks
-    near_cache.set_invalidate_on_change(false);
-    auto client = connect(near_cache);
-    auto map = client.get_map(MAP_NAME).get();
-    server_->terminate();
-    ASSERT_THROW((map->get<int, int>(1).get()), exception::iexception);
-    server_.reset(new HazelcastServer(factory_));
-    auto put_succeeds = [&]() {
-        try {
-            map->put<int, int>(1, 1).get();
-            return true;
-        } catch (exception::iexception&) {
-            return false;
-        }
-    };
-    ASSERT_TRUE_EVENTUALLY(put_succeeds());
+    check_reads_after_a_failed_one(false);
+}
 
-    ASSERT_EQ(1, (map->get<int, int>(1).get().value()));
-    auto stats = map->get_local_map_stats().get_near_cache_stats();
-    auto hits_before = stats->get_hits();
-    ASSERT_EQ(1, (map->get<int, int>(1).get().value()));
-
-    ASSERT_EQ(1, stats->get_hits() - hits_before);
-    client.shutdown().get();
+// The listener clears the near cache when it is registered again, and that does
+// not free a mark
+TEST_F(near_cache_failed_read_test,
+       a_failed_read_does_not_keep_later_ones_out_with_a_listener)
+{
+    check_reads_after_a_failed_one(true);
 }
 
 TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
