@@ -235,6 +235,9 @@ public:
 
     bool is_needed_without_future() const override { return true; }
 
+    /// Copies each entry into the near cache
+    bool is_costly_to_set() const override { return true; }
+
     bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
                    bool may_block) override
     {

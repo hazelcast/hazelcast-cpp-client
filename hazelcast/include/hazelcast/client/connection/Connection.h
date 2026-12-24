@@ -22,6 +22,7 @@
 #include <boost/asio.hpp>
 #include <boost/unordered/concurrent_flat_map.hpp>
 
+#include "hazelcast/client/spi/impl/response_delivery.h"
 #include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/client/socket.h"
 #include "hazelcast/client/connection/ReadHandler.h"
@@ -49,6 +50,9 @@ namespace spi {
 class ClientContext;
 }
 
+namespace test {
+class map_response_processing_test;
+}
 namespace internal {
 namespace socket {
 class SocketFactory;
@@ -124,7 +128,7 @@ public:
     void start_read();
 
     /// Called by the IO thread after it handled the messages of one read
-    void end_read();
+    void end_read(std::chrono::steady_clock::time_point now);
 
     int get_connection_id() const;
 
@@ -171,6 +175,8 @@ public:
     ReadHandler read_handler;
 
 private:
+    friend class ::hazelcast::client::test::map_response_processing_test;
+
     void log_close();
 
     void inner_close();
@@ -190,10 +196,14 @@ private:
     std::atomic_bool alive_;
     std::atomic<std::chrono::steady_clock::duration> last_write_time_;
     spi::impl::ClientResponseHandler& response_handler_;
-    // Only the IO thread of the connection uses these three: the responses of
+    // Only the IO thread of the connection uses these: the responses of
     // one read go to the response threads together, and the events to the event
     // threads.
     bool offload_responses_ = false;
+    spi::impl::response_delivery response_delivery_;
+    std::size_t responses_of_read_ = 0;
+    // Whether the response threads may get responses now
+    bool may_offload_responses_ = false;
     std::vector<std::shared_ptr<protocol::ClientMessage>> offloaded_responses_;
     std::vector<spi::impl::listener::arrived_event> events_;
     boost::concurrent_flat_map<

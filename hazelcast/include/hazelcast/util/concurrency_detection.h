@@ -24,9 +24,10 @@ namespace util {
 
 /**
  * Tells whether several threads used the client at the same time within the
- * last window. The client then hands writes to the IO threads and responses
- * to the response threads; without concurrency the calling thread writes and
- * the IO thread completes the response, which saves the thread switches.
+ * last window. The client then hands writes to the IO threads, and responses
+ * to the response threads if the thread that reads them has no time for them;
+ * without concurrency the calling thread writes and the thread that reads
+ * always completes the response, which saves the thread switches.
  *
  * Mirrors com.hazelcast.internal.util.ConcurrencyDetection of the Java client.
  */

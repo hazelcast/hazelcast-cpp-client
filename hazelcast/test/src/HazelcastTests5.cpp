@@ -7337,6 +7337,73 @@ TEST_F(write_threads_test, counts_right_when_many_open_and_close_at_once)
               open_many(9));
 }
 
+/**
+ * A thread that reads at a clock of its own.
+ */
+class response_delivery_test : public ::testing::Test
+{
+protected:
+    /**
+     * @param share how much of a processor the thread uses
+     * @param rate responses per second
+     */
+    void read(double share, double rate, std::chrono::milliseconds duration)
+    {
+        const std::chrono::milliseconds step(100);
+        for (auto end = now_ + duration; now_ < end;) {
+            now_ += step;
+            used_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+              step * share);
+            // Not the clock of the thread that runs the test
+            delivery_.count(static_cast<std::size_t>(rate / 10));
+            auto before = delivery_.by_response_threads();
+            delivery_.end_window(now_, used_);
+            changes_ += before != delivery_.by_response_threads();
+        }
+    }
+
+    spi::impl::response_delivery delivery_;
+    spi::impl::response_delivery::clock::time_point now_ =
+      spi::impl::response_delivery::clock::now();
+    std::chrono::nanoseconds used_{ std::chrono::seconds(100) };
+    int changes_{ 0 };
+};
+
+TEST_F(response_delivery_test, stays_with_a_thread_that_has_time)
+{
+    read(0.8, 100000, std::chrono::seconds(60));
+    ASSERT_FALSE(delivery_.by_response_threads());
+    ASSERT_EQ(0, changes_);
+}
+
+TEST_F(response_delivery_test, goes_to_the_response_threads_when_it_is_busy)
+{
+    read(0.95, 200000, std::chrono::milliseconds(300));
+    ASSERT_TRUE(delivery_.by_response_threads());
+
+    // It has less to do now, but there are as many responses
+    read(0.5, 200000, std::chrono::seconds(60));
+    ASSERT_TRUE(delivery_.by_response_threads());
+    ASSERT_EQ(1, changes_);
+}
+
+TEST_F(response_delivery_test, comes_back_when_there_are_fewer_responses)
+{
+    read(0.95, 200000, std::chrono::seconds(2));
+    read(0.4, 100000, std::chrono::seconds(2));
+    ASSERT_FALSE(delivery_.by_response_threads());
+}
+
+TEST_F(response_delivery_test, changes_once_a_second_at_most)
+{
+    for (int i = 0; i < 100; ++i) {
+        read(0.95, 200000, std::chrono::milliseconds(100));
+        read(0.1, 1000, std::chrono::milliseconds(100));
+    }
+    ASSERT_LT(0, changes_);
+    ASSERT_GE(20, changes_);
+}
+
 #if defined(BOOST_ASIO_HAS_TIMERFD)
 TEST(write_pause_test, goes_on_after_each_pause)
 {
@@ -7836,10 +7903,166 @@ protected:
           .get_concurrency_detection();
     }
 
+    static bool has_threads() { return std::get<0>(GetParam()) > 0; }
+
+    static bool is_dynamic() { return std::get<1>(GetParam()); }
+
+    /// As if several threads used the client all the time
+    void detect_for_long()
+    {
+        detection().on_detected(
+          util::concurrency_detection::now() +
+          std::chrono::nanoseconds(std::chrono::minutes(5)).count());
+    }
+
+    /// Tells which thread stored the response
+    class thread_result : public spi::impl::invocation_result
+    {
+    public:
+        explicit thread_result(bool is_costly)
+          : is_costly_(is_costly)
+        {
+        }
+        void set_owner(std::shared_ptr<void>) override {}
+        bool is_needed_without_future() const override { return true; }
+        bool is_costly_to_set() const override { return is_costly_; }
+        bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                       bool) override
+        {
+            thread_.set_value(std::this_thread::get_id());
+            return true;
+        }
+        bool set_exception(const boost::exception_ptr& e, bool) override
+        {
+            thread_.set_exception(e);
+            return true;
+        }
+        void abandon() override {}
+
+        boost::promise<std::thread::id> thread_;
+
+    private:
+        const bool is_costly_;
+    };
+
+    /// Reads key 1
+    boost::future<std::thread::id> thread_of_response(bool is_costly)
+    {
+        spi::ClientContext context(*client_);
+        auto key = context.get_serialization_service().to_data<int>(1);
+        auto to = boost::make_shared<thread_result>(is_costly);
+        auto future = to->thread_.get_future();
+        auto request = protocol::codec::map_get_encode(
+          map_->get_name(), key, util::get_current_thread_id());
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            context,
+            request,
+            map_->get_name(),
+            context.get_partition_service().get_partition_id(key)),
+          to);
+        return future;
+    }
+
+    /// The one to the member which has key 1. The client opens it a moment
+    /// after it started if it connected to the other member first.
+    std::shared_ptr<connection::Connection> connection_of_key()
+    {
+        spi::ClientContext context(*client_);
+        auto key = context.get_serialization_service().to_data<int>(1);
+        auto& partitions = context.get_partition_service();
+        auto partition = partitions.get_partition_id(key);
+        for (int i = 0; i < 3000; ++i) {
+            auto connection = context.get_connection_manager().get_connection(
+              partitions.get_partition_owner(partition));
+            if (connection) {
+                return connection;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        throw std::runtime_error("no connection to the owner of the key");
+    }
+
+    /// Runs it on the thread which reads that connection
+    template<typename F>
+    auto run_on_reader(F f) -> decltype(f())
+    {
+        auto task = std::make_shared<std::packaged_task<decltype(f())()>>(f);
+        auto result = task->get_future();
+        boost::asio::post(connection_of_key()->get_socket().get_executor(),
+                          [task]() { (*task)(); });
+        return result.get();
+    }
+
+    /// Keeps the only IO thread from reading until all responses are there
+    std::size_t count_by_reader_in_one_read(std::size_t responses)
+    {
+        auto release = std::make_shared<std::promise<void>>();
+        auto reader = std::make_shared<std::promise<std::thread::id>>();
+        boost::asio::post(connection_of_key()->get_socket().get_executor(),
+                          [release, reader]() {
+                              reader->set_value(std::this_thread::get_id());
+                              release->get_future().wait();
+                          });
+        auto reader_id = reader->get_future().get();
+        std::vector<boost::future<std::thread::id>> threads;
+        for (std::size_t i = 0; i < responses; ++i) {
+            threads.push_back(thread_of_response(false));
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        release->set_value();
+
+        std::size_t by_reader = 0;
+        for (auto& thread : threads) {
+            by_reader += thread.get() == reader_id;
+        }
+        return by_reader;
+    }
+
+    /// Lasts, since it is told at a time to come
+    /// @return whether it is so now
+    bool set_reader_busy(bool is_busy)
+    {
+        auto connection = connection_of_key();
+        auto now = later_ += std::chrono::seconds(10);
+        return run_on_reader([connection, now, is_busy]() {
+            auto& delivery = connection->response_delivery_;
+            const std::chrono::milliseconds window(100);
+            auto used = delivery.used_before_;
+            delivery.end_window(now, used);
+            delivery.count(is_busy ? 1000 : 0);
+            delivery.end_window(now + window,
+                                used + (is_busy ? window : 0 * window));
+            return delivery.by_response_threads() == is_busy;
+        });
+    }
+
+    spi::impl::response_delivery::clock::time_point last_window_of_reader()
+    {
+        auto connection = connection_of_key();
+        return run_on_reader([connection]() {
+            return connection->response_delivery_.window_start_;
+        });
+    }
+
+    static std::chrono::nanoseconds time_used_while_busy()
+    {
+        using delivery = spi::impl::response_delivery;
+        auto before = delivery::used_by_this_thread();
+        auto end = delivery::clock::now() + std::chrono::seconds(10);
+        // The clock of a thread moves in steps of 16 ms on some platforms
+        while (delivery::used_by_this_thread() == before &&
+               delivery::clock::now() < end) {
+        }
+        return delivery::used_by_this_thread() - before;
+    }
+
     static HazelcastServer* member_;
     static HazelcastServer* second_member_;
     std::unique_ptr<hazelcast_client> client_;
     std::shared_ptr<imap> map_;
+    spi::impl::response_delivery::clock::time_point later_ =
+      spi::impl::response_delivery::clock::now() + std::chrono::minutes(5);
 };
 
 HazelcastServer* map_response_processing_test::member_ = nullptr;
@@ -7997,6 +8220,129 @@ TEST_P(map_response_processing_test, every_concurrent_caller_gets_its_response)
         t.join();
     }
     ASSERT_EQ(0, failures);
+}
+
+TEST_P(map_response_processing_test, response_threads_help_a_busy_thread_only)
+{
+    auto& handler = spi::ClientContext(*client_)
+                      .get_invocation_service()
+                      .get_response_handler();
+    const bool has_threads = std::get<0>(GetParam()) > 0;
+    const bool is_dynamic = std::get<1>(GetParam());
+
+    ASSERT_EQ(has_threads && !is_dynamic, handler.offloads(false));
+    // Nobody else waits when the client is not used concurrently
+    ASSERT_FALSE(detection().is_detected());
+    ASSERT_EQ(has_threads && !is_dynamic, handler.offloads(true));
+
+    // Lasts for some time
+    auto later = util::concurrency_detection::now() +
+                 std::chrono::nanoseconds(std::chrono::seconds(30)).count();
+    detection().on_detected(later);
+    ASSERT_EQ(has_threads && !is_dynamic, handler.offloads(false));
+    ASSERT_EQ(has_threads, handler.offloads(true));
+}
+
+TEST_P(map_response_processing_test, a_costly_result_keeps_no_other_waiting)
+{
+    detect_for_long();
+    auto reader = run_on_reader([]() { return std::this_thread::get_id(); });
+    ASSERT_EQ(!has_threads(), reader == thread_of_response(true).get());
+    if (is_dynamic()) {
+        ASSERT_EQ(reader, thread_of_response(false).get());
+    }
+}
+
+TEST_P(map_response_processing_test,
+       the_reader_leaves_most_of_a_burst_to_others)
+{
+    detect_for_long();
+    constexpr std::size_t burst = 300;
+    auto by_reader = count_by_reader_in_one_read(burst);
+
+    if (!has_threads()) {
+        ASSERT_EQ(burst, by_reader);
+    } else if (!is_dynamic()) {
+        ASSERT_EQ(0U, by_reader);
+    } else {
+        // More than once so many if the burst came with more than one read
+        ASSERT_LE(spi::impl::response_delivery::MOST_OF_ONE_READ, by_reader);
+        ASSERT_GT(burst / 2, by_reader);
+    }
+}
+
+TEST_P(map_response_processing_test,
+       a_busy_reader_leaves_all_responses_to_others)
+{
+    detect_for_long();
+    // Not more than the reader may deliver in one read
+    constexpr std::size_t few = 10;
+
+    ASSERT_TRUE(set_reader_busy(true));
+    ASSERT_EQ(has_threads() ? 0U : few, count_by_reader_in_one_read(few));
+
+    ASSERT_TRUE(set_reader_busy(false));
+    ASSERT_EQ(has_threads() && !is_dynamic() ? 0U : few,
+              count_by_reader_in_one_read(few));
+}
+
+TEST_P(map_response_processing_test, each_read_tells_how_busy_the_reader_is)
+{
+    auto before = last_window_of_reader();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    ASSERT_EQ("one", (map_->get<int, std::string>(1).get().value()));
+
+    // The state is written after the response is delivered; this runs later
+    ASSERT_LT(before, last_window_of_reader());
+#if defined(BOOST_CHRONO_HAS_THREAD_CLOCK)
+    ASSERT_LT(std::chrono::nanoseconds(0), time_used_while_busy());
+#endif
+}
+
+TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
+{
+    std::atomic<int> sent{ 0 };
+    std::atomic<int> not_ended{ 0 };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&]() {
+            std::vector<boost::future<boost::optional<std::string>>> calls;
+            try {
+                while (true) {
+                    calls.clear();
+                    for (int i = 0; i < 16; ++i) {
+                        calls.push_back(map_->get<int, std::string>(1));
+                        ++sent;
+                    }
+                    for (auto& call : calls) {
+                        if (call.wait_for(boost::chrono::seconds(30)) !=
+                            boost::future_status::ready) {
+                            ++not_ended;
+                            return;
+                        }
+                        call.get();
+                    }
+                }
+            } catch (std::exception&) {
+                // The client is shut down
+            }
+            for (auto& call : calls) {
+                if (call.valid() && call.wait_for(boost::chrono::seconds(30)) !=
+                                      boost::future_status::ready) {
+                    ++not_ended;
+                }
+            }
+        });
+    }
+    ASSERT_TRUE_EVENTUALLY(sent > 2000);
+
+    client_->shutdown().get();
+
+    for (auto& t : threads) {
+        t.join();
+    }
+    ASSERT_EQ(0, not_ended);
 }
 
 TEST_P(map_response_processing_test, sequential_use_is_not_detected)

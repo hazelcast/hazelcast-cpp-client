@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 
+#include <boost/chrono/thread_clock.hpp>
 #include <boost/uuid/uuid_hash.hpp>
 #include <boost/functional/hash.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -1195,9 +1196,62 @@ ClientResponseHandler::shutdown()
 }
 
 bool
-ClientResponseHandler::offloads() const
+ClientResponseHandler::offloads(bool busy) const
 {
-    return !queues_.empty() && (!dynamic_ || detection_.is_detected());
+    return !queues_.empty() &&
+           (!dynamic_ || (busy && detection_.is_detected()));
+}
+
+constexpr std::chrono::milliseconds response_delivery::WINDOW;
+constexpr std::size_t response_delivery::MOST_OF_ONE_READ;
+
+response_delivery::response_delivery()
+#if defined(BOOST_CHRONO_HAS_THREAD_CLOCK)
+  : by_response_threads_(false)
+#else
+  : by_response_threads_(true)
+#endif
+{
+}
+
+std::chrono::nanoseconds
+response_delivery::used_by_this_thread()
+{
+#if defined(BOOST_CHRONO_HAS_THREAD_CLOCK)
+    boost::system::error_code ignored;
+    return std::chrono::nanoseconds(
+      boost::chrono::thread_clock::now(ignored).time_since_epoch().count());
+#else
+    return std::chrono::nanoseconds(0);
+#endif
+}
+
+void
+response_delivery::end_window(clock::time_point now,
+                              std::chrono::nanoseconds used)
+{
+    // More than this leaves hardly any time for reading
+    constexpr double busy = 0.85;
+    // Of the responses when it was busy. Fewer are no work for two threads.
+    constexpr double fewer = 0.7;
+    constexpr std::chrono::seconds between_changes{ 1 };
+
+    auto seconds = std::chrono::duration<double>(now - window_start_).count();
+    auto rate = static_cast<double>(responses_) / seconds;
+    auto share =
+      std::chrono::duration<double>(used - used_before_).count() / seconds;
+    bool is_first = window_start_ == clock::time_point();
+    window_start_ = now;
+    used_before_ = used;
+    responses_ = 0;
+    if (is_first || now - changed_at_ < between_changes) {
+        return;
+    }
+    if (by_response_threads_ ? rate < rate_at_change_ * fewer : share > busy) {
+        by_response_threads_ = !by_response_threads_;
+        rate_at_change_ = rate;
+        changed_at_ = now;
+    }
 }
 
 ResponseEntry::ResponseEntry(std::shared_ptr<protocol::ClientMessage> response)
@@ -1209,10 +1263,11 @@ ResponseEntry::ResponseEntry(std::shared_ptr<protocol::ClientMessage> response)
 {
 }
 
-void
-ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message)
+bool
+ClientResponseHandler::process(std::shared_ptr<protocol::ClientMessage> message,
+                               bool may_leave)
 {
-    process_response(ResponseEntry{ std::move(message) });
+    return process_response(ResponseEntry{ std::move(message) }, may_leave);
 }
 
 void
@@ -1221,25 +1276,15 @@ ClientResponseHandler::enqueue(
 {
     bool awake = false;
     auto& q = *queues_[pick_queue(awake)];
-    if (dynamic_ && !awake && messages.size() == 1) {
+    if (dynamic_ && !awake && messages.size() == 1 &&
+        process(messages.front(), true)) {
         // Waking a thread for one response costs this thread as much as
         // waking the caller, and the response one more thread switch.
-        process(std::move(messages.front()));
         messages.clear();
         return;
     }
-    bool wake = false;
-    {
-        std::lock_guard<std::mutex> lock(q.mutex);
-        for (auto& message : messages) {
-            q.entries.emplace_back(std::move(message));
-        }
-        q.pending.store(true, std::memory_order_release);
-        wake = q.sleeping.load(std::memory_order_relaxed);
-    }
-    if (wake) {
-        q.cv.notify_one();
-    }
+    q.add(std::make_move_iterator(messages.begin()),
+          std::make_move_iterator(messages.end()));
     messages.clear();
 }
 
@@ -1331,14 +1376,15 @@ ClientResponseHandler::run(int thread_index)
             window_start = now;
         }
         for (auto& entry : batch) {
-            process_response(entry);
+            process_response(entry, false);
         }
         batch.clear();
     }
 }
 
-void
-ClientResponseHandler::process_response(const ResponseEntry& entry)
+bool
+ClientResponseHandler::process_response(const ResponseEntry& entry,
+                                        bool may_leave)
 {
     try {
         auto flags = entry.flags;
@@ -1356,7 +1402,7 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
             if (source_invocation) {
                 source_invocation->notify_backup();
             }
-            return;
+            return true;
         }
 
         auto invocation =
@@ -1369,7 +1415,11 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
                 boost::format(
                   "No invocation for correlationId: %1%. Dropping response.") %
                 entry.correlation_id));
-            return;
+            return true;
+        }
+
+        if (may_leave && invocation->is_costly_to_deliver()) {
+            return false;
         }
 
         if (protocol::codec::ErrorCodec::EXCEPTION_MESSAGE_TYPE ==
@@ -1393,6 +1443,7 @@ ClientResponseHandler::process_response(const ResponseEntry& entry)
                    "Failed to process response for correlationId %1%. %2%") %
                  entry.correlation_id % e.what()));
     }
+    return true;
 }
 
 DefaultAddressProvider::DefaultAddressProvider(
@@ -2115,6 +2166,7 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
 {
     self->result_ = result;
     self->has_result_ = true;
+    self->is_costly_to_deliver_ = result->is_costly_to_set();
     if (result->is_needed_without_future()) {
         self->kept_result_ = result;
     } else {

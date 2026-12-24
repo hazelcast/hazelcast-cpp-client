@@ -193,6 +193,9 @@ public:
 
     void wait_invoked() const;
 
+    /// @see invocation_result::is_costly_to_set
+    bool is_costly_to_deliver() const { return is_costly_to_deliver_; }
+
     void set_send_connection(
       const std::shared_ptr<connection::Connection>& send_connection);
 
@@ -293,6 +296,7 @@ private:
      */
     boost::shared_ptr<invocation_result> kept_result_;
     bool has_result_{ false };
+    bool is_costly_to_deliver_{ false };
     std::atomic_bool result_delivered_{ false };
     bool urgent_;
     bool smart_routing_;

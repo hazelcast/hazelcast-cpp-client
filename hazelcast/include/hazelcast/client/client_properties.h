@@ -214,18 +214,25 @@ public:
      * Number of threads which process the responses of invocations. The default
      * is 4. With 0 the IO thread which reads a response also processes it.
      * Continuations attached to a future never run on the IO threads or the
-     * response threads, regardless of this setting.
+     * response threads, regardless of this setting. Of the application, only a
+     * log handler can run there, and the destructor of a value if its future
+     * is dropped at the very moment when the response is delivered.
      */
     static const std::string RESPONSE_THREAD_COUNT;
     static const std::string RESPONSE_THREAD_COUNT_DEFAULT;
 
     /**
-     * If true, which is the default, the IO thread processes a response itself
-     * unless several threads used the client at the same time in the last 100
-     * milliseconds; only then do the response threads process the responses.
-     * Even then the IO thread processes a response which arrives alone while
-     * every response thread sleeps. A thread switch costs more than it saves
-     * when the client is not busy.
+     * If true, which is the default, the IO thread processes the responses
+     * itself as long as it has time for that: a thread switch costs more than
+     * it saves. If several threads used the client at the same time in the last
+     * 100 milliseconds, it leaves to the response threads:
+     * - all responses of a connection once it is busy for more than 85% of the
+     *   time, until less than 70% as many of them arrive as at that moment. A
+     *   response which arrives alone while every response thread sleeps is
+     *   still its own;
+     * - the responses after the first 16 which it reads at once, since its
+     *   other connections wait meanwhile;
+     * - the values of a get_all which go into a near cache.
      * If false, the response threads process every response. Has no effect when
      * hazelcast.client.response.thread.count is 0.
      */

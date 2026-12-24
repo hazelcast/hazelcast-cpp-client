@@ -72,11 +72,20 @@ public:
 
     void shutdown();
 
-    /// True if the response threads process the responses now
-    bool offloads() const;
+    /**
+     * @param busy whether the reading thread has no time to process responses
+     * @return true if the response threads process the responses now
+     */
+    bool offloads(bool busy) const;
 
-    /// Processes the response on the calling thread
-    void process(std::shared_ptr<protocol::ClientMessage> message);
+    /**
+     * Processes the response on the calling thread
+     * @param may_leave whether to leave a response with which there is much to
+     * do to a response thread
+     * @return false if it was left: then it has to be queued
+     */
+    bool process(std::shared_ptr<protocol::ClientMessage> message,
+                 bool may_leave);
 
     /**
      * Queues the responses to one response thread, with one lock and at most
@@ -89,6 +98,24 @@ public:
 private:
     struct ResponseQueue
     {
+        /// Wakes the thread if it sleeps
+        template<typename Iterator>
+        void add(Iterator begin, Iterator end)
+        {
+            bool wake = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (; begin != end; ++begin) {
+                    entries.emplace_back(*begin);
+                }
+                pending.store(true, std::memory_order_release);
+                wake = sleeping.load(std::memory_order_relaxed);
+            }
+            if (wake) {
+                cv.notify_one();
+            }
+        }
+
         std::mutex mutex;
         std::condition_variable cv;
         std::vector<ResponseEntry> entries;
@@ -106,7 +133,7 @@ private:
      */
     size_t pick_queue(bool& awake);
 
-    void process_response(const ResponseEntry& entry);
+    bool process_response(const ResponseEntry& entry, bool may_leave);
 
     ClientInvocationServiceImpl& invocation_service_;
     logger& logger_;

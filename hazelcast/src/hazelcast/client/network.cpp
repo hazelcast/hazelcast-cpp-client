@@ -1253,7 +1253,8 @@ ReadHandler::~ReadHandler()
 void
 ReadHandler::handle()
 {
-    last_read_time_ = std::chrono::steady_clock::now().time_since_epoch();
+    auto now = std::chrono::steady_clock::now();
+    last_read_time_ = now.time_since_epoch();
 
     if (byte_buffer.position() == 0)
         return;
@@ -1266,7 +1267,7 @@ ReadHandler::handle()
     connection_.start_read();
     while (byte_buffer.has_remaining() && builder_.on_data(byte_buffer)) {
     }
-    connection_.end_read();
+    connection_.end_read(now);
 
     if (byte_buffer.has_remaining()) {
         byte_buffer.compact();
@@ -1521,22 +1522,32 @@ Connection::handle_client_message(
                               protocol::ClientMessage::BACKUP_EVENT_FLAG)) {
         events_.push_back(
           { get_event_handler(message->get_correlation_id()), message });
-    } else if (offload_responses_) {
+        return;
+    }
+    ++responses_of_read_;
+    bool is_one_too_many =
+      may_offload_responses_ &&
+      responses_of_read_ > spi::impl::response_delivery::MOST_OF_ONE_READ;
+    if (offload_responses_ || is_one_too_many ||
+        !response_handler_.process(message, may_offload_responses_)) {
         offloaded_responses_.push_back(message);
-    } else {
-        response_handler_.process(message);
     }
 }
 
 void
 Connection::start_read()
 {
-    offload_responses_ = response_handler_.offloads();
+    responses_of_read_ = 0;
+    may_offload_responses_ = response_handler_.offloads(true);
+    offload_responses_ =
+      may_offload_responses_ && (response_delivery_.by_response_threads() ||
+                                 response_handler_.offloads(false));
 }
 
 void
-Connection::end_read()
+Connection::end_read(std::chrono::steady_clock::time_point now)
 {
+    response_delivery_.on_read(now, responses_of_read_);
     if (!offloaded_responses_.empty()) {
         response_handler_.enqueue(offloaded_responses_);
     }

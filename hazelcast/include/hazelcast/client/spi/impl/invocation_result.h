@@ -93,6 +93,13 @@ public:
      */
     virtual bool is_needed_without_future() const { return false; }
 
+    /**
+     * Whether set_value has much to do, not only to store the response. The
+     * thread that reads the responses of a busy client leaves it to a response
+     * thread then, since other responses would have to wait.
+     */
+    virtual bool is_costly_to_set() const { return false; }
+
     virtual bool set_value(
       const std::shared_ptr<protocol::ClientMessage>& response,
       bool may_block) = 0;
