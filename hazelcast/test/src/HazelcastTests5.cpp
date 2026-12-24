@@ -929,23 +929,21 @@ protected:
 
         f();
 
-        // if near cache is enabled
-        if (nearCacheStatsImpl) {
-            ASSERT_TRUE_EVENTUALLY(
-              initialInvalidationRequests <
-              nearCacheStatsImpl->get_invalidation_requests());
-            // When ttl expires at server, the server sends another
-            // invalidation.
-            ASSERT_EQ_EVENTUALLY(
-              initialInvalidationRequests + 2,
-              nearCacheStatsImpl->get_invalidation_requests());
-        } else {
+        // if near cache is disabled
+        if (!nearCacheStatsImpl) {
             // trigger eviction
             ASSERT_TRUE_EVENTUALLY(
               (!map->get<std::string, std::string>("key1").get().has_value()));
         }
 
         ASSERT_OPEN_EVENTUALLY(expiry);
+        if (nearCacheStatsImpl) {
+            // Two from the client, one from the server for the write and one
+            // for the expiry
+            ASSERT_EQ_EVENTUALLY(
+              initialInvalidationRequests + 4,
+              nearCacheStatsImpl->get_invalidation_requests());
+        }
         ASSERT_TRUE(map->remove_entry_listener(id).get());
     }
 
@@ -3563,6 +3561,71 @@ TEST_P(ClientMapTest, testSubmitToKey)
       employees_->submit_to_key<int, int, EntryMultiplier>(4, processor).get();
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(4 * processor.get_multiplier(), result.value());
+}
+
+TEST_P(ClientMapTest, testEntryProcessorsInvalidateNearCache)
+{
+    auto stats = employees_->get_local_map_stats().get_near_cache_stats();
+    if (!stats) {
+        return;
+    }
+    employees_->put(4, employee("mehmet", 21)).get();
+    EntryMultiplier processor(4);
+    // The invalidation of the put above can arrive late
+    auto cached = [&]() {
+        employees_->get<int, employee>(4).get();
+        return stats->get_owned_entry_count() == 1;
+    };
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->submit_to_key<int, int>(4, processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->execute_on_keys<int, int>({ 4 }, processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_->execute_on_entries<int, int>(processor).get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+
+    ASSERT_TRUE_EVENTUALLY(cached());
+    employees_
+      ->execute_on_entries<int, int>(
+        processor,
+        query::equal_predicate(
+          client_, query::query_constants::KEY_ATTRIBUTE_NAME, 4))
+      .get();
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+}
+
+TEST_P(ClientMapTest, testReadDuringEntryProcessorKeepsNoOldValue)
+{
+    auto stats = employees_->get_local_map_stats().get_near_cache_stats();
+    if (!stats) {
+        return;
+    }
+    auto other_client = new_client(get_config()).get();
+    auto other_map = other_client.get_map(employees_->get_name()).get();
+    EntryMultiplier processor(4);
+    employees_->put(4, employee("mehmet", 21)).get();
+    // The invalidation of the put above can arrive late
+    auto cached = [&]() {
+        employees_->get<int, employee>(4).get();
+        return stats->get_owned_entry_count() == 1;
+    };
+
+    for (bool submit : { false, true }) {
+        // The processor waits on the member for the lock, a read does not
+        other_map->lock(4).get();
+        auto done = submit ? employees_->submit_to_key<int, int>(4, processor)
+                           : employees_->execute_on_key<int, int>(4, processor);
+        ASSERT_TRUE_EVENTUALLY(cached());
+        other_map->unlock(4).get();
+        done.get();
+        ASSERT_EQ(0, stats->get_owned_entry_count()) << "submit " << submit;
+    }
+    other_client.shutdown().get();
 }
 
 TEST_P(ClientMapTest, testExecuteOnNonExistentKey)

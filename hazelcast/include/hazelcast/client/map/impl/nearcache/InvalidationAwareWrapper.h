@@ -18,6 +18,7 @@
 #include "hazelcast/client/internal/nearcache/NearCache.h"
 #include "hazelcast/util/export.h"
 #include "hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h"
+#include "hazelcast/client/monitor/impl/NearCacheStatsImpl.h"
 
 namespace hazelcast {
 namespace client {
@@ -64,6 +65,14 @@ public:
 
     std::shared_ptr<V> get(const std::shared_ptr<K>& key) override
     {
+        // A read that an invalidation has overtaken puts its value into the
+        // near cache before it finds that out and removes it again
+        if (key_state_marker_->is_removed(*key)) {
+            std::static_pointer_cast<monitor::impl::NearCacheStatsImpl>(
+              near_cache_->get_near_cache_stats())
+              ->increment_misses();
+            return nullptr;
+        }
         return near_cache_->get(key);
     }
 

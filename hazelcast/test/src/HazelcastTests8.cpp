@@ -56,6 +56,7 @@
 #include <hazelcast/client/serialization_config.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
+#include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
@@ -565,8 +566,8 @@ TEST_P(
     ASSERT_EQ(1, stats_->get_invalidations());
     auto stats_impl =
       std::static_pointer_cast<monitor::impl::NearCacheStatsImpl>(stats_);
-    // one from local and one from remote
-    ASSERT_EQ_EVENTUALLY(2, stats_impl->get_invalidation_requests());
+    // two from local and one from remote
+    ASSERT_EQ_EVENTUALLY(3, stats_impl->get_invalidation_requests());
 
     int64_t expectedMisses = get_expected_misses_with_local_update_policy();
     int64_t expectedHits = get_expected_hits_with_local_update_policy();
@@ -852,6 +853,45 @@ protected:
                   get_near_cache_stats(client_map)->get_owned_entry_count());
     }
 
+    /**
+     * The responses of the calls are handled after the last handle of the map
+     * is gone. AddressSanitizer reports a continuation that uses the map then.
+     */
+    static void drop_the_map_before_the_responses(
+      const std::function<void(const std::shared_ptr<imap>&)>& send_calls)
+    {
+        auto near_cache = new_no_invalidation_near_cache_config();
+        near_cache.set_name(get_test_name());
+        auto config = get_config();
+        config.add_near_cache_config(near_cache);
+        config.set_executor_pool_size(1);
+        auto client = new_client(std::move(config)).get();
+        auto map = client.get_map(get_test_name()).get();
+        map->put(1, 1).get();
+
+        // Keeps the only thread that handles the responses. Once this runs, no
+        // earlier call holds the map any more.
+        auto started = std::make_shared<boost::latch>(1);
+        auto dropped = std::make_shared<boost::latch>(1);
+        boost::asio::post(spi::ClientContext(client)
+                            .get_client_execution_service()
+                            .get_user_executor()
+                            .get_executor(),
+                          [started, dropped]() {
+                              started->count_down();
+                              dropped->wait_for(boost::chrono::seconds(60));
+                          });
+        ASSERT_OPEN_EVENTUALLY(*started);
+        send_calls(map);
+        // Lets the member answer before the map is destroyed there
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto destroyed = map->destroy();
+        map.reset();
+        dropped->count_down();
+        destroyed.get();
+        client.shutdown().get();
+    }
+
     std::unique_ptr<client_config> client_config_;
     config::near_cache_config near_cache_config_;
     std::unique_ptr<hazelcast_client> client_;
@@ -915,6 +955,193 @@ TEST_F(ClientMapNearCacheTest, testReadBesideRemoveAllKeepsNoOldValue)
         ASSERT_FALSE((map->get<int, int>(0).get().has_value()))
           << "round " << round;
     }
+}
+
+TEST_F(ClientMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto other_client = new_client().get();
+    auto other_map = other_client.get_map(DEFAULT_NEAR_CACHE_NAME).get();
+    auto to_void = [](auto future) {
+        return future.then(boost::launch::sync,
+                           [](decltype(future) f) { f.get(); });
+    };
+    using timeout = std::chrono::milliseconds;
+    struct write
+    {
+        std::string name;
+        std::function<boost::future<void>()> send;
+        boost::optional<int> value_after;
+    };
+    std::vector<write> writes{
+        { "put", [&]() { return to_void(map->put(1, 2)); }, 2 },
+        { "set", [&]() { return map->set(1, 2); }, 2 },
+        { "try_put",
+          [&]() { return to_void(map->try_put(1, 2, timeout(60000))); },
+          2 },
+        { "put_transient",
+          [&]() { return map->put_transient(1, 2, timeout(0)); },
+          2 },
+        { "replace", [&]() { return to_void(map->replace(1, 2)); }, 2 },
+        { "replace if same",
+          [&]() { return to_void(map->replace(1, 1, 2)); },
+          2 },
+        { "remove",
+          [&]() { return to_void(map->remove<int, int>(1)); },
+          boost::none },
+        { "remove if same",
+          [&]() { return to_void(map->remove(1, 1)); },
+          boost::none },
+        { "delete_entry", [&]() { return map->delete_entry(1); }, boost::none },
+        { "try_remove",
+          [&]() { return to_void(map->try_remove(1, timeout(60000))); },
+          boost::none },
+        { "evict", [&]() { return to_void(map->evict(1)); }, boost::none },
+    };
+
+    for (auto& w : writes) {
+        map->put(1, 1).get();
+        // The write waits on the member for the lock, a read does not
+        other_map->lock(1).get();
+        auto done = w.send();
+        auto value = map->get<int, int>(1).get();
+        other_map->unlock(1).get();
+        done.get();
+
+        ASSERT_EQ(boost::make_optional(1), value) << w.name;
+        ASSERT_EQ(w.value_after, (map->get<int, int>(1).get())) << w.name;
+    }
+    other_client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testReadDuringOwnPutIfAbsentKeepsNoOldValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto other_client = new_client().get();
+    auto other_map = other_client.get_map(DEFAULT_NEAR_CACHE_NAME).get();
+
+    other_map->lock(1).get();
+    auto done = map->put_if_absent(1, 2);
+    // The near cache also keeps that there is no value
+    auto value = map->get<int, int>(1).get();
+    other_map->unlock(1).get();
+    done.get();
+
+    ASSERT_FALSE(value.has_value());
+    ASSERT_EQ(boost::make_optional(2), (map->get<int, int>(1).get()));
+    other_client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testReadDuringOwnFailedWriteKeepsNoOldValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto other_client = new_client().get();
+    auto other_map = other_client.get_map(DEFAULT_NEAR_CACHE_NAME).get();
+
+    map->put(1, 1).get();
+    other_map->lock(1).get();
+    auto done = map->set(1, 2);
+    ASSERT_EQ(boost::make_optional(1), (map->get<int, int>(1).get()));
+    // The member fails the writes that wait for a lock of the map
+    other_map->destroy().get();
+    ASSERT_THROW(done.get(), exception::distributed_object_destroyed);
+
+    ASSERT_FALSE((map->get<int, int>(1).get().has_value()));
+    other_client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnRemoveAllKeepsNoOldValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+
+    for (int round = 0; round < 100; ++round) {
+        map->put(0, 1).get();
+        auto removed = map->remove_all(query::equal_predicate(
+          *client_, query::query_constants::KEY_ATTRIBUTE_NAME, 0));
+        // Often reads the value before the member removes it
+        map->get<int, int>(0).get();
+        removed.get();
+
+        ASSERT_FALSE((map->get<int, int>(0).get().has_value()))
+          << "round " << round;
+    }
+}
+
+TEST_F(ClientMapNearCacheTest, testWritesInFlightKeepTheMap)
+{
+    boost::future<boost::optional<int>> written;
+    boost::future<std::unordered_map<int, boost::optional<int>>> processed;
+    boost::future<void> cleared;
+    drop_the_map_before_the_responses([&](const std::shared_ptr<imap>& map) {
+        auto handles = map.use_count();
+        written = map->put<int, int>(1, 2);
+        // An int is no entry processor, so this fails
+        processed = map->execute_on_keys<int, int>({ 1 }, 5);
+        cleared = map->clear();
+        ASSERT_EQ(handles + 3, map.use_count());
+    });
+
+    ASSERT_NO_THROW(written.get());
+    ASSERT_THROW(processed.get(), exception::iexception);
+    ASSERT_NO_THROW(cleared.get());
+}
+
+TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
+{
+    auto near_cache = new_no_invalidation_near_cache_config();
+    near_cache.set_name(get_test_name());
+    auto config = get_config();
+    config.add_near_cache_config(near_cache);
+    config.set_executor_pool_size(1);
+    auto client = new_client(std::move(config)).get();
+    auto thread_of_then = [&](const std::string& map_name) {
+        return client.get_map(map_name)
+          .get()
+          ->evict_all()
+          .then([](boost::future<protocol::ClientMessage> f) {
+              f.get();
+              return std::this_thread::get_id();
+          })
+          .get();
+    };
+
+    auto without_near_cache = thread_of_then("no-near-cache");
+    ASSERT_EQ(without_near_cache, thread_of_then(get_test_name()));
+    client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteGetsTheNewValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+
+    for (int i = 0; i < 100; ++i) {
+        auto written = map->set(1, i);
+        ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
+        written.get();
+        // The next round finds the value in the near cache
+        ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
+    }
+}
+
+TEST_F(ClientMapNearCacheTest, testOwnClearAndEvictAllClearNearCache)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+
+    map->put(1, 1).get();
+    ASSERT_EQ(boost::make_optional(1), (map->get<int, int>(1).get()));
+    map->clear().get();
+    ASSERT_FALSE((map->get<int, int>(1).get().has_value()));
+
+    map->put(1, 1).get();
+    ASSERT_EQ(boost::make_optional(1), (map->get<int, int>(1).get()));
+    map->evict_all().get();
+    ASSERT_FALSE((map->get<int, int>(1).get().has_value()));
 }
 
 TEST_F(ClientMapNearCacheTest, testGetAllPopulatesNearCache)

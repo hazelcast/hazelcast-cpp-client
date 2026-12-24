@@ -151,6 +151,12 @@ KeyStateMarkerImpl::init()
 }
 
 bool
+KeyStateMarkerImpl::is_removed(const serialization::pimpl::data& key)
+{
+    return marks_[get_slot(key)] == REMOVED;
+}
+
+bool
 KeyStateMarkerImpl::cas_state(const serialization::pimpl::data& key,
                               state expect,
                               state update)
@@ -211,6 +217,12 @@ TrueMarkerImpl::force_unmark(const serialization::pimpl::data& /* key */)
 void
 TrueMarkerImpl::init()
 {
+}
+
+bool
+TrueMarkerImpl::is_removed(const serialization::pimpl::data& /* key */)
+{
+    return false;
 }
 
 const std::unique_ptr<KeyStateMarker> KeyStateMarker::TRUE_MARKER =

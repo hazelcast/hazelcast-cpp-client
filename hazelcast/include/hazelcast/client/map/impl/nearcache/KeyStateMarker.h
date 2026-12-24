@@ -53,6 +53,12 @@ public:
 
     virtual void init() = 0;
 
+    /**
+     * @return true while a read is under way that began before an invalidation
+     * and can bring an old value
+     */
+    virtual bool is_removed(const serialization::pimpl::data& key) = 0;
+
     enum state
     {
         UNMARKED,
@@ -75,6 +81,8 @@ public:
     void force_unmark(const serialization::pimpl::data& key) override;
 
     void init() override;
+
+    bool is_removed(const serialization::pimpl::data& key) override;
 };
 } // namespace nearcache
 } // namespace impl

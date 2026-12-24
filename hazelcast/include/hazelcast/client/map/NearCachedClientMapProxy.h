@@ -62,6 +62,26 @@ public:
     {
     }
 
+    boost::future<protocol::ClientMessage> clear_data() override
+    {
+        try {
+            return with_clear_on_user_executor(imap::clear_data());
+        } catch (exception::iexception&) {
+            near_cache_->clear();
+            throw;
+        }
+    }
+
+    boost::future<protocol::ClientMessage> evict_all() override
+    {
+        try {
+            return with_clear_on_user_executor(imap::evict_all());
+        } catch (exception::iexception&) {
+            near_cache_->clear();
+            throw;
+        }
+    }
+
 protected:
     void on_initialize() override
     {
@@ -184,9 +204,7 @@ protected:
       const serialization::pimpl::data& value) override
     {
         try {
-            auto response = imap::remove_internal(key, value);
-            invalidate_near_cache(key);
-            return response;
+            return with_invalidation(imap::remove_internal(key, value), key);
         } catch (exception::iexception&) {
             invalidate_near_cache(key);
             throw;
@@ -197,9 +215,7 @@ protected:
       const serialization::pimpl::data& key_data) override
     {
         try {
-            invalidate_near_cache(key_data);
-            auto response = imap::remove_internal(key_data);
-            return response;
+            return with_invalidation(imap::remove_internal(key_data), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -210,9 +226,7 @@ protected:
       const serialization::pimpl::data& predicate_data) override
     {
         try {
-            auto response = imap::remove_all_internal(predicate_data);
-            near_cache_->clear();
-            return response;
+            return with_clear(imap::remove_all_internal(predicate_data));
         } catch (exception::iexception&) {
             near_cache_->clear();
             throw;
@@ -223,9 +237,7 @@ protected:
       const serialization::pimpl::data& key) override
     {
         try {
-            auto response = imap::delete_internal(key);
-            invalidate_near_cache(key);
-            return response;
+            return with_invalidation(imap::delete_internal(key), key);
         } catch (exception::iexception&) {
             invalidate_near_cache(key);
             throw;
@@ -237,9 +249,8 @@ protected:
       std::chrono::milliseconds timeout) override
     {
         try {
-            auto response = imap::try_remove_internal(key_data, timeout);
-            invalidate_near_cache(key_data);
-            return response;
+            return with_invalidation(
+              imap::try_remove_internal(key_data, timeout), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -252,10 +263,8 @@ protected:
       std::chrono::milliseconds timeout) override
     {
         try {
-            auto response =
-              imap::try_put_internal(key_data, value_data, timeout);
-            invalidate_near_cache(key_data);
-            return response;
+            return with_invalidation(
+              imap::try_put_internal(key_data, value_data, timeout), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -268,9 +277,8 @@ protected:
       std::chrono::milliseconds ttl) override
     {
         try {
-            auto previousValue = imap::put_internal(key_data, value_data, ttl);
-            invalidate_near_cache(key_data);
-            return previousValue;
+            return with_invalidation(
+              imap::put_internal(key_data, value_data, ttl), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -283,10 +291,9 @@ protected:
       std::chrono::milliseconds ttl) override
     {
         try {
-            auto result =
-              imap::try_put_transient_internal(key_data, value_data, ttl);
-            invalidate_near_cache(key_data);
-            return result;
+            return with_invalidation(
+              imap::try_put_transient_internal(key_data, value_data, ttl),
+              key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -299,10 +306,8 @@ protected:
                            std::chrono::milliseconds ttl) override
     {
         try {
-            auto previousValue =
-              imap::put_if_absent_data(key_data, value_data, ttl);
-            invalidate_near_cache(key_data);
-            return previousValue;
+            return with_invalidation(
+              imap::put_if_absent_data(key_data, value_data, ttl), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -315,10 +320,9 @@ protected:
       const serialization::pimpl::data& new_value_data) override
     {
         try {
-            auto result =
-              proxy::IMapImpl::replace(key_data, value_data, new_value_data);
-            invalidate_near_cache(key_data);
-            return result;
+            return with_invalidation(
+              proxy::IMapImpl::replace(key_data, value_data, new_value_data),
+              key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -330,9 +334,8 @@ protected:
       const serialization::pimpl::data& value_data) override
     {
         try {
-            auto value = proxy::IMapImpl::replace_data(key_data, value_data);
-            invalidate_near_cache(key_data);
-            return value;
+            return with_invalidation(
+              proxy::IMapImpl::replace_data(key_data, value_data), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -345,9 +348,8 @@ protected:
       std::chrono::milliseconds ttl) override
     {
         try {
-            auto result = proxy::IMapImpl::set(key_data, value_data, ttl);
-            invalidate_near_cache(key_data);
-            return result;
+            return with_invalidation(
+              proxy::IMapImpl::set(key_data, value_data, ttl), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -358,9 +360,8 @@ protected:
       const serialization::pimpl::data& key_data) override
     {
         try {
-            auto evicted = proxy::IMapImpl::evict(key_data);
-            invalidate_near_cache(key_data);
-            return evicted;
+            return with_invalidation(proxy::IMapImpl::evict(key_data),
+                                     key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
             throw;
@@ -442,11 +443,68 @@ protected:
       const serialization::pimpl::data& processor) override
     {
         try {
-            auto response = imap::execute_on_key_data(key_data, processor);
-            invalidate_near_cache(key_data);
-            return response;
+            return with_invalidation(
+              imap::execute_on_key_data(key_data, processor), key_data);
         } catch (exception::iexception&) {
             invalidate_near_cache(key_data);
+            throw;
+        }
+    }
+
+    boost::future<boost::optional<serialization::pimpl::data>>
+    submit_to_key_internal(const serialization::pimpl::data& key_data,
+                           const serialization::pimpl::data& processor) override
+    {
+        try {
+            return with_invalidation(
+              imap::submit_to_key_internal(key_data, processor), key_data);
+        } catch (exception::iexception&) {
+            invalidate_near_cache(key_data);
+            throw;
+        }
+    }
+
+    boost::future<EntryVector> execute_on_keys_data(
+      const std::vector<serialization::pimpl::data>& keys,
+      const serialization::pimpl::data& processor) override
+    {
+        std::vector<std::shared_ptr<serialization::pimpl::data>> shared_keys;
+        for (const auto& key : keys) {
+            shared_keys.push_back(
+              std::make_shared<serialization::pimpl::data>(key));
+        }
+        try {
+            return with_invalidation(
+              imap::execute_on_keys_data(keys, processor), shared_keys);
+        } catch (exception::iexception&) {
+            for (const auto& key : shared_keys) {
+                invalidate_near_cache(key);
+            }
+            throw;
+        }
+    }
+
+    // The result does not name all entries that the processor changed
+    boost::future<EntryVector> execute_on_entries_data(
+      const serialization::pimpl::data& processor) override
+    {
+        try {
+            return with_clear(imap::execute_on_entries_data(processor));
+        } catch (exception::iexception&) {
+            near_cache_->clear();
+            throw;
+        }
+    }
+
+    boost::future<EntryVector> execute_on_entries_data(
+      const serialization::pimpl::data& processor,
+      const serialization::pimpl::data& predicate) override
+    {
+        try {
+            return with_clear(
+              imap::execute_on_entries_data(processor, predicate));
+        } catch (exception::iexception&) {
+            near_cache_->clear();
             throw;
         }
     }
@@ -456,9 +514,13 @@ protected:
       const EntryVector& entries) override
     {
         try {
-            auto result = imap::put_all_internal(partition_id, entries);
-            invalidate_entries(entries);
-            return result;
+            std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
+            for (const auto& entry : entries) {
+                keys.push_back(
+                  std::make_shared<serialization::pimpl::data>(entry.first));
+            }
+            return with_invalidation(
+              imap::put_all_internal(partition_id, entries), std::move(keys));
         } catch (exception::iexception&) {
             invalidate_entries(entries);
             throw;
@@ -474,6 +536,83 @@ protected:
     }
 
 private:
+    /**
+     * Removes what a write makes old from the near cache, twice:
+     * - Now, when the request is on its way: a read that the caller sends
+     *   without waiting for the write has to go to the member too.
+     * - When the write has completed or failed: a read in between can have
+     *   cached the old value. The returned future is ready after that.
+     *
+     * @param remove must hold this proxy: the client may drop its proxies
+     * before the call completes
+     */
+    template<typename T, typename Remove>
+    static boost::future<T> remove_now_and_on_completion(boost::future<T> call,
+                                                         Remove remove)
+    {
+        remove();
+        return call.then(boost::launch::sync,
+                         [remove = std::move(remove)](boost::future<T> f) {
+                             remove();
+                             return f.get();
+                         });
+    }
+
+    template<typename T>
+    boost::future<T> with_invalidation(boost::future<T> call,
+                                       const serialization::pimpl::data& key)
+    {
+        auto self = this->shared_from_this();
+        auto shared_key = std::make_shared<serialization::pimpl::data>(key);
+        return remove_now_and_on_completion(
+          std::move(call),
+          [self, shared_key]() { self->invalidate_near_cache(shared_key); });
+    }
+
+    template<typename T>
+    boost::future<T> with_invalidation(
+      boost::future<T> call,
+      std::vector<std::shared_ptr<serialization::pimpl::data>> keys)
+    {
+        auto self = this->shared_from_this();
+        return remove_now_and_on_completion(
+          std::move(call), [self, keys = std::move(keys)]() {
+              for (const auto& key : keys) {
+                  self->invalidate_near_cache(key);
+              }
+          });
+    }
+
+    template<typename T>
+    boost::future<T> with_clear(boost::future<T> call)
+    {
+        auto self = this->shared_from_this();
+        return remove_now_and_on_completion(
+          std::move(call), [self]() { self->near_cache_->clear(); });
+    }
+
+    /**
+     * For a future that goes to the application as it is: its then() without a
+     * launch policy uses the user executor, as without a near cache.
+     */
+    boost::future<protocol::ClientMessage> with_clear_on_user_executor(
+      boost::future<protocol::ClientMessage> call)
+    {
+        near_cache_->clear();
+        auto self = this->shared_from_this();
+        auto clear_again = [self](boost::future<protocol::ClientMessage> f) {
+            self->near_cache_->clear();
+            return f.get();
+        };
+        auto& executor = this->get_context()
+                           .get_client_execution_service()
+                           .get_user_executor();
+        if (executor.closed()) {
+            return call.then(boost::launch::sync, std::move(clear_again));
+        }
+        return call.then(executor, std::move(clear_again));
+    }
+
     impl::nearcache::KeyStateMarker* get_key_state_marker()
     {
         return std::static_pointer_cast<

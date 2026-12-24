@@ -37,10 +37,12 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/DefaultNearCache.h>
 #include <hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h>
 #include <hazelcast/client/internal/nearcache/impl/NearCacheRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
+#include <hazelcast/client/map/impl/nearcache/InvalidationAwareWrapper.h>
 #include <hazelcast/client/lifecycle_listener.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/serialization_config.h>
@@ -2777,6 +2779,34 @@ TEST_P(
   evictionTriggeredAndHandledSuccessfullyWithEntryCountMaxSizePolicyAndRandomEvictionPolicy)
 {
     do_eviction_with_entry_count_max_size_policy(GetParam(), config::RANDOM);
+}
+
+TEST_P(NearCacheRecordStoreTest, valueOfReadOvertakenByInvalidationIsNotSeen)
+{
+    using data = serialization::pimpl::data;
+    logger lg{ "", "", logger::level::off, nullptr };
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto cache = std::make_shared<hazelcast::client::internal::nearcache::impl::
+                                    DefaultNearCache<data, data, data>>(
+      DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
+    cache->initialize();
+    hazelcast::client::map::impl::nearcache::InvalidationAwareWrapper<data,
+                                                                      data>
+      near_cache(cache, 1);
+    auto* marker = near_cache.get_key_state_marker();
+    auto key = get_shared_key(1);
+
+    ASSERT_TRUE(marker->try_mark(*key));
+    near_cache.invalidate(key);
+    // The response of the read, before the read looks at its mark
+    near_cache.put(key, get_shared_value(1));
+    ASSERT_FALSE(near_cache.get(key));
+    ASSERT_EQ(1, near_cache.get_near_cache_stats()->get_misses());
+
+    near_cache.invalidate(key);
+    marker->force_unmark(*key);
+    near_cache.put(key, get_shared_value(2));
+    ASSERT_TRUE(near_cache.get(key));
 }
 
 INSTANTIATE_TEST_SUITE_P(BasicStoreTest,

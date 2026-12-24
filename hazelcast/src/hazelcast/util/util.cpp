@@ -363,7 +363,12 @@ namespace util {
 int
 HashUtil::hash_to_index(int hash, int length)
 {
-    Preconditions::check_positive(length, "mod must be larger than 0");
+    // Not Preconditions::check_positive: its message argument would allocate a
+    // string on every call, and this runs for every keyed operation.
+    if (length <= 0) {
+        throw client::exception::illegal_argument(
+          "Preconditions::checkPositive", "mod must be larger than 0");
+    }
 
     if (hash == INT_MIN) {
         hash = 0;

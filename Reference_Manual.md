@@ -2711,6 +2711,8 @@ The actual expiration is performed when a record is accessed: it is checked if t
 
 Invalidation is the process of removing an entry from the Near Cache when its value is updated or it is removed from the original map (to prevent stale reads). See the [Near Cache Invalidation section](https://docs.hazelcast.com/hazelcast/latest/performance/near-cache.html#near-cache-invalidation) in the Hazelcast Reference Manual.
 
+`execute_on_entries` removes all entries of the map from the Near Cache of the client that calls it, also with a predicate or with a processor that only reads.
+
 ### 7.8.3. Pipelining
 
 With the pipelining, you can send multiple
