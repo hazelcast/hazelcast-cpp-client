@@ -2011,6 +2011,28 @@ TEST_F(replicated_map_event_test,
     client.shutdown().get();
 }
 
+// The proxy, and the name in it, can be gone when an event is handled.
+TEST_F(replicated_map_event_test, handler_should_keep_the_name_of_the_map)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    std::string name("my_map");
+    std::string name_of_event;
+    auto handler = create_handler(
+      context,
+      name,
+      entry_listener().on_map_cleared([&name_of_event](map_event&& event) {
+          name_of_event = event.get_name();
+      }));
+
+    name = "freed!";
+    EXPECT_NO_THROW(fire_clear_event(*handler, context.random_uuid()));
+
+    EXPECT_EQ("my_map", name_of_event);
+    client.shutdown().get();
+}
+
 TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
 {
     HazelcastServer server(default_server_factory());

@@ -316,13 +316,13 @@ private:
     {
     public:
         EntryEventHandler(
-          const std::string& instance_name,
+          std::string instance_name,
           spi::impl::ClientClusterServiceImpl& cluster_service,
           serialization::pimpl::SerializationService& serialization_service,
           entry_listener&& listener,
           logger& lg)
           : HANDLER(lg)
-          , instance_name_(instance_name)
+          , instance_name_(std::move(instance_name))
           , cluster_service_(cluster_service)
           , serialization_service_(serialization_service)
           , listener_(std::move(listener))
@@ -444,7 +444,7 @@ private:
         }
 
     private:
-        const std::string& instance_name_;
+        const std::string instance_name_;
         spi::impl::ClientClusterServiceImpl& cluster_service_;
         serialization::pimpl::SerializationService& serialization_service_;
         entry_listener listener_;
