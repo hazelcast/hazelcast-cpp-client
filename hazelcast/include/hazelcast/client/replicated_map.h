@@ -28,6 +28,11 @@
 
 namespace hazelcast {
 namespace client {
+namespace test {
+// Exposed for testing only; granted access to the private event handler.
+class replicated_map_event_test;
+} // namespace test
+
 /**
  * <p>A ReplicatedMap is a map-like data structure with weak consistency
  * and values locally stored on every node of the cluster. </p>
@@ -42,6 +47,7 @@ namespace client {
 class HAZELCAST_API replicated_map : public proxy::ReplicatedMapImpl
 {
     friend class spi::ProxyManager;
+    friend class ::hazelcast::client::test::replicated_map_event_test;
 
 public:
     static constexpr const char* SERVICE_NAME = "hz:impl:replicatedMapService";
@@ -365,9 +371,12 @@ private:
           boost::uuids::uuid uuid,
           int32_t number_of_affected_entries)
         {
-            auto member = cluster_service_.get_member(uuid);
+            auto m = cluster_service_.get_member(uuid);
+            if (!m.has_value()) {
+                m = member(uuid);
+            }
             auto mapEventType = static_cast<entry_event::type>(event_type);
-            map_event mapEvent(std::move(member).value(),
+            map_event mapEvent(std::move(m.value()),
                                mapEventType,
                                instance_name_,
                                number_of_affected_entries);
