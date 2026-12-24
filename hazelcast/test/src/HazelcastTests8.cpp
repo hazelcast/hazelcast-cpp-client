@@ -1131,16 +1131,26 @@ TEST_F(ClientMapNearCacheTest, testEvictAllRunsThenOnTheUserExecutor)
     client.shutdown().get();
 }
 
-TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteGetsTheNewValue)
+TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteIsNoHit)
 {
     auto map =
       get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto stats = get_near_cache_stats(*map);
+    map->put(1, 0).get();
 
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 1; i <= 100; ++i) {
+        map->get<int, int>(1).get();
+        auto hits = stats->get_hits();
+        map->get<int, int>(1).get();
+        ASSERT_EQ(hits + 1, stats->get_hits());
+
+        // The near cache has the old value until the write is sent
         auto written = map->set(1, i);
-        ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
+        auto read = map->get<int, int>(1);
+        ASSERT_EQ(hits + 1, stats->get_hits());
+
         written.get();
-        // The next round finds the value in the near cache
+        read.get();
         ASSERT_EQ(boost::make_optional(i), (map->get<int, int>(1).get()));
     }
 }
