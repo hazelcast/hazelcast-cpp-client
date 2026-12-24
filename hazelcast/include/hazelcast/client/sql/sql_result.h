@@ -353,6 +353,10 @@ private:
 private:
     boost::future<std::shared_ptr<sql_page>> fetch_page();
 
+    /// @param for_client a thread of the client waits for the result, @see
+    /// ClientInvocation::invoke_for_client
+    boost::future<void> close(bool for_client);
+
     template<typename T>
     boost::optional<T> to_object(serialization::pimpl::data data)
     {

@@ -833,6 +833,19 @@ TEST_F(RingbufferTest, readMany_noFilter)
     ASSERT_EQ("3", items[2].get<std::string>().value());
 }
 
+TEST_F(RingbufferTest, first_read_many_with_one_user_thread)
+{
+    client2_ringbuffer_->add(items_[0]).get();
+    auto one_thread_client = connect_with_one_user_thread(get_config());
+    auto buffer = one_thread_client.get_ringbuffer(get_test_name()).get();
+
+    // The first call asks for the capacity
+    ASSERT_TRUE(ends_on_the_only_user_thread(
+      one_thread_client, [buffer]() { return buffer->read_many(0, 1, 1); }));
+
+    one_thread_client.shutdown().get();
+}
+
 // checks if the max count works. So if more results are available than needed,
 // the surplus results should not be read.
 TEST_F(RingbufferTest, readMany_maxCount)
@@ -2095,6 +2108,67 @@ TEST_F(ClientPNCounterConsistencyLostTest,
 
     ASSERT_THROW(pnCounter->add_and_get(5).get(), exception::consistency_lost);
 
+    hz.shutdown().get();
+}
+
+TEST_F(ClientPNCounterConsistencyLostTest,
+       every_replica_is_tried_once_with_one_user_thread)
+{
+    // The members do not replicate, so the others are behind the first target
+    HazelcastServerFactory factory(
+      "hazelcast/test/resources/hazelcast-pncounter-consistency-lost-test.xml");
+    std::vector<std::unique_ptr<HazelcastServer>> members;
+    for (int i = 0; i < 3; ++i) {
+        members.push_back(std::make_unique<HazelcastServer>(factory));
+    }
+    client_config config;
+    config.set_cluster_name("consistency-lost-dev");
+    auto hz = connect_with_one_user_thread(std::move(config));
+    auto counter = hz.get_pn_counter(get_test_name()).get();
+    counter->add_and_get(5).get();
+
+    auto target =
+      boost::to_string(get_current_target_replica_address(counter)->get_uuid());
+    for (auto& m : members) {
+        if (m->get_member().uuid == target) {
+            m->terminate();
+        }
+    }
+    // Both calls go to the lost member first: the thread that finds out and
+    // chooses another one is busy
+    auto busy = keep_user_thread_busy(hz);
+    auto add = counter->add_and_get(5);
+    auto get = counter->get();
+    busy.reset();
+
+    if (add.wait_for(boost::chrono::seconds(60)) !=
+          boost::future_status::ready ||
+        get.wait_for(boost::chrono::seconds(60)) !=
+          boost::future_status::ready) {
+        // Its shutdown could wait for the user thread for ever
+        new hazelcast_client(hz);
+        FAIL() << "a call does not end";
+    }
+    ASSERT_THROW(add.get(), exception::consistency_lost);
+    ASSERT_THROW(get.get(), exception::consistency_lost);
+    hz.shutdown().get();
+}
+
+TEST_F(ClientPNCounterConsistencyLostTest, first_use_with_one_user_thread)
+{
+    HazelcastServerFactory factory(
+      "hazelcast/test/resources/hazelcast-pncounter-consistency-lost-test.xml");
+    HazelcastServer instance(factory);
+    client_config config;
+    config.set_cluster_name("consistency-lost-dev");
+    auto hz = connect_with_one_user_thread(std::move(config));
+    auto counter = hz.get_pn_counter(get_test_name()).get();
+
+    // The first call asks for the number of replicas
+    ASSERT_TRUE(ends_on_the_only_user_thread(
+      hz, [counter]() { return counter->add_and_get(5); }));
+
+    ASSERT_EQ(5, counter->get().get());
     hz.shutdown().get();
 }
 

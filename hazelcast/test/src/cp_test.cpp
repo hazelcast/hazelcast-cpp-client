@@ -1737,35 +1737,6 @@ TEST_F(basic_session_semaphore_test, test_acquire_on_multiple_proxies)
     client2.shutdown().get();
 }
 
-/// Makes the call on the only user thread of a client. If the call does not
-/// end, it blocks that thread, and this returns false.
-template<typename F>
-static bool
-ends_on_the_only_user_thread(hazelcast_client& client, F call)
-{
-    auto result = boost::async(spi::ClientContext(client)
-                                 .get_client_execution_service()
-                                 .get_user_executor(),
-                               std::move(call))
-                    .unwrap();
-    if (result.wait_for(boost::chrono::seconds(60)) !=
-        boost::future_status::ready) {
-        // Its shutdown would wait for the thread for ever, so this client is
-        // never shut down
-        new hazelcast_client(client);
-        return false;
-    }
-    result.get();
-    return true;
-}
-
-static hazelcast_client
-connect_with_one_user_thread(client_config config)
-{
-    config.set_executor_pool_size(1);
-    return new_client(std::move(config)).get();
-}
-
 TEST_F(basic_lock_test, test_first_lock_with_one_user_thread)
 {
     auto client = connect_with_one_user_thread(get_client_config());

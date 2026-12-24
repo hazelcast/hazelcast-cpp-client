@@ -202,7 +202,8 @@ private:
      */
     boost::future<void> close(
       const std::shared_ptr<connection::Connection>& connection,
-      impl::query_id id);
+      impl::query_id id,
+      bool for_client);
 };
 } // namespace sql
 } // namespace client
