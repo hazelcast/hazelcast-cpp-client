@@ -6903,6 +6903,17 @@ TEST_F(near_cache_race_test, no_read_finds_a_value_older_than_a_completed_write)
     for (int t = 0; t < 2; ++t) {
         writers.emplace_back([&, t]() {
             for (int i = 0; i < 20000; ++i) {
+                if (i % 2000 == 0) {
+                    // On few processors no read may find a value between two
+                    // writes, so stop until one did
+                    const int before = hits;
+                    const auto end = std::chrono::steady_clock::now() +
+                                     std::chrono::minutes(1);
+                    while (hits == before &&
+                           std::chrono::steady_clock::now() < end) {
+                        std::this_thread::yield();
+                    }
+                }
                 write_next(t + 2 * (i % (KEYS / 2)));
                 std::this_thread::yield();
             }
