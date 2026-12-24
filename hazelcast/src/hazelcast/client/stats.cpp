@@ -38,6 +38,7 @@
 #include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/client/spi/lifecycle_service.h"
+#include "hazelcast/util/Util.h"
 
 namespace hazelcast {
 namespace client {
@@ -200,12 +201,12 @@ Statistics::PeriodicStatistics::fill_metrics(
         add_stat(stats, "credentials.principal", credential->name());
     }
 
-    auto hw_concurrency = std::thread::hardware_concurrency();
+    auto available_cores = util::get_available_core_count();
     // necessary for compatibility with Management Center 4.0
-    add_stat(stats, "runtime.availableProcessors", hw_concurrency);
+    add_stat(stats, "runtime.availableProcessors", available_cores);
     compressor.add_long(
       { "runtime", "availableProcessors", metrics::probe_unit::COUNT },
-      hw_concurrency);
+      available_cores);
 
     // more gauges can be added here
 }

@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -712,15 +713,67 @@ current_time_nanos()
 int32_t
 get_available_core_count()
 {
+    auto count = static_cast<int32_t>(std::thread::hardware_concurrency());
 #ifdef __linux__
     // hardware_concurrency counts the cores of the host, also if the process
     // may only run on some of them (taskset, a cpuset of a container)
     cpu_set_t cores;
     if (sched_getaffinity(0, sizeof(cores), &cores) == 0) {
-        return CPU_COUNT(&cores);
+        count = CPU_COUNT(&cores);
     }
 #endif
-    return (int32_t)std::thread::hardware_concurrency();
+    // Without control groups there is no quota. The count is 0 if unknown.
+    const auto quota = get_cpu_quota("/proc/self/cgroup", "/sys/fs/cgroup");
+    return quota > 0 && (count == 0 || quota < count) ? quota : count;
+}
+
+int32_t
+get_cpu_quota(const std::string& cgroups_of_process,
+              const std::string& cgroup_root)
+{
+    int64_t cores = 0;
+    std::ifstream lines(cgroups_of_process);
+    std::string line;
+    while (std::getline(lines, line)) {
+        // <id>:<controllers>:<path>, without controllers for version 2
+        const auto first = line.find(':');
+        const auto second =
+          first == std::string::npos ? first : line.find(':', first + 1);
+        if (second == std::string::npos) {
+            continue;
+        }
+        const auto controllers =
+          "," + line.substr(first + 1, second - first - 1) + ",";
+        const bool is_version_2 = controllers == ",,";
+        if (!is_version_2 && controllers.find(",cpu,") == std::string::npos) {
+            continue;
+        }
+
+        // The groups above have limits too. In a container the path may be the
+        // one of the host, and only its root can be found.
+        const auto root = cgroup_root + (is_version_2 ? "" : "/cpu");
+        auto group = line.substr(second + 1);
+        while (true) {
+            // They stay 0 for a word such as "max" and if there is no file
+            int64_t quota = 0, period = 0;
+            if (is_version_2) {
+                std::ifstream(root + group + "/cpu.max") >> quota >> period;
+            } else {
+                std::ifstream(root + group + "/cpu.cfs_quota_us") >> quota;
+                std::ifstream(root + group + "/cpu.cfs_period_us") >> period;
+            }
+            if (quota > 0 && period > 0) {
+                const auto limit = 1 + (quota - 1) / period;
+                cores = cores == 0 ? limit : std::min(cores, limit);
+            }
+            const auto parent = group.rfind('/');
+            if (parent == std::string::npos) {
+                break;
+            }
+            group.erase(parent);
+        }
+    }
+    return static_cast<int32_t>(std::min<int64_t>(cores, INT32_MAX));
 }
 
 std::string

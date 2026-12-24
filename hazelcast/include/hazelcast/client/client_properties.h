@@ -211,7 +211,9 @@ public:
      *
      * The default is -1, and 0 means the same: 3 threads, or 1 if smart routing
      * is off or if the client may use at most 8 CPU cores, where more threads
-     * only compete with the calling threads.
+     * only compete with the calling threads. On Linux the cores are counted
+     * from the CPU affinity and the CPU quota (cgroup) of the process when the
+     * client starts.
      */
     static const std::string IO_THREAD_COUNT;
     static const std::string IO_THREAD_COUNT_DEFAULT;

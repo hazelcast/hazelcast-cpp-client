@@ -22,6 +22,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef __linux__
+#include <sched.h>
+#include <sys/stat.h>
+#endif
+
 #include <boost/thread/barrier.hpp>
 #include <gtest/gtest.h>
 
@@ -258,6 +263,112 @@ TEST(ClientUtilTest, only_the_cores_the_process_may_use_are_available)
 
         ASSERT_EQ(1, hazelcast::util::get_available_core_count());
     }).join();
+}
+
+class CpuQuotaTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        char name[] = "/tmp/hz_cpu_quota_XXXXXX";
+        ASSERT_NE(nullptr, mkdtemp(name));
+        root_ = name;
+    }
+
+    void TearDown() override
+    {
+        for (auto it = created_.rbegin(); it != created_.rend(); ++it) {
+            std::remove(it->c_str());
+        }
+        std::remove(root_.c_str());
+    }
+
+    /// Creates the directories in the path too
+    void write(const std::string& path, const std::string& content)
+    {
+        for (auto i = path.find('/'); i != std::string::npos;
+             i = path.find('/', i + 1)) {
+            const auto directory = root_ + "/" + path.substr(0, i);
+            if (mkdir(directory.c_str(), 0700) == 0) {
+                created_.push_back(directory);
+            }
+        }
+        const auto file = root_ + "/" + path;
+        std::ofstream(file) << content;
+        created_.push_back(file);
+    }
+
+    int32_t quota() const
+    {
+        return hazelcast::util::get_cpu_quota(root_ + "/self", root_);
+    }
+
+private:
+    std::string root_;
+    std::vector<std::string> created_;
+};
+
+TEST_F(CpuQuotaTest, version_2_is_rounded_up)
+{
+    write("self", "0::/\n");
+    write("cpu.max", "150000 100000\n");
+    ASSERT_EQ(2, quota());
+}
+
+TEST_F(CpuQuotaTest, less_than_a_core_is_one)
+{
+    write("self", "0::/\n");
+    write("cpu.max", "50000 100000\n");
+    ASSERT_EQ(1, quota());
+}
+
+TEST_F(CpuQuotaTest, version_2_without_a_limit)
+{
+    write("self", "0::/pod/app\n");
+    write("pod/app/cpu.max", "max 100000\n");
+    ASSERT_EQ(0, quota());
+}
+
+TEST_F(CpuQuotaTest, the_lowest_limit_of_the_groups_above_counts)
+{
+    write("self", "0::/pod/app\n");
+    write("pod/app/cpu.max", "800000 100000\n");
+    write("pod/cpu.max", "400000 100000\n");
+    write("cpu.max", "max 100000\n");
+    ASSERT_EQ(4, quota());
+}
+
+TEST_F(CpuQuotaTest, version_1)
+{
+    write("self", "5:cpuset:/app\n4:cpu,cpuacct:/app\n0::/other\n");
+    write("cpu/app/cpu.cfs_quota_us", "250000\n");
+    write("cpu/app/cpu.cfs_period_us", "100000\n");
+    ASSERT_EQ(3, quota());
+}
+
+TEST_F(CpuQuotaTest, version_1_without_a_limit)
+{
+    write("self", "4:cpu,cpuacct:/app\n");
+    write("cpu/app/cpu.cfs_quota_us", "-1\n");
+    write("cpu/app/cpu.cfs_period_us", "100000\n");
+    ASSERT_EQ(0, quota());
+}
+
+TEST_F(CpuQuotaTest, the_path_of_the_host_is_not_there_in_a_container)
+{
+    write("self", "4:cpuacct,cpu:/docker/0123\n");
+    write("cpu/cpu.cfs_quota_us", "100000\n");
+    write("cpu/cpu.cfs_period_us", "100000\n");
+    ASSERT_EQ(1, quota());
+}
+
+TEST_F(CpuQuotaTest, what_cannot_be_read_is_no_limit)
+{
+    ASSERT_EQ(0, quota());
+    write("self", "\nnonsense\n0:\n0::\n0::no slash\n4:cpu:/app\n");
+    write("cpu.max", "\n");
+    write("cpu/app/cpu.cfs_quota_us", "many\n");
+    ASSERT_EQ(0, quota());
 }
 #endif
 

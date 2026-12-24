@@ -79,8 +79,25 @@ coarse_time_millis();
 HAZELCAST_API int64_t
 current_time_nanos();
 
+/**
+ * @return the number of CPU cores that this process may use. On Linux that
+ * takes its CPU affinity and its CPU quota into account.
+ */
 int32_t HAZELCAST_API
 get_available_core_count();
+
+/**
+ * The CPU time that the control groups of Linux allow a process, as containers
+ * use them. Reads version 1 and 2.
+ *
+ * @param cgroups_of_process as /proc/self/cgroup
+ * @param cgroup_root as /sys/fs/cgroup
+ * @return in cores, rounded up. 0 without a limit, also if the files are
+ * missing or cannot be read.
+ */
+int32_t HAZELCAST_API
+get_cpu_quota(const std::string& cgroups_of_process,
+              const std::string& cgroup_root);
 
 template<typename T>
 const T&(min)(const T& left, const T& right)

@@ -468,6 +468,10 @@ TEST_F(ClientStatisticsTest, testStatisticsCollectionNonDefaultPeriod)
       << "clientVersion stat should exist (" << stats << ")";
     ASSERT_EQ(HAZELCAST_VERSION, statsMap["clientVersion"]);
 
+    ASSERT_EQ(std::to_string(util::get_available_core_count()),
+              statsMap["runtime.availableProcessors"])
+      << stats;
+
     // time measured by us after client connection should be greater than the
     // connection time reported by the statistics
     ASSERT_GE(clientConnectionTime, connectionTimeStat)
