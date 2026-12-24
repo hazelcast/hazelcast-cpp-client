@@ -591,9 +591,13 @@ protected:
         bool done = false;
         {
             std::lock_guard<std::mutex> guard(close_mutex_);
-            written = send_now(socket_, batch_buffers_, ec);
-            if (!ec || ec == boost::asio::error::would_block) {
+            // One call sends 64 buffers at most, so go on until the socket is
+            // full: waiting for it needs a turn of the thread that reads
+            do {
+                written = send_now(socket_, batch_buffers_, ec);
                 done = consume(written);
+            } while (!done && !ec);
+            if (done || ec == boost::asio::error::would_block) {
                 if (!done) {
                     // Under the lock, so that a close does not run meanwhile
                     socket_.lowest_layer().async_wait(
