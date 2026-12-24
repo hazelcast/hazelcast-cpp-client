@@ -167,9 +167,9 @@ protected:
 
         try {
             auto future = imap::get_internal(*key);
+            // The client may drop its proxies before the call completes
+            auto self = this->shared_from_this();
             if (marked) {
-                // The client may drop its proxies before the call completes
-                auto self = this->shared_from_this();
                 return future.then(
                   boost::launch::sync,
                   [self, key](
@@ -190,7 +190,13 @@ protected:
                       return data;
                   });
             }
-            return future;
+            // What follows this future uses the map
+            return future.then(
+              boost::launch::sync,
+              [self](
+                boost::future<boost::optional<serialization::pimpl::data>> f) {
+                  return f.get();
+              });
         } catch (exception::iexception&) {
             if (marked) {
                 reset_to_unmarked_state(key);
