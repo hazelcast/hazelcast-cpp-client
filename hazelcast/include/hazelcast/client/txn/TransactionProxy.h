@@ -22,14 +22,13 @@
 
 #include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/serialization/serialization.h"
+#include "hazelcast/client/transaction_options.h"
 
 namespace hazelcast {
 namespace client {
 namespace connection {
 class Connection;
 }
-class transaction_options;
-
 namespace spi {
 class ClientContext;
 }
@@ -98,16 +97,22 @@ public:
     spi::ClientContext& get_client_context() const;
 
 private:
-    transaction_options& options_;
+    /// What the outcome of a call changes. The handlers share it, since the
+    /// application can drop the transaction while a call is in flight.
+    struct progress
+    {
+        std::atomic<bool> transaction_exists{ false };
+        boost::uuids::uuid txn_id{};
+        TxnState state{ TxnState::NO_TXN };
+    };
+
+    transaction_options options_;
     spi::ClientContext& client_context_;
     std::shared_ptr<connection::Connection> connection_;
 
-    std::atomic<bool> transaction_exists_{ false };
+    std::shared_ptr<progress> progress_;
 
     int64_t thread_id_;
-    boost::uuids::uuid txn_id_;
-
-    TxnState state_;
     std::chrono::steady_clock::time_point start_time_;
 
     void check_thread();

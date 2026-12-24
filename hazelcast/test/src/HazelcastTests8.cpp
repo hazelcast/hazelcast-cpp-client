@@ -3184,6 +3184,179 @@ TEST_F(IssueTest,
     hz.shutdown().get();
 }
 
+/// The destroyed objects are dropped while their calls are in flight
+class destroyed_object_test : public ClientTest
+{
+protected:
+    destroyed_object_test()
+      : server_(default_server_factory())
+      , client_(connect())
+    {
+    }
+
+    static hazelcast_client connect()
+    {
+        auto config = get_config();
+        // One thread receives all responses and also handles them
+        config.set_property(client_properties::IO_THREAD_COUNT, "1");
+        config.set_property(client_properties::RESPONSE_THREAD_COUNT, "0");
+        config::near_cache_config near_cache("replicated");
+        // Without a listener, whose removal needs a response
+        near_cache.set_invalidate_on_change(false);
+        config.add_near_cache_config(near_cache);
+        return new_client(std::move(config)).get();
+    }
+
+    ~destroyed_object_test() override
+    {
+        // If the test ended early
+        release_->try_count_down();
+        client_.shutdown().get();
+    }
+
+    /// No response is handled until release_the_responses
+    void hold_the_responses_back()
+    {
+        auto held = std::make_shared<boost::latch>(1);
+        auto release = release_;
+        spi::ClientContext context(client_);
+        auto request = protocol::codec::client_ping_encode();
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(context, request, ""),
+          spi::impl::make_handled_result<void>(
+            [held, release](protocol::ClientMessage&) {
+                held->count_down();
+                release->wait();
+            },
+            [](const boost::exception_ptr&) {}));
+        held->wait();
+    }
+
+    void release_the_responses() { release_->count_down(); }
+
+    /// The destroy() can overtake the call at the member
+    template<typename T>
+    static void expect_a_result(boost::future<T>& f)
+    {
+        ASSERT_EQ(boost::future_status::ready,
+                  f.wait_for(boost::chrono::seconds(60)));
+        try {
+            f.get();
+        } catch (const exception::distributed_object_destroyed&) {
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << e.what();
+        }
+    }
+
+    HazelcastServer server_;
+    hazelcast_client client_;
+    std::shared_ptr<boost::latch> release_{ std::make_shared<boost::latch>(1) };
+};
+
+TEST_F(destroyed_object_test, stays_while_its_calls_use_it)
+{
+    auto counter = client_.get_pn_counter("counter").get();
+    counter->add_and_get(1).get();
+    auto generator = client_.get_flake_id_generator("generator").get();
+    hold_the_responses_back();
+
+    auto value = counter->get();
+    auto sum = counter->add_and_get(1);
+    auto id = generator->new_id();
+    auto counter_destroyed = counter->destroy();
+    auto generator_destroyed = generator->destroy();
+    std::weak_ptr<pn_counter> weak_counter = counter;
+    std::weak_ptr<flake_id_generator> weak_generator = generator;
+    counter.reset();
+    generator.reset();
+    EXPECT_FALSE(weak_counter.expired());
+    EXPECT_FALSE(weak_generator.expired());
+    release_the_responses();
+
+    expect_a_result(value);
+    expect_a_result(sum);
+    expect_a_result(id);
+    // The futures hold what follows a call, and that holds the object
+    value = {};
+    sum = {};
+    id = {};
+    ASSERT_TRUE_EVENTUALLY(weak_counter.expired());
+    ASSERT_TRUE_EVENTUALLY(weak_generator.expired());
+}
+
+// It is AddressSanitizer that reports a use of the object.
+TEST_F(destroyed_object_test, is_not_needed_to_deserialize_a_result)
+{
+    client_.get_map("map").get()->put<int, std::string>(1, "value").get();
+    client_.get_queue("queue").get()->offer(std::string("value")).get();
+    client_.get_ringbuffer("ringbuffer").get()->add(std::string("value")).get();
+    client_.get_ringbuffer("ringbuffer").get()->read_many(0, 1, 1).get();
+    hold_the_responses_back();
+
+    std::vector<boost::future<void>> destroyed;
+    boost::future<boost::optional<std::string>> value, element;
+    boost::future<std::vector<std::string>> values;
+    boost::future<rb::read_result_set> items;
+    {
+        auto map = client_.get_map("map").get();
+        value = map->get<int, std::string>(1);
+        values = map->values<std::string>();
+        destroyed.push_back(map->destroy());
+        auto queue = client_.get_queue("queue").get();
+        element = queue->poll<std::string>();
+        destroyed.push_back(queue->destroy());
+        auto ringbuffer = client_.get_ringbuffer("ringbuffer").get();
+        // Does not wait for an item if the ringbuffer is a new one
+        items = ringbuffer->read_many(0, 0, 1);
+        destroyed.push_back(ringbuffer->destroy());
+    }
+    release_the_responses();
+
+    expect_a_result(value);
+    expect_a_result(values);
+    expect_a_result(element);
+    expect_a_result(items);
+}
+
+// It is AddressSanitizer that reports a use of the object.
+TEST_F(destroyed_object_test, replicated_map_puts_a_value_into_its_near_cache)
+{
+    auto map = client_.get_replicated_map("replicated").get();
+    map->put<int, std::string>(1, "value").get();
+    hold_the_responses_back();
+
+    auto value = map->get<int, std::string>(1);
+    auto destroyed = map->destroy();
+    map.reset();
+    release_the_responses();
+
+    expect_a_result(value);
+}
+
+// It is AddressSanitizer that reports a use of the object.
+TEST_F(destroyed_object_test, is_not_needed_to_read_a_page)
+{
+    auto map = client_.get_map("paged").get();
+    for (int i = 0; i < 5; ++i) {
+        map->put<int, std::string>(i, "value").get();
+    }
+    auto for_keys = map->new_paging_predicate<int, std::string>(3);
+    auto for_values = map->new_paging_predicate<int, std::string>(3);
+    auto for_entries = map->new_paging_predicate<int, std::string>(3);
+    hold_the_responses_back();
+
+    auto keys = map->key_set(for_keys);
+    auto values = map->values(for_values);
+    auto entries = map->entry_set(for_entries);
+    auto destroyed = map->destroy();
+    map.reset();
+    release_the_responses();
+
+    expect_a_result(keys);
+    expect_a_result(values);
+    expect_a_result(entries);
+}
+
 TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
 {
     HazelcastServer server(default_server_factory());

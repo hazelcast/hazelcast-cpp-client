@@ -3297,6 +3297,70 @@ TEST(AutoBatcherTest, aFailedFetchReachesEveryWaitingCaller)
     ASSERT_EQ(20, third.get());
 }
 
+/// What a batcher is a part of, as the proxy of a flake id generator
+struct batcher_owner : public std::enable_shared_from_this<batcher_owner>
+{
+    batcher_owner(util::hz_thread_pool& pool,
+                  impl::auto_batcher::id_batch_supplier supplier)
+      : batcher(1,
+                std::chrono::milliseconds(0),
+                pool,
+                std::move(supplier),
+                [this]() { return shared_from_this(); })
+    {
+    }
+
+    impl::auto_batcher batcher;
+};
+
+TEST(AutoBatcherTest, theOwnerStaysUntilEveryWaitingCallerIsServed)
+{
+    util::hz_thread_pool pool(1);
+    std::vector<impl::auto_batcher::batch_handler> handlers(2);
+    boost::latch first_fetch(1);
+    boost::latch second_fetch(1);
+    std::atomic<int> fetch{ 0 };
+    auto owner =
+      std::make_shared<batcher_owner>(pool, [&](int32_t, auto on_batch, auto) {
+          int i = fetch++;
+          handlers[i] = on_batch;
+          (i == 0 ? first_fetch : second_fetch).count_down();
+      });
+    auto first = owner->batcher.new_id();
+    auto second = owner->batcher.new_id();
+    std::weak_ptr<batcher_owner> dropped = owner;
+    owner.reset();
+    ASSERT_FALSE(dropped.expired());
+
+    // One id for two callers: the next fetch starts on the pool
+    first_fetch.wait();
+    handlers[0](impl::id_batch(10, 1, 1));
+    ASSERT_EQ(10, first.get());
+    second_fetch.wait();
+    ASSERT_FALSE(dropped.expired());
+
+    handlers[1](impl::id_batch(20, 1, 1));
+    ASSERT_EQ(20, second.get());
+    ASSERT_TRUE_EVENTUALLY(dropped.expired());
+}
+
+TEST(AutoBatcherTest, theOwnerIsFreedAfterAFailedFetch)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    auto owner = std::make_shared<batcher_owner>(pool, fetches.supplier());
+    auto id = owner->batcher.new_id();
+    std::weak_ptr<batcher_owner> dropped = owner;
+    owner.reset();
+    ASSERT_FALSE(dropped.expired());
+
+    fetches.handlers[0].second(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    ASSERT_THROW(id.get(), std::runtime_error);
+    ASSERT_TRUE(dropped.expired());
+}
+
 TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
 {
     util::hz_thread_pool pool(1);
@@ -4042,6 +4106,99 @@ TEST_F(ClientTxnTest, testTxnCommit)
     auto retrievedElement = q->poll<std::string>().get();
     ASSERT_TRUE(retrievedElement.has_value());
     ASSERT_EQ(value, retrievedElement.value());
+}
+
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(ClientTxnTest, calls_in_flight_can_outlive_the_context)
+{
+    auto name = random_string();
+    auto map = client_->get_map(name).get();
+    map->put<int, std::string>(1, "value").get();
+    auto config = get_config();
+    // One thread receives all responses and also handles them
+    config.set_property(client_properties::IO_THREAD_COUNT, "1");
+    config.set_property(client_properties::RESPONSE_THREAD_COUNT, "0");
+    // One connection, so that every request goes to the member that knows the
+    // transaction
+    config.get_network_config().set_smart_routing(false);
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext client_context(client);
+    // Runs the function on the thread that handles the responses
+    auto on_the_response_thread = [&](std::function<void()> run) {
+        auto request = protocol::codec::client_ping_encode();
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(client_context, request, ""),
+          spi::impl::make_handled_result<void>(
+            [run](protocol::ClientMessage&) { run(); },
+            [](const boost::exception_ptr&) {}));
+    };
+
+    // The responses of the calls are handled when the context is gone
+    auto after_the_context =
+      [&](std::function<void(transaction_context&)> prepare,
+          std::function<void(transaction_context&)> call) {
+          auto dropped = std::make_shared<boost::latch>(1);
+          // Also if a call throws
+          std::shared_ptr<void> release(
+            nullptr, [dropped](void*) { dropped->try_count_down(); });
+          {
+              auto context = client.new_transaction_context();
+              prepare(context);
+              auto held = std::make_shared<boost::latch>(1);
+              on_the_response_thread([held, dropped]() {
+                  held->count_down();
+                  dropped->wait();
+              });
+              held->wait();
+              call(context);
+          }
+          release.reset();
+      };
+    auto begin = [](transaction_context& c) { c.begin_transaction().get(); };
+
+    boost::future<void> begun, committed, rolled_back;
+    boost::future<boost::optional<std::string>> value;
+    boost::future<std::vector<std::string>> values;
+    after_the_context(
+      [](transaction_context&) {},
+      [&](transaction_context& c) { begun = c.begin_transaction(); });
+    after_the_context(begin, [&](transaction_context& c) {
+        committed = c.commit_transaction();
+    });
+    after_the_context(begin, [&](transaction_context& c) {
+        rolled_back = c.rollback_transaction();
+    });
+    after_the_context(begin, [&](transaction_context& c) {
+        value = c.get_map(name)->get<int, std::string>(1);
+        values = c.get_map(name)->values<std::string>();
+    });
+
+    ASSERT_NO_THROW(begun.get());
+    ASSERT_NO_THROW(committed.get());
+    ASSERT_NO_THROW(rolled_back.get());
+    ASSERT_EQ("value", value.get().value());
+    ASSERT_EQ(std::vector<std::string>{ "value" }, values.get());
+    client.shutdown().get();
+}
+
+// A copy must not refer to the options of the context it was made from. Without
+// the fix it is AddressSanitizer that fails this test.
+TEST_F(ClientTxnTest, a_copied_context_can_outlive_the_original)
+{
+    transaction_options options;
+    options.set_timeout(std::chrono::seconds(77));
+    std::unique_ptr<transaction_context> copy;
+    {
+        std::unique_ptr<transaction_context> original(
+          new transaction_context(client_->new_transaction_context(options)));
+        copy.reset(new transaction_context(*original));
+    }
+
+    copy->begin_transaction().get();
+    copy->get_map("copied")->put<int, int>(1, 2).get();
+    copy->commit_transaction().get();
+    ASSERT_EQ(
+      2, (client_->get_map("copied").get()->get<int, int>(1).get().value()));
 }
 
 TEST_F(ClientTxnTest, testTxnCommitUniSocket)
@@ -4804,21 +4961,26 @@ TEST(concurrency_detection_test, is_detected_within_the_window)
 TEST(concurrency_detection_test, is_not_detected_after_the_window)
 {
     hazelcast::util::concurrency_detection detection(
-      std::chrono::milliseconds(1));
-    detection.on_detected();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    ASSERT_FALSE(detection.is_detected());
+      std::chrono::nanoseconds(200));
+    const auto start = hazelcast::util::concurrency_detection::now();
+    detection.on_detected(start);
+    ASSERT_TRUE(detection.is_detected(start + 199));
+    ASSERT_FALSE(detection.is_detected(start + 200));
 }
 
 TEST(concurrency_detection_test, a_new_detection_extends_the_window)
 {
     hazelcast::util::concurrency_detection detection(
-      std::chrono::milliseconds(200));
-    detection.on_detected();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    detection.on_detected();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    ASSERT_TRUE(detection.is_detected());
+      std::chrono::nanoseconds(200));
+    const auto start = hazelcast::util::concurrency_detection::now();
+    detection.on_detected(start);
+    // In the first half of the window it does not
+    detection.on_detected(start + 90);
+    ASSERT_FALSE(detection.is_detected(start + 200));
+
+    detection.on_detected(start + 150);
+    ASSERT_TRUE(detection.is_detected(start + 349));
+    ASSERT_FALSE(detection.is_detected(start + 350));
 }
 
 TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)

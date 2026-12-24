@@ -47,8 +47,8 @@ TransactionProxy::TransactionProxy(
   : options_(txn_options)
   , client_context_(client_context)
   , connection_(connection)
+  , progress_(std::make_shared<progress>())
   , thread_id_(util::get_current_thread_id())
-  , state_(TxnState::NO_TXN)
 {
 }
 
@@ -56,24 +56,26 @@ TransactionProxy::TransactionProxy(const TransactionProxy& rhs)
   : options_(rhs.options_)
   , client_context_(rhs.client_context_)
   , connection_(rhs.connection_)
+  , progress_(std::make_shared<progress>())
   , thread_id_(rhs.thread_id_)
-  , txn_id_(rhs.txn_id_)
-  , state_(rhs.state_)
   , start_time_(rhs.start_time_)
 {
-    transaction_exists_.store(rhs.transaction_exists_.load());
+    progress_->transaction_exists.store(
+      rhs.progress_->transaction_exists.load());
+    progress_->txn_id = rhs.progress_->txn_id;
+    progress_->state = rhs.progress_->state;
 }
 
 boost::uuids::uuid
 TransactionProxy::get_txn_id() const
 {
-    return txn_id_;
+    return progress_->txn_id;
 }
 
 TxnState
 TransactionProxy::get_state() const
 {
-    return state_;
+    return progress_->state;
 }
 
 std::chrono::milliseconds
@@ -111,17 +113,17 @@ boost::future<void>
 TransactionProxy::begin()
 {
     try {
-        if (state_ == TxnState::ACTIVE) {
+        if (progress_->state == TxnState::ACTIVE) {
             BOOST_THROW_EXCEPTION(exception::illegal_state(
               "TransactionProxy::begin()", "Transaction is already active"));
         }
         check_thread();
-        if (transaction_exists_) {
+        if (progress_->transaction_exists) {
             BOOST_THROW_EXCEPTION(
               exception::illegal_state("TransactionProxy::begin()",
                                        "Nested transactions are not allowed!"));
         }
-        transaction_exists_.store(true);
+        progress_->transaction_exists.store(true);
         start_time_ = std::chrono::steady_clock::now();
         auto request = protocol::codec::transaction_create_encode(
           std::chrono::duration_cast<std::chrono::milliseconds>(get_timeout())
@@ -129,20 +131,21 @@ TransactionProxy::begin()
           options_.get_durability(),
           static_cast<int32_t>(options_.get_transaction_type()),
           thread_id_);
+        auto progress = progress_;
         return invoke(
           request,
-          [this](protocol::ClientMessage& response) {
+          [progress](protocol::ClientMessage& response) {
               // skip header
               response.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN);
-              txn_id_ = response.get<boost::uuids::uuid>();
-              state_ = TxnState::ACTIVE;
+              progress->txn_id = response.get<boost::uuids::uuid>();
+              progress->state = TxnState::ACTIVE;
           },
-          [this](const boost::exception_ptr& exception) {
-              transaction_exists_.store(false);
+          [progress](const boost::exception_ptr& exception) {
+              progress->transaction_exists.store(false);
               boost::rethrow_exception(exception);
           });
     } catch (exception::iexception&) {
-        transaction_exists_.store(false);
+        progress_->transaction_exists.store(false);
         throw;
     }
 }
@@ -151,32 +154,35 @@ boost::future<void>
 TransactionProxy::commit()
 {
     try {
-        if (state_ != TxnState::ACTIVE) {
+        if (progress_->state != TxnState::ACTIVE) {
             BOOST_THROW_EXCEPTION(exception::illegal_state(
               "TransactionProxy::commit()", "Transaction is not active"));
         }
-        state_ = TxnState::COMMITTING;
+        progress_->state = TxnState::COMMITTING;
         check_thread();
         check_timeout();
 
-        auto request =
-          protocol::codec::transaction_commit_encode(txn_id_, thread_id_);
+        auto request = protocol::codec::transaction_commit_encode(
+          progress_->txn_id, thread_id_);
+        auto progress = progress_;
         return invoke(
           request,
-          [this](protocol::ClientMessage&) { state_ = TxnState::COMMITTED; },
-          [this](const boost::exception_ptr& exception) {
+          [progress](protocol::ClientMessage&) {
+              progress->state = TxnState::COMMITTED;
+          },
+          [progress](const boost::exception_ptr& exception) {
               try {
                   boost::rethrow_exception(exception);
               } catch (exception::iexception&) {
-                  transaction_exists_.store(false);
+                  progress->transaction_exists.store(false);
                   client_transaction_util::transaction_exception_factory()
                     ->rethrow(std::current_exception(),
                               "TransactionProxy::commit() failed");
               }
           });
     } catch (...) {
-        state_ = TxnState::COMMIT_FAILED;
-        transaction_exists_.store(false);
+        progress_->state = TxnState::COMMIT_FAILED;
+        progress_->transaction_exists.store(false);
         client_transaction_util::transaction_exception_factory()->rethrow(
           std::current_exception(), "TransactionProxy::commit() failed");
         return boost::make_ready_future();
@@ -187,29 +193,32 @@ boost::future<void>
 TransactionProxy::rollback()
 {
     try {
-        if (state_ == TxnState::NO_TXN || state_ == TxnState::ROLLED_BACK) {
+        if (progress_->state == TxnState::NO_TXN ||
+            progress_->state == TxnState::ROLLED_BACK) {
             BOOST_THROW_EXCEPTION(exception::illegal_state(
               "TransactionProxy::rollback()", "Transaction is not active"));
         }
-        state_ = TxnState::ROLLING_BACK;
+        progress_->state = TxnState::ROLLING_BACK;
         check_thread();
         try {
-            auto request =
-              protocol::codec::transaction_rollback_encode(txn_id_, thread_id_);
+            auto request = protocol::codec::transaction_rollback_encode(
+              progress_->txn_id, thread_id_);
+            auto progress = progress_;
+            auto& lg = client_context_.get_logger();
             return invoke(
               request,
-              [this](protocol::ClientMessage&) {
-                  state_ = TxnState::ROLLED_BACK;
-                  transaction_exists_.store(false);
+              [progress](protocol::ClientMessage&) {
+                  progress->state = TxnState::ROLLED_BACK;
+                  progress->transaction_exists.store(false);
               },
-              [this](const boost::exception_ptr& exception) {
-                  state_ = TxnState::ROLLED_BACK;
-                  transaction_exists_.store(false);
+              [progress, &lg](const boost::exception_ptr& exception) {
+                  progress->state = TxnState::ROLLED_BACK;
+                  progress->transaction_exists.store(false);
                   try {
                       boost::rethrow_exception(exception);
                   } catch (exception::iexception& e) {
                       HZ_LOG(
-                        client_context_.get_logger(),
+                        lg,
                         warning,
                         boost::str(
                           boost::format(
@@ -226,10 +235,10 @@ TransactionProxy::rollback()
                                 "Exception: %1%") %
                               exception));
         }
-        state_ = TxnState::ROLLED_BACK;
-        transaction_exists_.store(false);
+        progress_->state = TxnState::ROLLED_BACK;
+        progress_->transaction_exists.store(false);
     } catch (exception::iexception&) {
-        transaction_exists_.store(false);
+        progress_->transaction_exists.store(false);
         client_transaction_util::transaction_exception_factory()->rethrow(
           std::current_exception(), "TransactionProxy::rollback() failed");
     }

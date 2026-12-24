@@ -4580,7 +4580,7 @@ TEST_F(client_invocation_test, concurrent_async_puts_keep_their_order)
     constexpr int puts = 2000;
     std::vector<std::thread> writers;
     for (int t = 0; t < threads; ++t) {
-        writers.emplace_back([&map, t]() {
+        writers.emplace_back([&, t]() {
             std::vector<boost::future<boost::optional<int>>> results;
             results.reserve(puts);
             for (int i = 0; i < puts; ++i) {
@@ -5679,7 +5679,7 @@ TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
     util::sharded_map<int, int> map;
     std::vector<std::thread> workers;
     for (int t = 0; t < threads; ++t) {
-        workers.emplace_back([&map, t]() {
+        workers.emplace_back([&, t]() {
             for (int i = 0; i < keys_per_thread; ++i) {
                 int key = t * keys_per_thread + i;
                 map.put(key, std::make_shared<int>(key));

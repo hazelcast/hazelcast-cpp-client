@@ -225,9 +225,11 @@ protected:
     boost::future<boost::optional<T>> to_object(
       boost::future<serialization::pimpl::data> f)
     {
+        auto& service = serialization_service_;
         return then_optional(
-          std::move(f), [this](boost::future<serialization::pimpl::data> f) {
-              return to_object<T>(f.get());
+          std::move(f),
+          [&service](boost::future<serialization::pimpl::data> f) {
+              return service.template to_object<T>(f.get());
           });
     }
 
@@ -235,10 +237,12 @@ protected:
     boost::future<boost::optional<T>> to_object(
       boost::future<std::unique_ptr<serialization::pimpl::data>> f)
     {
+        auto& service = serialization_service_;
         return then_optional(
           std::move(f),
-          [this](boost::future<std::unique_ptr<serialization::pimpl::data>> f) {
-              return to_object<T>(f.get());
+          [&service](
+            boost::future<std::unique_ptr<serialization::pimpl::data>> f) {
+              return service.template to_object<T>(f.get());
           });
     }
 

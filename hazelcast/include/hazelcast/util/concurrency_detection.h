@@ -54,8 +54,8 @@ public:
     {
         // Only move the expiration when half the window has passed, so that
         // threads that detect concurrency all the time rarely write to it.
-        if (now_nanos - (expiration_.load(std::memory_order_relaxed) -
-                         half_window_) >
+        if (now_nanos -
+              (expiration_.load(std::memory_order_relaxed) - half_window_) >
             0) {
             expiration_.store(now_nanos + window_, std::memory_order_relaxed);
         }

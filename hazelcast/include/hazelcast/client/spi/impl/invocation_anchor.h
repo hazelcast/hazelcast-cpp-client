@@ -49,9 +49,8 @@ struct invocation_anchor
     /// A future of the user may decode its value after the client is destroyed
     util::lifetime_guard guard;
 
-private:
-    // Keeps the reference counts of two anchors on different cache lines
-    char padding_[128];
+    /// Keeps the reference counts of two anchors on different cache lines
+    char padding[128];
 };
 
 /**

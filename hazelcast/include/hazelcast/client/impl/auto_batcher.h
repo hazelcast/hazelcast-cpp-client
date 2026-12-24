@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
@@ -70,11 +71,18 @@ public:
      */
     using id_batch_supplier =
       std::function<void(int32_t, batch_handler, exception_handler)>;
+    using owner_getter = std::function<std::shared_ptr<void>()>;
 
+    /**
+     * @param get_owner returns what this batcher is a part of. The batcher
+     * keeps it while a fetch is under way, since the application can drop it
+     * meanwhile. Without it the caller keeps the batcher.
+     */
     auto_batcher(int32_t batch_size,
                  std::chrono::milliseconds validity,
                  util::hz_thread_pool& executor,
-                 id_batch_supplier supplier);
+                 id_batch_supplier supplier,
+                 owner_getter get_owner = nullptr);
 
     /// The callers which still wait get a broken promise
     ~auto_batcher();
@@ -134,6 +142,7 @@ private:
     const std::chrono::milliseconds validity_;
     util::hz_thread_pool& executor_;
     id_batch_supplier supplier_;
+    owner_getter get_owner_;
 
     boost::atomic_shared_ptr<block> block_;
 
@@ -141,6 +150,8 @@ private:
     std::mutex mutex_;
     std::deque<waiter> waiters_;
     bool fetching_;
+    /// Set while fetching_ is
+    std::shared_ptr<void> owner_;
 };
 
 } // namespace impl

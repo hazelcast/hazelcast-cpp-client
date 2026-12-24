@@ -674,7 +674,10 @@ PNCounterImpl::invoke_on_replica(
       [this](protocol::ClientMessage& response) {
           return get_and_update_timestamps(response);
       },
-      [this, target, new_request](const boost::exception_ptr& exception) {
+      // Holds the counter for both handlers, which live equally long: the
+      // application can destroy and drop it while the call is in flight
+      [this, self = shared_from_this(), target, new_request](
+        const boost::exception_ptr& exception) {
           return retry_on_other_replicas(*target, new_request, exception);
       },
       request,
@@ -1076,11 +1079,13 @@ auto_batcher::block::usable() const
 auto_batcher::auto_batcher(int32_t batch_size,
                            std::chrono::milliseconds validity,
                            util::hz_thread_pool& executor,
-                           id_batch_supplier supplier)
+                           id_batch_supplier supplier,
+                           owner_getter get_owner)
   : batch_size_(batch_size)
   , validity_(validity)
   , executor_(executor)
   , supplier_(std::move(supplier))
+  , get_owner_(std::move(get_owner))
   , block_(nullptr)
   , fetching_(false)
 {
@@ -1121,6 +1126,9 @@ auto_batcher::new_id()
             return future;
         }
         fetching_ = true;
+        if (get_owner_) {
+            owner_ = get_owner_();
+        }
     }
     fetch();
     return future;
@@ -1129,6 +1137,11 @@ auto_batcher::new_id()
 void
 auto_batcher::fetch()
 {
+    std::shared_ptr<void> owner;
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        owner = owner_;
+    }
     try {
         supplier_(
           batch_size_,
@@ -1144,6 +1157,8 @@ auto_batcher::fetch()
 void
 auto_batcher::batch_arrived(id_batch batch)
 {
+    // Dropped last: this object can go with it
+    std::shared_ptr<void> owner;
     auto fresh = boost::make_shared<block>(std::move(batch), validity_);
     std::vector<std::pair<waiter, int64_t>> served;
     bool fetch_again;
@@ -1159,6 +1174,9 @@ auto_batcher::batch_arrived(id_batch batch)
         }
         fetch_again = !waiters_.empty();
         fetching_ = fetch_again;
+        if (!fetch_again) {
+            owner.swap(owner_);
+        }
         if (fresh->usable()) {
             block_.store(fresh);
         }
@@ -1179,11 +1197,14 @@ auto_batcher::batch_arrived(id_batch batch)
 void
 auto_batcher::fetch_failed(const boost::exception_ptr& exception)
 {
+    // Dropped last: this object can go with it
+    std::shared_ptr<void> owner;
     std::deque<waiter> failed;
     {
         std::lock_guard<std::mutex> g(mutex_);
         failed.swap(waiters_);
         fetching_ = false;
+        owner.swap(owner_);
     }
     for (auto& state : failed) {
         complete([state, exception](bool may_block) {
@@ -1212,19 +1233,20 @@ flake_id_generator_impl::flake_id_generator_impl(
   : ProxyImpl(service_name, object_name, context)
   , execution_service_(
       context->get_client_execution_service().shared_from_this())
-  , batcher_(context->get_client_config()
-               .find_flake_id_generator_config(object_name)
-               ->get_prefetch_count(),
-             context->get_client_config()
-               .find_flake_id_generator_config(object_name)
-               ->get_prefetch_validity_duration(),
-             execution_service_->get_user_executor(),
-             [this](int32_t size,
-                    impl::auto_batcher::batch_handler on_batch,
-                    impl::auto_batcher::exception_handler on_exception) {
-                 fetch_batch(
-                   size, std::move(on_batch), std::move(on_exception));
-             })
+  , batcher_(
+      context->get_client_config()
+        .find_flake_id_generator_config(object_name)
+        ->get_prefetch_count(),
+      context->get_client_config()
+        .find_flake_id_generator_config(object_name)
+        ->get_prefetch_validity_duration(),
+      execution_service_->get_user_executor(),
+      [this](int32_t size,
+             impl::auto_batcher::batch_handler on_batch,
+             impl::auto_batcher::exception_handler on_exception) {
+          fetch_batch(size, std::move(on_batch), std::move(on_exception));
+      },
+      [this]() { return shared_from_this(); })
 {
 }
 
