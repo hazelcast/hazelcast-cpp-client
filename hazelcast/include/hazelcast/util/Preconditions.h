@@ -103,8 +103,7 @@ public:
      * @throws illegal_argument if argument is empty
      */
     template<typename T>
-    static void check_not_empty(const T& argument,
-                                const std::string& error_message)
+    static void check_not_empty(const T& argument, const char* error_message)
     {
         if (argument.size() == 0) {
             throw client::exception::illegal_argument(error_message);

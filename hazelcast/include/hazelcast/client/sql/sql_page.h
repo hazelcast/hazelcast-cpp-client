@@ -20,6 +20,7 @@
 #include <boost/optional.hpp>
 #include <boost/enable_shared_from_this.hpp>
 
+#include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/util/export.h"
 #include "hazelcast/client/sql/sql_column_type.h"
 #include "hazelcast/client/sql/sql_row_metadata.h"
@@ -29,7 +30,6 @@
 namespace hazelcast {
 namespace client {
 namespace protocol {
-class ClientMessage;
 namespace codec {
 namespace builtin {
 class sql_page_codec;
@@ -208,7 +208,9 @@ private:
         /// Empty for a column of texts or of objects
         std::vector<column> columns_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
-        serialization::pimpl::SerializationService* serialization_service_;
+        serialization::pimpl::SerializationService* serialization_service_{
+            nullptr
+        };
         /// Closed when the client is destroyed, and with it the service
         std::shared_ptr<util::lifetime_guard> client_guard_;
         /// The values of the columns of texts and of objects: where they are
@@ -216,7 +218,7 @@ private:
         /// Has no columns at all if the page has none of these types.
         std::vector<std::vector<boost::optional<boost::span<const byte>>>>
           raw_columns_;
-        std::shared_ptr<protocol::ClientMessage> message_;
+        boost::optional<protocol::ClientMessage> message_;
 
         template<typename T>
         boost::optional<T> get_column_value(std::size_t column_index,

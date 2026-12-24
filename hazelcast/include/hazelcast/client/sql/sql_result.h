@@ -99,9 +99,19 @@ public:
 
     private:
         friend class sql_result;
+        friend class sql_service;
 
-        std::shared_ptr<std::atomic<bool>> in_progress_;
-        std::shared_ptr<std::atomic<bool>> last_;
+        /// Shared with the request for a page, which may outlive the iterator
+        struct fetch_state
+        {
+            std::atomic<bool> in_progress{ false };
+            std::atomic<bool> last{ false };
+        };
+
+        /// The page that came with the result, null if it was taken already
+        std::shared_ptr<sql_page> take_first_page();
+
+        std::shared_ptr<fetch_state> state_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
         serialization::pimpl::SerializationService* serialization_;
         std::shared_ptr<sql_result> result_;

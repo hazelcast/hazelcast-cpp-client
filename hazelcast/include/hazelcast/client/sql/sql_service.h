@@ -109,7 +109,7 @@ public:
         sql_statement s{ client_context_, query };
         int _[] = { 0, (s.add_parameter(params), 0)... };
         (void)_;
-        return execute(s);
+        return execute(s, std::move(s.sql_));
     }
 
     /**
@@ -154,6 +154,11 @@ private:
     struct page_decoder;
 
     explicit sql_service(client::spi::ClientContext& context);
+
+    /// @param query the text of the statement, which is not read from it
+    boost::future<std::shared_ptr<sql_result>> execute(
+      const sql_statement& statement,
+      std::string query);
 
     std::shared_ptr<connection::Connection> query_connection();
     std::shared_ptr<connection::Connection> query_connection(

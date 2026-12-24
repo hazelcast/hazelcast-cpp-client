@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-#include <boost/uuid/random_generator.hpp>
+#include <cstring>
+#include <type_traits>
 
 #include "hazelcast/client/connection/ClientConnectionManagerImpl.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
@@ -82,6 +83,16 @@ struct sql_service::execute_decoder
     void unread(protocol::ClientMessage& message);
     std::shared_ptr<sql_result> operator()(protocol::ClientMessage& message);
 
+    /// For make_shared: the constructor of sql_result is private
+    struct result final : sql_result
+    {
+        template<typename... Args>
+        explicit result(Args&&... args)
+          : sql_result(std::forward<Args>(args)...)
+        {
+        }
+    };
+
     sql_service* service;
     held_connection held;
     impl::query_id id;
@@ -104,16 +115,16 @@ struct sql_service::page_decoder
     std::shared_ptr<sql_result> result;
     std::shared_ptr<sql_row_metadata> row_metadata;
     serialization::pimpl::SerializationService* serialization_service;
-    /// The flags of the page iterator, which may be gone
-    std::weak_ptr<std::atomic<bool>> last;
-    std::weak_ptr<std::atomic<bool>> in_progress;
+    /// Of the page iterator, which may be gone
+    std::weak_ptr<sql_result::page_iterator::fetch_state> state;
 };
 
 sql::impl::query_id
 sql_service::create_query_id(
   const std::shared_ptr<connection::Connection>& query_conn)
 {
-    auto local_id = client_context_.random_uuid();
+    auto local_id = impl::query_utils::next_local_id(
+      client_id(), [this]() { return client_context_.random_uuid(); });
     auto member_id = query_conn->get_remote_uuid();
 
     return { member_id, local_id };
@@ -122,6 +133,12 @@ sql_service::create_query_id(
 boost::future<std::shared_ptr<sql_result>>
 sql_service::execute(const sql_statement& statement)
 {
+    return execute(statement, statement.sql());
+}
+
+boost::future<std::shared_ptr<sql_result>>
+sql_service::execute(const sql_statement& statement, std::string query)
+{
     using protocol::ClientMessage;
 
     auto statement_par_arg_index_ptr = statement.partition_argument_index();
@@ -129,10 +146,10 @@ sql_service::execute(const sql_statement& statement)
                                         ? statement_par_arg_index_ptr->load()
                                         : -1;
 
-    auto arg_index = statement_par_arg_index != -1
-                       ? statement_par_arg_index
-                       : (partition_argument_index_cache_->get_or_default(
-                           statement.sql(), -1));
+    auto arg_index =
+      statement_par_arg_index != -1
+        ? statement_par_arg_index
+        : (partition_argument_index_cache_->get_or_default(query, -1));
 
     auto partition_id = extract_partition_id(statement, arg_index);
     std::shared_ptr<connection::Connection> query_conn =
@@ -142,7 +159,7 @@ sql_service::execute(const sql_statement& statement)
     sql::impl::query_id qid = create_query_id(query_conn);
 
     auto request = protocol::codec::sql_execute_encode(
-      statement.sql(),
+      query,
       statement.serialized_parameters_,
       static_cast<int64_t>(statement.timeout().count()),
       static_cast<int32_t>(statement.cursor_buffer_size()),
@@ -151,19 +168,20 @@ sql_service::execute(const sql_statement& statement)
       qid,
       false);
 
+    auto invocation = spi::impl::ClientInvocation::create(
+      client_context_, request, "", query_conn);
+    // The pointers to the connection and to its manager are handed on to the
+    // result and not copied: all threads count on the same few of these
     auto result = spi::impl::make_decoded_result<std::shared_ptr<sql_result>>(
       execute_decoder{ this,
-                       hold(query_conn),
+                       hold(std::move(query_conn)),
                        qid,
                        statement.cursor_buffer_size(),
-                       statement.sql(),
+                       std::move(query),
                        arg_index,
                        statement_par_arg_index_ptr },
       client_context_.get_lifetime_guard());
-    spi::impl::ClientInvocation::invoke(
-      spi::impl::ClientInvocation::create(
-        client_context_, request, "", query_conn),
-      result);
+    spi::impl::ClientInvocation::invoke(std::move(invocation), result);
     return spi::impl::future_of(std::move(result));
 }
 
@@ -226,16 +244,17 @@ sql_service::execute_decoder::operator()(protocol::ClientMessage& message)
         if (response.first_page) {
             response.first_page->keep_message(message);
         }
-        return std::shared_ptr<sql_result>(
-          new sql_result(&service->client_context_,
-                         service,
-                         held.connection_manager,
-                         held.connection,
-                         id,
-                         response.update_count,
-                         std::move(response.row_metadata),
-                         std::move(response.first_page),
-                         cursor_buffer_size));
+        // Nothing throws once the constructor has the connection, so the
+        // handler below still finds it
+        return std::make_shared<result>(&service->client_context_,
+                                        service,
+                                        std::move(held.connection_manager),
+                                        std::move(held.connection),
+                                        id,
+                                        response.update_count,
+                                        std::move(response.row_metadata),
+                                        std::move(response.first_page),
+                                        cursor_buffer_size);
     } catch (const std::exception& e) {
         service->rethrow(e, held.connection);
         throw;
@@ -353,14 +372,11 @@ sql_service::decode_execute_body(protocol::ClientMessage& msg,
         response.row_metadata = std::make_shared<sql_row_metadata>(
           std::move(column_metadata.value()));
     }
-    auto row_metadata = response.row_metadata;
-    auto page = msg.get_nullable<std::shared_ptr<sql::sql_page>>(
-      [row_metadata](protocol::ClientMessage& msg) {
-          return protocol::codec::builtin::sql_page_codec::decode(msg,
-                                                                  row_metadata);
-      });
-    if (page) {
-        response.first_page = *std::move(page);
+    if (msg.next_frame_is_null_frame()) {
+        msg.skip_frame();
+    } else {
+        response.first_page = protocol::codec::builtin::sql_page_codec::decode(
+          msg, response.row_metadata);
     }
 
     response.error = msg.get_nullable<impl::sql_error>();
@@ -533,8 +549,8 @@ void
 sql_service::page_decoder::arrived(protocol::ClientMessage& message)
 {
     util::finally fetched([this]() {
-        if (auto flag = in_progress.lock()) {
-            *flag = false;
+        if (auto s = state.lock()) {
+            s->in_progress = false;
         }
     });
 
@@ -561,16 +577,16 @@ sql_service::page_decoder::arrived(protocol::ClientMessage& message)
     if (is_last) {
         result->last_page_received_ = true;
     }
-    if (auto flag = last.lock()) {
-        *flag = is_last;
+    if (auto s = state.lock()) {
+        s->last = is_last;
     }
 }
 
 boost::exception_ptr
 sql_service::page_decoder::failed(const boost::exception_ptr& exception)
 {
-    if (auto flag = in_progress.lock()) {
-        *flag = false;
+    if (auto s = state.lock()) {
+        s->in_progress = false;
     }
     try {
         try {
@@ -893,6 +909,38 @@ query_utils::member_of_same_larger_version_group(
                              "should never get here");
 }
 
+boost::uuids::uuid
+query_utils::next_local_id(
+  const boost::uuids::uuid& client_id,
+  const std::function<boost::uuids::uuid()>& random_uuid)
+{
+    struct thread_ids
+    {
+        boost::uuids::uuid client;
+        boost::uuids::uuid first;
+        uint32_t count;
+    };
+    // The destructor of a static object may query when the thread_local objects
+    // are destroyed already
+    static_assert(std::is_trivially_destructible<thread_ids>::value,
+                  "it can be used until the process ends");
+    static thread_local thread_ids ids{};
+
+    // A process that was forked has the ids of the thread that forked it, but
+    // its clients are others
+    if (ids.count == 0 || ids.client != client_id) {
+        ids.first = random_uuid();
+        ids.client = client_id;
+        ids.count = 0;
+    }
+
+    // The other 12 bytes are the ones of this thread and client alone
+    auto id = ids.first;
+    std::memcpy(id.begin() + 12, &ids.count, sizeof(ids.count));
+    ++ids.count;
+    return id;
+}
+
 } // namespace impl
 
 sql_result::sql_result(
@@ -1129,7 +1177,7 @@ sql_result::fetch_page(const page_iterator& iterator)
     check_closed();
 
     if (client_guard_->is_closed()) {
-        *iterator.in_progress_ = false;
+        iterator.state_->in_progress = false;
         return boost::make_exceptional_future<std::shared_ptr<sql_page>>(
           hazelcast_sql_exception(
             "sql_result::fetch_page",
@@ -1147,8 +1195,7 @@ sql_result::fetch_page(const page_iterator& iterator)
                                 { shared_from_this(),
                                   iterator.row_metadata_,
                                   iterator.serialization_,
-                                  iterator.last_,
-                                  iterator.in_progress_ });
+                                  iterator.state_ });
 }
 
 const sql_row_metadata&
@@ -1193,8 +1240,7 @@ sql_result::~sql_result()
 
 sql_result::page_iterator::page_iterator(std::shared_ptr<sql_result> result,
                                          std::shared_ptr<sql_page> first_page)
-  : in_progress_{ std::make_shared<std::atomic<bool>>(false) }
-  , last_{ std::make_shared<std::atomic<bool>>(false) }
+  : state_{ std::make_shared<fetch_state>() }
   , row_metadata_{ result->row_metadata_ }
   , serialization_(result->serialization_service_)
   , result_{ std::move(result) }
@@ -1202,35 +1248,40 @@ sql_result::page_iterator::page_iterator(std::shared_ptr<sql_result> result,
 {
 }
 
-boost::future<std::shared_ptr<sql_page>>
-sql_result::page_iterator::next()
+std::shared_ptr<sql_page>
+sql_result::page_iterator::take_first_page()
 {
     result_->check_closed();
 
-    if (first_page_) {
-        auto page = std::move(first_page_);
+    // The result has given it all that it needs
+    auto page = std::move(first_page_);
+    if (page) {
+        state_->last = page->last();
+    }
+    return page;
+}
 
-        page->serialization_service(serialization_, result_->client_guard_);
-        page->row_metadata(row_metadata_);
-        *last_ = page->last();
-
+boost::future<std::shared_ptr<sql_page>>
+sql_result::page_iterator::next()
+{
+    if (auto page = take_first_page()) {
         return spi::impl::ready_future(std::move(page));
     }
 
-    if (*in_progress_) {
+    if (state_->in_progress) {
         BOOST_THROW_EXCEPTION(
           exception::illegal_access("sql_result::page_iterator::next",
                                     "Fetch page operation is already in "
                                     "progress so next must not be called."));
     }
 
-    if (*last_) {
+    if (state_->last) {
         BOOST_THROW_EXCEPTION(exception::no_such_element(
           "sql_result::page_iterator::next",
           "Last page is already retrieved so there are no more pages."));
     }
 
-    *in_progress_ = true;
+    state_->in_progress = true;
 
     return result_->fetch_page(*this);
 }
@@ -1239,7 +1290,7 @@ bool
 sql_result::page_iterator::has_next() const
 {
     result_->check_closed();
-    return !*last_;
+    return !state_->last;
 }
 
 sql_result::page_iterator_sync::non_copyables::non_copyables(
@@ -1253,7 +1304,7 @@ sql_result::page_iterator_sync::page_iterator_sync(
   page_iterator&& iter,
   std::chrono::milliseconds timeout)
   : block_(std::make_shared<non_copyables>(std::move(iter)))
-  , current_{ block_->iter_.next().get() }
+  , current_{ block_->iter_.take_first_page() }
   , timeout_{ timeout }
 {
     if (block_->iter_.has_next()) {
@@ -1393,13 +1444,12 @@ sql_page::sql_page(std::vector<sql_column_type> column_types,
                    std::vector<column> columns,
                    bool last,
                    std::shared_ptr<sql_row_metadata> row_metadata)
-  : page_data_{ new page_data{ std::move(column_types),
-                               std::move(columns),
-                               std::move(row_metadata),
-                               nullptr,
-                               nullptr } }
+  : page_data_{ std::make_shared<page_data>() }
   , last_(last)
 {
+    page_data_->column_types_ = std::move(column_types);
+    page_data_->columns_ = std::move(columns);
+    page_data_->row_metadata_ = std::move(row_metadata);
 }
 
 void
@@ -1420,8 +1470,7 @@ sql_page::keep_message(protocol::ClientMessage& message)
         return;
     }
     // The bytes stay where they are when the message is moved
-    page_data_->message_ =
-      std::make_shared<protocol::ClientMessage>(std::move(message));
+    page_data_->message_ = std::move(message);
 }
 
 const std::vector<sql_column_type>&
@@ -1473,11 +1522,33 @@ sql_row_metadata::sql_row_metadata(std::vector<sql_column_metadata> columns)
   : columns_(std::move(columns))
 {
     assert(!columns_.empty());
+}
 
-    name_to_index_.reserve(columns_.size());
-    for (std::size_t i = 0; i < columns_.size(); ++i) {
-        name_to_index_.emplace(columns_[i].name, i);
+sql_row_metadata::name_index&
+sql_row_metadata::name_index::operator=(const name_index&)
+{
+    is_ready_ = false;
+    map_.clear();
+    return *this;
+}
+
+const sql_row_metadata::index_map&
+sql_row_metadata::name_index::get(
+  const std::vector<sql_column_metadata>& columns) const
+{
+    if (!is_ready_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!is_ready_.load(std::memory_order_relaxed)) {
+            // Also if an attempt before this one ran out of memory
+            map_.clear();
+            map_.reserve(columns.size());
+            for (std::size_t i = 0; i < columns.size(); ++i) {
+                map_.emplace(columns[i].name, i);
+            }
+            is_ready_.store(true, std::memory_order_release);
+        }
     }
+    return map_;
 }
 
 std::size_t
@@ -1507,13 +1578,13 @@ sql_row_metadata::columns() const
 sql_row_metadata::const_iterator
 sql_row_metadata::find_column(const std::string& column_name) const
 {
-    return name_to_index_.find(column_name);
+    return name_to_index_.get(columns_).find(column_name);
 }
 
 sql_row_metadata::const_iterator
 sql_row_metadata::end() const
 {
-    return name_to_index_.end();
+    return name_to_index_.get(columns_).end();
 }
 bool
 operator==(const sql_row_metadata& lhs, const sql_row_metadata& rhs)

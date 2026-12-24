@@ -15,6 +15,10 @@
  */
 #pragma once
 
+#include <functional>
+
+#include <boost/uuid/uuid.hpp>
+
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
@@ -39,6 +43,19 @@ public:
     static boost::optional<boost::uuids::uuid>
     member_of_same_larger_version_group(
       const std::vector<const member*>& members);
+
+    /**
+     * Each thread counts from an id of its own, so that the threads do not wait
+     * for each other. It takes a new one for another client and after 2^32
+     * queries.
+     *
+     * @param client_id the uuid of the client that queries
+     * @param random_uuid makes an id that nobody else has
+     * @return the id of a query, unique for all threads and clients
+     */
+    static boost::uuids::uuid next_local_id(
+      const boost::uuids::uuid& client_id,
+      const std::function<boost::uuids::uuid()>& random_uuid);
 };
 } // namespace impl
 } // namespace sql

@@ -4296,6 +4296,55 @@ TEST(ClientMessageTest, test_decode_sql_page_with_null)
     ASSERT_EQ(boost::none, page->rows()[1].get_object<std::string>(0));
 }
 
+TEST(SqlRowMetadataTest, columns_are_found_by_name_by_many_threads)
+{
+    std::vector<sql::sql_column_metadata> columns;
+    for (int i = 0; i < 20; ++i) {
+        columns.push_back({ "column" + std::to_string(i),
+                            sql::sql_column_type::integer,
+                            true });
+    }
+    for (int round = 0; round < 50; ++round) {
+        // The first search makes the index
+        const sql::sql_row_metadata metadata(columns);
+        std::vector<std::thread> threads;
+        std::atomic<int> found{ 0 };
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&]() {
+                for (std::size_t i = 0; i < columns.size(); ++i) {
+                    auto it = metadata.find_column(columns[i].name);
+                    if (it != metadata.end() && it->second == i) {
+                        ++found;
+                    }
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        ASSERT_EQ(4 * 20, found);
+        ASSERT_EQ(metadata.end(), metadata.find_column("none"));
+    }
+}
+
+TEST(SqlRowMetadataTest, a_copy_finds_its_own_columns)
+{
+    sql::sql_row_metadata first({ { "a", sql::sql_column_type::date, true } });
+    ASSERT_NE(first.end(), first.find_column("a"));
+    const sql::sql_row_metadata second(
+      { { "b", sql::sql_column_type::date, true },
+        { "a", sql::sql_column_type::date, true } });
+
+    auto copy = second;
+    ASSERT_EQ(second, copy);
+    ASSERT_NE(copy.end(), copy.find_column("a"));
+    ASSERT_EQ(1U, copy.find_column("a")->second);
+
+    first = second;
+    ASSERT_NE(first.end(), first.find_column("b"));
+    ASSERT_EQ(1U, first.find_column("a")->second);
+}
+
 TEST(ClientMessageTest, the_buffers_of_a_response_with_many_frames_double)
 {
     const size_t frame_len = 600, frames = 100;

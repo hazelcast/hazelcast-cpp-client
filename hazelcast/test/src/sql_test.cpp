@@ -4,6 +4,10 @@
 #include <future>
 #include <set>
 #include <thread>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <boost/algorithm/string.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
@@ -2885,6 +2889,92 @@ TEST_F(query_utils_test, new_threads_do_not_all_choose_the_same_member)
     }
     EXPECT_LT(1U, chosen.size());
 }
+
+TEST_F(query_utils_test, ids_of_queries_differ_for_all_threads_and_clients)
+{
+    struct fake_client
+    {
+        boost::uuids::uuid id = boost::uuids::random_generator{}();
+        std::atomic<int> random_uuids{ 0 };
+
+        boost::uuids::uuid next()
+        {
+            return sql::impl::query_utils::next_local_id(id, [this]() {
+                ++random_uuids;
+                return boost::uuids::random_generator{}();
+            });
+        }
+    } a, b;
+
+    constexpr int THREADS = 8, QUERIES = 1000;
+    std::vector<std::vector<boost::uuids::uuid>> ids(THREADS);
+    std::vector<std::thread> threads;
+    for (auto& mine : ids) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < QUERIES; ++i) {
+                mine.push_back(a.next());
+            }
+            for (int i = 0; i < QUERIES; ++i) {
+                mine.push_back((i % 2 == 0 ? b : a).next());
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    std::set<boost::uuids::uuid> all;
+    for (const auto& mine : ids) {
+        all.insert(mine.begin(), mine.end());
+    }
+    EXPECT_EQ(2U * THREADS * QUERIES, all.size());
+    // One random id for each thread and each change of the client
+    EXPECT_EQ(THREADS * (1 + QUERIES), a.random_uuids + b.random_uuids);
+}
+
+#ifndef _WIN32
+TEST_F(query_utils_test, ids_of_queries_differ_after_a_fork)
+{
+    // Three clients: one that this thread used before the fork, and one that
+    // each of the two processes makes after it
+    boost::uuids::random_generator random;
+    const auto before = random(), parent = random(), child = random();
+    const auto id_before = random(), id_parent = random(), id_child = random();
+    auto next = [](const boost::uuids::uuid& client,
+                   const boost::uuids::uuid& first) {
+        return sql::impl::query_utils::next_local_id(
+          client, [first]() { return first; });
+    };
+    std::set<boost::uuids::uuid> ids{ next(before, id_before) };
+
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    const auto pid = fork();
+    ASSERT_NE(-1, pid);
+    if (pid == 0) {
+        for (int i = 0; i < 2; ++i) {
+            const auto id = next(child, id_child);
+            if (write(fds[1], id.begin(), id.size()) != ssize_t(id.size())) {
+                _exit(1);
+            }
+        }
+        _exit(0);
+    }
+    close(fds[1]);
+    for (int i = 0; i < 2; ++i) {
+        ids.insert(next(parent, id_parent));
+        boost::uuids::uuid id{};
+        EXPECT_EQ(ssize_t(id.size()), read(fds[0], id.begin(), id.size()));
+        ids.insert(id);
+    }
+    close(fds[0]);
+    int status = -1;
+    EXPECT_EQ(pid, waitpid(pid, &status, 0));
+    EXPECT_EQ(0, status);
+
+    EXPECT_EQ(5U, ids.size());
+}
+#endif
 
 } // namespace test
 } // namespace client

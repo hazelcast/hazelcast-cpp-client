@@ -1010,7 +1010,7 @@ sql_page_codec::decode(ClientMessage& msg,
     using namespace sql;
 
     auto number_of_columns = column_type_ids.size();
-    std::vector<column> columns(number_of_columns);
+    std::vector<column> columns;
     std::vector<sql_column_type> column_types(number_of_columns);
     std::vector<std::vector<boost::optional<boost::span<const byte>>>>
       raw_columns;
@@ -1023,6 +1023,7 @@ sql_page_codec::decode(ClientMessage& msg,
             raw_columns.resize(number_of_columns);
             raw_columns[i] = decode_raw_values(msg);
         } else {
+            columns.resize(number_of_columns);
             columns[i] = decode_column_values(msg, column_type);
         }
     }
