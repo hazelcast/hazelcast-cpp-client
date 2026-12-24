@@ -68,20 +68,6 @@ protected:
         return new_client(std::move(cfg)).get();
     }
 
-    /// Occupies one user thread until the result is reset or destroyed. The
-    /// client must live longer, since its end waits for the thread.
-    static std::shared_ptr<void> keep_user_thread_busy(
-      const hazelcast_client& c)
-    {
-        auto until = std::make_shared<boost::latch>(1);
-        spi::ClientContext(c)
-          .get_client_execution_service()
-          .get_user_executor()
-          .submit([until]() { until->wait(); });
-        return std::shared_ptr<void>(nullptr,
-                                     [until](void*) { until->count_down(); });
-    }
-
     template<typename T>
     void replicate_schema()
     {
@@ -134,7 +120,6 @@ protected:
     std::unique_ptr<HazelcastServer> member_;
     std::unique_ptr<hazelcast_client> client;
 
-private:
     static client_config config()
     {
         client_config cfg;
