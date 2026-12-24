@@ -139,6 +139,15 @@ public:
     boost::uuids::uuid get_client_uuid() const;
 
     /**
+     * @param configured_count the property; with 0 or less the count is chosen
+     * @param core_count the CPU cores that the client may use, 0 if unknown
+     * @return the number of threads that read
+     */
+    static int find_thread_count(int configured_count,
+                                 bool smart_routing,
+                                 int core_count);
+
+    /**
      * Check the connected state and user connection strategy configuration to
      * see if an invocation is allowed at the moment returns without throwing
      * exception only when is the client is Connected to cluster
@@ -406,8 +415,6 @@ private:
     std::shared_ptr<Connection> on_authenticated(
       const std::shared_ptr<Connection>& connection,
       auth_response& response);
-
-    int find_thread_count(int configured_thread_count) const;
 
     std::atomic_bool alive_;
     logger& logger_;

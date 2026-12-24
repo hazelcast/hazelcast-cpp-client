@@ -123,7 +123,24 @@ ClientConnectionManagerImpl::start()
     auto& props = client_.get_client_properties();
     int configured_io_thread_count =
       props.get_integer(props.get_io_thread_count());
-    int io_thread_count = find_thread_count(configured_io_thread_count);
+    int core_count = util::get_available_core_count();
+    int io_thread_count = find_thread_count(
+      configured_io_thread_count, smart_routing_enabled_, core_count);
+    HZ_LOG(logger_,
+           info,
+           (boost::format("%1% IO thread(s) to %2%. %3% is %4%, the client "
+                          "may use %5% CPU core(s), smart routing is %6%.") %
+            io_thread_count %
+            (client_.get_client_config()
+                 .get_network_config()
+                 .get_ssl_config()
+                 .is_enabled()
+               ? "read and write with TLS"
+               : "read, and up to as many to write") %
+            props.get_io_thread_count().get_name() %
+            configured_io_thread_count % core_count %
+            (smart_routing_enabled_ ? "on" : "off"))
+             .str());
 
     socket_factory_.reset(new internal::socket::SocketFactory(client_));
 
@@ -965,21 +982,22 @@ ClientConnectionManagerImpl::on_authenticated(
 }
 
 int
-ClientConnectionManagerImpl::find_thread_count(
-  int configured_thread_count) const
+ClientConnectionManagerImpl::find_thread_count(int configured_count,
+                                               bool smart_routing,
+                                               int core_count)
 {
-    if (configured_thread_count != -1) {
-        return configured_thread_count;
+    if (configured_count > 0) {
+        return configured_count;
     }
 
     // uni-socket client
-    if (!smart_routing_enabled_) {
+    if (!smart_routing) {
         return 1;
     }
 
-    return (util::get_available_core_count() > SMALL_MACHINE_PROCESSOR_COUNT)
-             ? DEFAULT_IO_THREAD_COUNT
-             : 1;
+    return core_count > 0 && core_count <= SMALL_MACHINE_PROCESSOR_COUNT
+             ? 1
+             : DEFAULT_IO_THREAD_COUNT;
 }
 
 void

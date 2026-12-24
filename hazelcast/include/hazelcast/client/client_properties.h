@@ -205,7 +205,13 @@ public:
      * An IO thread reads what its connections receive. With TLS it also writes
      * what they send. Without TLS other threads do that, which this number does
      * not include: one for every three connections, but not more than there are
-     * IO threads.
+     * IO threads. So with TLS one IO thread can be too few for large values,
+     * which it encrypts and decrypts too: on 8 CPU cores, 128 threads with
+     * values of 10 KB had 21 to 23% less throughput than with three.
+     *
+     * The default is -1, and 0 means the same: 3 threads, or 1 if smart routing
+     * is off or if the client may use at most 8 CPU cores, where more threads
+     * only compete with the calling threads.
      */
     static const std::string IO_THREAD_COUNT;
     static const std::string IO_THREAD_COUNT_DEFAULT;

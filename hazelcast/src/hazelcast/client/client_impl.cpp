@@ -1004,7 +1004,7 @@ const std::string client_properties::INTERNAL_EXECUTOR_POOL_SIZE_DEFAULT = "3";
 
 const std::string client_properties::IO_THREAD_COUNT =
   "hazelcast.client.io.thread.count";
-const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "3";
+const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "-1";
 
 const std::string client_properties::RESPONSE_THREAD_COUNT =
   "hazelcast.client.response.thread.count";

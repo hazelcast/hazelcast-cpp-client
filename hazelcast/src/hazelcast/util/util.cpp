@@ -30,6 +30,9 @@
 #include <shared_mutex>
 #include <sstream>
 #include <thread>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #include <boost/concept_check.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -709,6 +712,14 @@ current_time_nanos()
 int32_t
 get_available_core_count()
 {
+#ifdef __linux__
+    // hardware_concurrency counts the cores of the host, also if the process
+    // may only run on some of them (taskset, a cpuset of a container)
+    cpu_set_t cores;
+    if (sched_getaffinity(0, sizeof(cores), &cores) == 0) {
+        return CPU_COUNT(&cores);
+    }
+#endif
     return (int32_t)std::thread::hardware_concurrency();
 }
 

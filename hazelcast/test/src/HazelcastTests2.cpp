@@ -241,6 +241,41 @@ TEST(ClientUtilTest, testAvailableCoreCount)
     ASSERT_GT(hazelcast::util::get_available_core_count(), 0);
 }
 
+#ifdef __linux__
+TEST(ClientUtilTest, only_the_cores_the_process_may_use_are_available)
+{
+    // The affinity of a thread is enough, so the other tests keep theirs
+    std::thread([]() {
+        cpu_set_t cores;
+        ASSERT_EQ(0, sched_getaffinity(0, sizeof(cores), &cores));
+        int first = 0;
+        while (!CPU_ISSET(first, &cores)) {
+            ++first;
+        }
+        CPU_ZERO(&cores);
+        CPU_SET(first, &cores);
+        ASSERT_EQ(0, sched_setaffinity(0, sizeof(cores), &cores));
+
+        ASSERT_EQ(1, hazelcast::util::get_available_core_count());
+    }).join();
+}
+#endif
+
+TEST(IoThreadCountTest, is_chosen_unless_it_is_configured)
+{
+    auto count = &connection::ClientConnectionManagerImpl::find_thread_count;
+    ASSERT_EQ(5, count(5, true, 4));
+    ASSERT_EQ(5, count(5, false, 40));
+    for (int configured : { -1, 0 }) {
+        ASSERT_EQ(1, count(configured, true, 1));
+        ASSERT_EQ(1, count(configured, true, 8));
+        ASSERT_EQ(3, count(configured, true, 9));
+        ASSERT_EQ(1, count(configured, false, 40));
+        // The number of cores is not known
+        ASSERT_EQ(3, count(configured, true, 0));
+    }
+}
+
 TEST(ClientUtilTest, testStringUtilTimeToString)
 {
     std::string timeString = hazelcast::util::StringUtil::time_to_string(
