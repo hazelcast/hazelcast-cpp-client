@@ -456,6 +456,30 @@ protected:
     {
         return client_->get_cp_subsystem().get_latch(name).get();
     }
+
+    /// Connects again, with a latch whose count is 1
+    void connect_with_user_threads(int threads)
+    {
+        client_->shutdown().get();
+        auto config = get_client_config();
+        config.set_executor_pool_size(threads);
+        client_.reset(
+          new hazelcast_client(new_client(std::move(config)).get()));
+        cp_structure_ = get_cp_structure(cp_structure_->get_name());
+        ASSERT_TRUE(cp_structure_->try_set_count(1).get());
+    }
+
+    /// @return the thread is free again when this is destroyed
+    std::shared_ptr<void> keep_a_user_thread_busy()
+    {
+        auto release = std::make_shared<boost::latch>(1);
+        spi::ClientContext(*client_)
+          .get_client_execution_service()
+          .get_user_executor()
+          .submit([release]() { release->wait(); });
+        return std::shared_ptr<void>(
+          nullptr, [release](void*) { release->try_count_down(); });
+    }
 };
 
 TEST_F(basic_latch_test, create_proxy_on_metadata_cp_group)
@@ -585,11 +609,47 @@ TEST_F(basic_latch_test, test_multiple_destroy)
 
 TEST_F(basic_latch_test, test_count_down_keeps_the_latch)
 {
-    ASSERT_TRUE(cp_structure_->try_set_count(1).get());
+    connect_with_user_threads(1);
+    // No response is handled until this ends, so the call stays in flight
+    auto busy = keep_a_user_thread_busy();
+    auto handles = cp_structure_.use_count();
     auto counted_down = cp_structure_->count_down();
-    ASSERT_GT(cp_structure_.use_count(), 1);
+    ASSERT_GT(cp_structure_.use_count(), handles);
+    busy.reset();
     ASSERT_NO_THROW(counted_down.get());
     ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
+TEST_F(basic_latch_test, test_count_down_with_one_free_user_thread)
+{
+    connect_with_user_threads(2);
+    // If the call waits for a second thread, it gets one when the test ends
+    auto busy = keep_a_user_thread_busy();
+    auto counted_down = cp_structure_->count_down();
+
+    ASSERT_EQ(boost::future_status::ready,
+              counted_down.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(counted_down.get());
+    ASSERT_EQ(0, cp_structure_->get_count().get());
+}
+
+TEST_F(basic_latch_test, test_count_down_whose_second_request_fails)
+{
+    hazelcast_client other(new_client(get_client_config()).get());
+    auto same =
+      other.get_cp_subsystem().get_latch(cp_structure_->get_name()).get();
+    connect_with_user_threads(1);
+
+    // The second request is sent when the latch is gone
+    auto busy = keep_a_user_thread_busy();
+    auto counted_down = cp_structure_->count_down();
+    same->destroy().get();
+    busy.reset();
+
+    ASSERT_EQ(boost::future_status::ready,
+              counted_down.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(counted_down.get(), exception::distributed_object_destroyed);
+    other.shutdown().get();
 }
 
 TEST_F(basic_latch_test, test_try_wait)

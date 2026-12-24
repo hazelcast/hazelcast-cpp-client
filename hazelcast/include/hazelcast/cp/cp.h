@@ -501,7 +501,9 @@ private:
 
     boost::future<int32_t> get_round();
 
-    void count_down(int round, boost::uuids::uuid invocation_uid);
+    void count_down(int round,
+                    boost::uuids::uuid invocation_uid,
+                    std::shared_ptr<boost::promise<void>> result);
 };
 
 /**

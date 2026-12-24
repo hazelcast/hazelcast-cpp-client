@@ -447,19 +447,17 @@ latch::count_down()
 {
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
-    return get_round().then(
-      boost::launch::sync,
-      [=, self = shared_from_this()](boost::future<int32_t> f) {
-          auto round = f.get();
-          for (;;) {
-              try {
-                  count_down(round, invocation_uid);
-                  return;
-              } catch (client::exception::operation_timeout&) {
-                  // I can retry safely because my retry would be idempotent...
-              }
-          }
-      });
+    auto result = std::make_shared<boost::promise<void>>();
+    auto future = result->get_future();
+    get_round().then(boost::launch::sync,
+                     [=, self = shared_from_this()](boost::future<int32_t> f) {
+                         try {
+                             count_down(f.get(), invocation_uid, result);
+                         } catch (...) {
+                             result->set_exception(boost::current_exception());
+                         }
+                     });
+    return future;
 }
 
 boost::future<bool>
@@ -478,11 +476,31 @@ latch::get_round()
 }
 
 void
-latch::count_down(int round, boost::uuids::uuid invocation_uid)
+latch::count_down(int round,
+                  boost::uuids::uuid invocation_uid,
+                  std::shared_ptr<boost::promise<void>> result)
 {
     auto request = countdownlatch_countdown_encode(
       group_id_, object_name_, invocation_uid, round);
-    invoke(request).get();
+    // Do not wait for the response here: it needs a thread of the user
+    // executor, and this can run on the last one.
+    invoke(request).then(
+      boost::launch::sync,
+      [=, self = shared_from_this()](
+        boost::future<client::protocol::ClientMessage> f) {
+          try {
+              try {
+                  f.get();
+              } catch (client::exception::operation_timeout&) {
+                  // I can retry safely because my retry would be idempotent...
+                  count_down(round, invocation_uid, result);
+                  return;
+              }
+              result->set_value();
+          } catch (...) {
+              result->set_exception(boost::current_exception());
+          }
+      });
 }
 
 boost::future<void>
