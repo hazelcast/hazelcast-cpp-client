@@ -2031,6 +2031,38 @@ TEST_F(SqlTest, find_with_row_sync_iterator)
     ASSERT_EQ(found_row_itr->get_object<int>(1).value(), searchee);
 }
 
+TEST_F(SqlTest, results_can_outlive_a_copy_of_the_service)
+{
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    const int ROWS = 300;
+    boost::future<std::shared_ptr<sql::sql_result>> future, open;
+    {
+        // As an application writes it. A result that used the copy after this
+        // block would use freed memory, which the sanitizer reports.
+        auto copy = client.get_sql();
+        std::unique_ptr<sql::sql_service> service(new sql::sql_service(copy));
+
+        sql::sql_statement statement(
+          client, "SELECT v FROM TABLE(generate_series(1, 300))");
+        statement.cursor_buffer_size(100);
+        future = service->execute(statement);
+        open = service->execute(statement);
+    }
+
+    // The response, the pages that follow the first one, and the end of a
+    // result that has more pages
+    auto result = future.get();
+    int rows = 0;
+    for (auto it = result->iterator(); it.has_next();) {
+        rows += static_cast<int>(it.next().get()->row_count());
+    }
+    EXPECT_EQ(ROWS, rows);
+
+    open.get()->close().get();
+}
+
 TEST_F(SqlTest, timeout_for_page_iterator_sync)
 {
     // `TABLE` clause is not supported before 5.0.0

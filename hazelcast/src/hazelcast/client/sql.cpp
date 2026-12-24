@@ -42,6 +42,7 @@ namespace sql {
 
 sql_service::sql_service(client::spi::ClientContext& context)
   : client_context_(context)
+  , original_(this)
 {
     is_smart_routing_ = client_context_.get_client_config()
                           .get_network_config()
@@ -139,6 +140,10 @@ sql_service::execute(const sql_statement& statement)
 boost::future<std::shared_ptr<sql_result>>
 sql_service::execute(const sql_statement& statement, std::string query)
 {
+    if (original_ != this) {
+        return original_->execute(statement, std::move(query));
+    }
+
     using protocol::ClientMessage;
 
     auto statement_par_arg_index_ptr = statement.partition_argument_index();
