@@ -1737,6 +1737,99 @@ TEST_F(basic_session_semaphore_test, test_acquire_on_multiple_proxies)
     client2.shutdown().get();
 }
 
+/// Makes the call on the only user thread of a client. If the call does not
+/// end, it blocks that thread, and this returns false.
+template<typename F>
+static bool
+ends_on_the_only_user_thread(hazelcast_client& client, F call)
+{
+    auto result = boost::async(spi::ClientContext(client)
+                                 .get_client_execution_service()
+                                 .get_user_executor(),
+                               std::move(call))
+                    .unwrap();
+    if (result.wait_for(boost::chrono::seconds(60)) !=
+        boost::future_status::ready) {
+        // Its shutdown would wait for the thread for ever, so this client is
+        // never shut down
+        new hazelcast_client(client);
+        return false;
+    }
+    result.get();
+    return true;
+}
+
+static hazelcast_client
+connect_with_one_user_thread(client_config config)
+{
+    config.set_executor_pool_size(1);
+    return new_client(std::move(config)).get();
+}
+
+TEST_F(basic_lock_test, test_first_lock_with_one_user_thread)
+{
+    auto client = connect_with_one_user_thread(get_client_config());
+    auto lock =
+      client.get_cp_subsystem().get_lock(cp_structure_->get_name()).get();
+
+    // The first lock creates the session
+    ASSERT_TRUE(
+      ends_on_the_only_user_thread(client, [lock]() { return lock->lock(); }));
+
+    ASSERT_TRUE(cp_structure_->is_locked().get());
+    client.shutdown().get();
+}
+
+TEST_F(basic_sessionless_semaphore_test,
+       test_first_acquire_with_one_user_thread)
+{
+    ASSERT_TRUE(cp_structure_->init(1).get());
+    auto client = connect_with_one_user_thread(get_client_config());
+    auto semaphore =
+      client.get_cp_subsystem().get_semaphore(cp_structure_->get_name()).get();
+
+    // The first call of a thread asks for its cluster wide id
+    ASSERT_TRUE(ends_on_the_only_user_thread(
+      client, [semaphore]() { return semaphore->acquire(); }));
+
+    ASSERT_EQ(0, cp_structure_->available_permits().get());
+    client.shutdown().get();
+}
+
+TEST_F(basic_atomic_long_test, test_destroy_with_one_user_thread)
+{
+    auto client = connect_with_one_user_thread(get_client_config());
+    auto counter = client.get_cp_subsystem()
+                     .get_atomic_long(cp_structure_->get_name())
+                     .get();
+
+    ASSERT_TRUE(ends_on_the_only_user_thread(
+      client, [counter]() { return counter->destroy(); }));
+
+    ASSERT_THROW(cp_structure_->get().get(),
+                 exception::distributed_object_destroyed);
+    client.shutdown().get();
+}
+
+TEST_F(basic_session_semaphore_test, test_creation_while_user_thread_is_busy)
+{
+    auto client = connect_with_one_user_thread(get_client_config());
+    auto busy_before = keep_user_thread_busy(client);
+    auto semaphore =
+      client.get_cp_subsystem().get_semaphore(cp_structure_->get_name());
+    // The user thread handles the response with the CP group and is busy again
+    // when the client asks for the semaphore
+    ASSERT_NO_FATAL_FAILURE(wait_for_response_of_last_call(client));
+    auto busy_after = keep_user_thread_busy(client);
+    busy_before.reset();
+    auto status = semaphore.wait_for(boost::chrono::seconds(60));
+    busy_after.reset();
+
+    ASSERT_EQ(boost::future_status::ready, status);
+    ASSERT_TRUE(semaphore.get()->init(1).get());
+    client.shutdown().get();
+}
+
 } // namespace cp
 } // namespace test
 } // namespace client
