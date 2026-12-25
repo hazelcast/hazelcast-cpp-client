@@ -56,6 +56,8 @@
 #include <hazelcast/client/serialization_config.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/sequence/CallIdSequence.h>
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
@@ -2023,6 +2025,197 @@ TEST_F(IssueTest,
 
     t.join();
     hz.shutdown().get();
+}
+
+/// The destroyed objects are dropped while their calls are in flight
+class destroyed_object_test : public ClientTest
+{
+protected:
+    static constexpr int THREADS = 2;
+
+    destroyed_object_test()
+      : server_(default_server_factory())
+      , client_(connect())
+    {
+    }
+
+    static hazelcast_client connect()
+    {
+        auto config = get_config();
+        config.set_executor_pool_size(THREADS);
+        config::near_cache_config near_cache("replicated");
+        // Without a listener, whose removal needs a user thread
+        near_cache.set_invalidate_on_change(false);
+        config.add_near_cache_config(near_cache);
+        return new_client(std::move(config)).get();
+    }
+
+    ~destroyed_object_test() override
+    {
+        // If the test ended early
+        release_->try_count_down();
+        client_.shutdown().get();
+    }
+
+    /// No response is handled until this is released
+    void keep_the_user_threads_busy()
+    {
+        for (int i = 0; i < THREADS; ++i) {
+            auto release = release_;
+            spi::ClientContext(client_)
+              .get_client_execution_service()
+              .get_user_executor()
+              .submit([release]() { release->wait(); });
+        }
+    }
+
+    void release_the_user_threads() { release_->count_down(); }
+
+    int64_t last_call_id()
+    {
+        return spi::ClientContext(client_)
+          .get_call_id_sequence()
+          ->get_last_call_id();
+    }
+
+    /**
+     * Waits until the member has answered the calls after the given one. A
+     * destroy() that follows could overtake them at the member otherwise.
+     */
+    void wait_for_the_answers_since(int64_t call_id)
+    {
+        spi::ClientContext context(client_);
+        auto& service = context.get_invocation_service();
+        for (auto last = last_call_id(); call_id < last; ++call_id) {
+            ASSERT_TRUE_EVENTUALLY(!service.get_invocation(call_id + 1));
+        }
+    }
+
+    template<typename T>
+    static void expect_a_result(boost::future<T>& f)
+    {
+        ASSERT_EQ(boost::future_status::ready,
+                  f.wait_for(boost::chrono::seconds(60)));
+        EXPECT_NO_THROW(f.get());
+    }
+
+    HazelcastServer server_;
+    hazelcast_client client_;
+    std::shared_ptr<boost::latch> release_{ std::make_shared<boost::latch>(1) };
+};
+
+TEST_F(destroyed_object_test, stays_while_its_calls_use_it)
+{
+    auto counter = client_.get_pn_counter("counter").get();
+    counter->add_and_get(1).get();
+    auto generator = client_.get_flake_id_generator("generator").get();
+    keep_the_user_threads_busy();
+
+    auto before = last_call_id();
+    auto value = counter->get();
+    auto sum = counter->add_and_get(1);
+    wait_for_the_answers_since(before);
+    auto id = generator->new_id();
+    auto counter_destroyed = counter->destroy();
+    auto generator_destroyed = generator->destroy();
+    std::weak_ptr<pn_counter> weak_counter = counter;
+    std::weak_ptr<flake_id_generator> weak_generator = generator;
+    counter.reset();
+    generator.reset();
+    EXPECT_FALSE(weak_counter.expired());
+    EXPECT_FALSE(weak_generator.expired());
+    release_the_user_threads();
+
+    expect_a_result(value);
+    expect_a_result(sum);
+    expect_a_result(id);
+    // The futures hold what follows a call, and that holds the object
+    value = {};
+    sum = {};
+    id = {};
+    ASSERT_TRUE_EVENTUALLY(weak_counter.expired());
+    ASSERT_TRUE_EVENTUALLY(weak_generator.expired());
+}
+
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(destroyed_object_test, is_not_needed_to_deserialize_a_result)
+{
+    client_.get_map("map").get()->put<int, std::string>(1, "value").get();
+    client_.get_queue("queue").get()->offer(std::string("value")).get();
+    client_.get_ringbuffer("ringbuffer").get()->add(std::string("value")).get();
+    client_.get_ringbuffer("ringbuffer").get()->read_many(0, 1, 1).get();
+    keep_the_user_threads_busy();
+
+    std::vector<boost::future<void>> destroyed;
+    boost::future<boost::optional<std::string>> value, element;
+    boost::future<std::vector<std::string>> values;
+    boost::future<rb::read_result_set> items;
+    {
+        auto map = client_.get_map("map").get();
+        auto queue = client_.get_queue("queue").get();
+        auto ringbuffer = client_.get_ringbuffer("ringbuffer").get();
+        auto before = last_call_id();
+        value = map->get<int, std::string>(1);
+        values = map->values<std::string>();
+        element = queue->poll<std::string>();
+        items = ringbuffer->read_many(0, 1, 1);
+        wait_for_the_answers_since(before);
+        destroyed.push_back(map->destroy());
+        destroyed.push_back(queue->destroy());
+        destroyed.push_back(ringbuffer->destroy());
+    }
+    release_the_user_threads();
+
+    expect_a_result(value);
+    expect_a_result(values);
+    expect_a_result(element);
+    expect_a_result(items);
+}
+
+TEST_F(destroyed_object_test, replicated_map_puts_a_value_into_its_near_cache)
+{
+    auto map = client_.get_replicated_map("replicated").get();
+    map->put<int, std::string>(1, "value").get();
+    keep_the_user_threads_busy();
+
+    auto before = last_call_id();
+    auto value = map->get<int, std::string>(1);
+    wait_for_the_answers_since(before);
+    auto destroyed = map->destroy();
+    std::weak_ptr<replicated_map> weak_map = map;
+    map.reset();
+    EXPECT_FALSE(weak_map.expired());
+    release_the_user_threads();
+
+    expect_a_result(value);
+    value = {};
+    ASSERT_TRUE_EVENTUALLY(weak_map.expired());
+}
+
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(destroyed_object_test, is_not_needed_to_read_a_page)
+{
+    auto map = client_.get_map("paged").get();
+    for (int i = 0; i < 5; ++i) {
+        map->put<int, std::string>(i, "value").get();
+    }
+    auto for_keys = map->new_paging_predicate<int, std::string>(3);
+    auto for_values = map->new_paging_predicate<int, std::string>(3);
+    auto for_entries = map->new_paging_predicate<int, std::string>(3);
+    keep_the_user_threads_busy();
+
+    auto before = last_call_id();
+    auto keys = map->key_set(for_keys);
+    auto values = map->values(for_values);
+    auto entries = map->entry_set(for_entries);
+    wait_for_the_answers_since(before);
+    auto destroyed = map->destroy();
+    map.reset();
+    release_the_user_threads();
+
+    expect_a_result(keys);
+    expect_a_result(values);
+    expect_a_result(entries);
 }
 
 TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)

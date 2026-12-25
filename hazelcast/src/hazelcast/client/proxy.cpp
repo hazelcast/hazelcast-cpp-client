@@ -699,7 +699,10 @@ PNCounterImpl::invoke_get_internal(
           get_name(), timestamps, target->get_uuid());
         return invoke_on_member(request, target->get_uuid())
           .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
+            boost::launch::sync,
+            // The application can destroy and drop the counter meanwhile
+            [=, self = shared_from_this()](
+              boost::future<protocol::ClientMessage> f) {
                 try {
                     return get_and_update_timestamps(std::move(f));
                 } catch (exception::hazelcast_& e) {
@@ -746,7 +749,10 @@ PNCounterImpl::invoke_add_internal(
           target->get_uuid());
         return invoke_on_member(request, target->get_uuid())
           .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
+            boost::launch::sync,
+            // The application can destroy and drop the counter meanwhile
+            [=, self = shared_from_this()](
+              boost::future<protocol::ClientMessage> f) {
                 try {
                     return get_and_update_timestamps(std::move(f));
                 } catch (exception::hazelcast_& e) {
@@ -1189,7 +1195,7 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
     boost::shared_future<boost::shared_ptr<block>> fetch;
     uint64_t gen;
     {
-        std::lock_guard<std::mutex> g(mutex_);
+        std::unique_lock<std::mutex> g(mutex_);
 
         // Double-check: another thread may have installed a fresh block
         // while we were contending (Java's `if (block != this.block)`).
@@ -1197,6 +1203,9 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
         if (b2 && b2 != b) {
             int64_t v = b2->next();
             if (v != INT64_MIN) {
+                // What follows the id can free this object, and is not to run
+                // with the lock held in any case
+                g.unlock();
                 p->set_value(v);
                 return;
             }
@@ -1292,7 +1301,16 @@ flake_id_generator_impl::flake_id_generator_impl(
 boost::future<int64_t>
 flake_id_generator_impl::new_id()
 {
-    return batcher_.new_id();
+    auto id = batcher_.new_id();
+    if (id.is_ready()) {
+        return id;
+    }
+    // The application can destroy and drop the generator meanwhile. The batcher
+    // does nothing more after it has completed the id.
+    return id.then(boost::launch::sync,
+                   [self = shared_from_this()](boost::future<int64_t> f) {
+                       return f.get();
+                   });
 }
 
 boost::future<impl::id_batch>

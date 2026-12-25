@@ -3242,6 +3242,85 @@ TEST_F(ClientTxnTest, testTxnCommit)
     ASSERT_EQ(value, retrievedElement.value());
 }
 
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(ClientTxnTest, calls_in_flight_can_outlive_the_context)
+{
+    auto name = random_string();
+    auto map = client_->get_map(name).get();
+    map->put<int, std::string>(1, "value").get();
+    auto config = get_config();
+    config.set_executor_pool_size(1);
+    // One connection, so that every request goes to the member that knows the
+    // transaction
+    config.get_network_config().set_smart_routing(false);
+    auto client = new_client(std::move(config)).get();
+    auto& executor = spi::ClientContext(client)
+                       .get_client_execution_service()
+                       .get_user_executor();
+
+    // The responses of the calls are handled when the context is gone
+    auto after_the_context =
+      [&](std::function<void(transaction_context&)> prepare,
+          std::function<void(transaction_context&)> call) {
+          auto dropped = std::make_shared<boost::latch>(1);
+          // Also if a call throws
+          std::shared_ptr<void> release(
+            nullptr, [dropped](void*) { dropped->try_count_down(); });
+          {
+              auto context = client.new_transaction_context();
+              prepare(context);
+              executor.submit([dropped]() { dropped->wait(); });
+              call(context);
+          }
+          release.reset();
+      };
+    auto begin = [](transaction_context& c) { c.begin_transaction().get(); };
+
+    boost::future<void> begun, committed, rolled_back;
+    boost::future<boost::optional<std::string>> value;
+    boost::future<std::vector<std::string>> values;
+    after_the_context(
+      [](transaction_context&) {},
+      [&](transaction_context& c) { begun = c.begin_transaction(); });
+    after_the_context(begin, [&](transaction_context& c) {
+        committed = c.commit_transaction();
+    });
+    after_the_context(begin, [&](transaction_context& c) {
+        rolled_back = c.rollback_transaction();
+    });
+    after_the_context(begin, [&](transaction_context& c) {
+        value = c.get_map(name)->get<int, std::string>(1);
+        values = c.get_map(name)->values<std::string>();
+    });
+
+    ASSERT_NO_THROW(begun.get());
+    ASSERT_NO_THROW(committed.get());
+    ASSERT_NO_THROW(rolled_back.get());
+    ASSERT_EQ("value", value.get().value());
+    ASSERT_EQ(std::vector<std::string>{ "value" }, values.get());
+    client.shutdown().get();
+}
+
+// A copy must not refer to the options of the context it was made from. Without
+// the fix it is AddressSanitizer that fails this test.
+TEST_F(ClientTxnTest, a_copied_context_can_outlive_the_original)
+{
+    transaction_options options;
+    options.set_timeout(std::chrono::seconds(77));
+    std::unique_ptr<transaction_context> copy;
+    {
+        std::unique_ptr<transaction_context> original(
+          new transaction_context(client_->new_transaction_context(options)));
+        copy.reset(new transaction_context(*original));
+    }
+
+    copy->begin_transaction().get();
+    copy->get_map("copied")->put<int, int>(1, 2).get();
+    copy->commit_transaction().get();
+    ASSERT_EQ(
+      2, (client_->get_map("copied").get()->get<int, int>(1).get().value()));
+}
+
 TEST_F(ClientTxnTest, testTxnCommitUniSocket)
 {
     client_config clientConfig;

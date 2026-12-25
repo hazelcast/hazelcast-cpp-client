@@ -244,15 +244,37 @@ public:
       const IFUNCTION* filter = nullptr)
     {
         auto filter_data = to_data<IFUNCTION>(filter);
+        auto& service = get_serialization_service();
         return read_many_data(
                  start_sequence, min_count, max_count, &filter_data)
           .then(boost::launch::sync,
-                [=](boost::future<protocol::ClientMessage> f) {
-                    return get_result_set(std::move(f));
+                [&service](boost::future<protocol::ClientMessage> f) {
+                    return to_result_set(std::move(f), service);
                 });
     }
 
     rb::read_result_set get_result_set(boost::future<protocol::ClientMessage> f)
+    {
+        return to_result_set(std::move(f), get_serialization_service());
+    }
+
+    boost::future<rb::read_result_set> read_many(int64_t start_sequence,
+                                                 int32_t min_count,
+                                                 int32_t max_count)
+    {
+        auto& service = get_serialization_service();
+        return read_many_data(start_sequence, min_count, max_count, nullptr)
+          .then(boost::launch::sync,
+                [&service](boost::future<protocol::ClientMessage> f) {
+                    return to_result_set(std::move(f), service);
+                });
+    }
+
+private:
+    /// Does not use the ringbuffer, which can be gone when the call completes
+    static rb::read_result_set to_result_set(
+      boost::future<protocol::ClientMessage> f,
+      serialization::pimpl::SerializationService& service)
     {
         auto msg = f.get();
         auto* initial_frame =
@@ -267,25 +289,10 @@ public:
 
         auto datas = msg.get<std::vector<serialization::pimpl::data>>();
         auto item_seqs = msg.get_nullable<std::vector<int64_t>>();
-        return rb::read_result_set(read_count,
-                                   std::move(datas),
-                                   get_serialization_service(),
-                                   item_seqs,
-                                   next_seq);
+        return rb::read_result_set(
+          read_count, std::move(datas), service, item_seqs, next_seq);
     }
 
-    boost::future<rb::read_result_set> read_many(int64_t start_sequence,
-                                                 int32_t min_count,
-                                                 int32_t max_count)
-    {
-        return read_many_data(start_sequence, min_count, max_count, nullptr)
-          .then(boost::launch::sync,
-                [=](boost::future<protocol::ClientMessage> f) {
-                    return get_result_set(std::move(f));
-                });
-    }
-
-private:
     ringbuffer(const std::string& object_name, spi::ClientContext* context)
       : RingbufferImpl(object_name, context)
     {
