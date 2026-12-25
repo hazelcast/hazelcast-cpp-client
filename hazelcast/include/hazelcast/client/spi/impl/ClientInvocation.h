@@ -150,7 +150,11 @@ public:
 
     boost::promise<protocol::ClientMessage>& get_promise();
 
-    bool detect_and_handle_backup_timeout(
+    /** If the response is there, but not every backup ack came in time. */
+    bool is_backup_timed_out(
+      const std::chrono::milliseconds& backup_timeout) const;
+
+    void detect_and_handle_backup_timeout(
       const std::chrono::milliseconds& backup_timeout);
 
 private:
@@ -243,7 +247,7 @@ private:
     void complete(const std::shared_ptr<protocol::ClientMessage>& msg,
                   bool erase = true);
 
-    void complete_with_pending_response(bool erase = true);
+    void complete_with_pending_response();
 
     bool get_permission_to_notify(int64_t response_correlation_id);
 
@@ -256,8 +260,7 @@ private:
      * Only ones that can set a null on `send_connection` can notify the
      * invocation.
      */
-    void notify_exception_with_owned_permission(std::exception_ptr exception,
-                                                bool erase = true);
+    void notify_exception_with_owned_permission(std::exception_ptr exception);
 
     boost::future<protocol::ClientMessage> complete_call_id_sequence();
 };

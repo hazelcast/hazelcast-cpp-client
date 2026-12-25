@@ -918,9 +918,17 @@ void
 ClientInvocationServiceImpl::check_backup_timeouts(
   std::chrono::milliseconds backup_timeout)
 {
-    invocations_.erase_if([&](auto& entry) {
-        return entry.second->detect_and_handle_backup_timeout(backup_timeout);
+    // A call removes itself from the registry when it ends. It must not end
+    // while the registry is visited, since that holds a lock of the registry.
+    std::vector<std::shared_ptr<ClientInvocation>> timed_out;
+    invocations_.cvisit_all([&](const auto& entry) {
+        if (entry.second->is_backup_timed_out(backup_timeout)) {
+            timed_out.push_back(entry.second);
+        }
     });
+    for (auto& invocation : timed_out) {
+        invocation->detect_and_handle_backup_timeout(backup_timeout);
+    }
 }
 
 void
@@ -2270,8 +2278,8 @@ ClientInvocation::notify_backup()
 }
 
 bool
-ClientInvocation::detect_and_handle_backup_timeout(
-  const std::chrono::milliseconds& backup_timeout)
+ClientInvocation::is_backup_timed_out(
+  const std::chrono::milliseconds& backup_timeout) const
 {
     // if the backups have completed, we are done; this also filters out all non
     // backup-aware operations since the backupsAcksExpected will always be
@@ -2290,9 +2298,16 @@ ClientInvocation::detect_and_handle_backup_timeout(
     // if this has not yet expired (so has not been in the system for a too long
     // period) we ignore it
     auto pending_receive_time = pending_response_received_time_.load();
-    if (pending_receive_time + backup_timeout >=
-        std::chrono::steady_clock::now()) {
-        return false;
+    return pending_receive_time + backup_timeout <
+           std::chrono::steady_clock::now();
+}
+
+void
+ClientInvocation::detect_and_handle_backup_timeout(
+  const std::chrono::milliseconds& backup_timeout)
+{
+    if (!is_backup_timed_out(backup_timeout)) {
+        return;
     }
 
     if (invocation_service_.fail_on_indeterminate_state()) {
@@ -2303,20 +2318,19 @@ ClientInvocation::detect_and_handle_backup_timeout(
            << *this << " failed because backup acks missed.")
             .build());
         notify_exception_with_owned_permission(
-          std::make_exception_ptr(exception), false);
-        return true;
+          std::make_exception_ptr(exception));
+        return;
     }
 
     // the backups have not yet completed, but we are going to release the
     // future anyway if a pendingResponse has been set
-    complete_with_pending_response(false);
-    return true;
+    complete_with_pending_response();
 }
 
 void
-ClientInvocation::complete_with_pending_response(bool erase)
+ClientInvocation::complete_with_pending_response()
 {
-    complete(*pending_response_.load(), erase);
+    complete(*pending_response_.load());
 }
 bool
 ClientInvocation::get_permission_to_notify(int64_t response_correlation_id)
@@ -2388,12 +2402,9 @@ ClientInvocation::notify_response(
 
 void
 ClientInvocation::notify_exception_with_owned_permission(
-  std::exception_ptr exception,
-  bool erase)
+  std::exception_ptr exception)
 {
-    if (erase) {
-        erase_invocation();
-    }
+    erase_invocation();
     try {
         std::rethrow_exception(exception);
     } catch (exception::iexception& iex) {
