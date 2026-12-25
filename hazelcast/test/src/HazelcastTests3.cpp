@@ -1726,6 +1726,56 @@ TEST_F(ClientReplicatedMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
     }
 }
 
+TEST_F(ClientReplicatedMapNearCacheTest, testReadOvertakenByWriteIsNotKept)
+{
+    auto near_cache = new_no_invalidation_near_cache_config();
+    near_cache.set_name(DEFAULT_NEAR_CACHE_NAME);
+    client_config_ = new_client_config();
+    client_config_->add_near_cache_config(near_cache);
+    client_config_->set_executor_pool_size(1);
+    client_ = std::unique_ptr<hazelcast_client>(
+      new hazelcast_client(new_client(std::move(*client_config_)).get()));
+    map_ = client_->get_replicated_map(DEFAULT_NEAR_CACHE_NAME).get();
+    map_->put(1, 1).get();
+
+    // Each task of the only user thread waits until it is released
+    spi::ClientContext context(*client_);
+    auto& executor = context.get_client_execution_service().get_user_executor();
+    struct task
+    {
+        boost::latch started{ 1 };
+        boost::latch released{ 1 };
+    };
+    auto keep_thread = [&]() {
+        auto t = std::make_shared<task>();
+        boost::asio::post(executor.get_executor(), [t]() {
+            t->started.count_down();
+            t->released.wait_for(boost::chrono::seconds(60));
+        });
+        return t;
+    };
+
+    auto first = keep_thread();
+    auto call = context.get_call_id_sequence()->get_last_call_id();
+    auto value = map_->get<int, int>(1);
+    auto last_call = context.get_call_id_sequence()->get_last_call_id();
+    while (++call <= last_call) {
+        ASSERT_TRUE_EVENTUALLY(
+          !context.get_invocation_service().get_invocation(call));
+    }
+    // Between the end of the read and the end of the write
+    auto second = keep_thread();
+    auto written = map_->put(1, 2);
+    first->released.count_down();
+    ASSERT_OPEN_EVENTUALLY(second->started);
+    auto entries = get_near_cache_stats(*map_)->get_owned_entry_count();
+    second->released.count_down();
+
+    ASSERT_EQ(boost::make_optional(1), value.get());
+    written.get();
+    ASSERT_EQ(0, entries);
+}
+
 TEST_F(ClientReplicatedMapNearCacheTest, testRemoveAllNearCache)
 {
     auto map = get_near_cached_map_from_client(new_near_cache_config());

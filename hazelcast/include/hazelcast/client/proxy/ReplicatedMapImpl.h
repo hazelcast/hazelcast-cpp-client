@@ -22,6 +22,7 @@
 #include "hazelcast/client/serialization/pimpl/data.h"
 #include "hazelcast/client/internal/nearcache/NearCache.h"
 #include "hazelcast/client/internal/nearcache/NearCacheManager.h"
+#include "hazelcast/client/map/impl/nearcache/InvalidationAwareWrapper.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
 
 namespace hazelcast {
@@ -201,29 +202,47 @@ protected:
         }
         auto request =
           protocol::codec::replicatedmap_get_encode(get_name(), *sharedKey);
-        return invoke_and_get_future<
-                 boost::optional<serialization::pimpl::data>>(request, key)
-          .then(
-            boost::launch::sync,
-            [=](boost::future<boost::optional<serialization::pimpl::data>> f) {
-                try {
-                    auto response = f.get();
-                    if (!response) {
-                        return boost::optional<serialization::pimpl::data>();
-                    }
-
-                    auto sharedValue =
-                      std::make_shared<serialization::pimpl::data>(
-                        std::move(*response));
-                    if (near_cache_) {
-                        near_cache_->put(sharedKey, sharedValue);
-                    }
-                    return boost::make_optional(*sharedValue);
-                } catch (...) {
-                    invalidate(sharedKey);
-                    throw;
-                }
-            });
+        using value_type = boost::optional<serialization::pimpl::data>;
+        if (!near_cache_ ||
+            !near_cache_->get_key_state_marker()->try_mark(*sharedKey)) {
+            // Another read of the partition is under way and fills the near
+            // cache
+            return invoke_and_get_future<value_type>(request, key);
+        }
+        // Frees the mark
+        auto end_read = [near_cache = near_cache_, sharedKey]() {
+            auto* marker = near_cache->get_key_state_marker();
+            if (!marker->try_unmark(*sharedKey)) {
+                // Invalidated since the request was sent: the value may be old
+                near_cache->invalidate(sharedKey);
+                marker->force_unmark(*sharedKey);
+            }
+        };
+        try {
+            return invoke_and_get_future<value_type>(request, key)
+              .then(boost::launch::sync,
+                    [near_cache = near_cache_, sharedKey, end_read](
+                      boost::future<value_type> f) {
+                        try {
+                            auto response = f.get();
+                            if (response) {
+                                near_cache->put(
+                                  sharedKey,
+                                  std::make_shared<serialization::pimpl::data>(
+                                    *response));
+                            }
+                            end_read();
+                            return response;
+                        } catch (...) {
+                            near_cache->invalidate(sharedKey);
+                            end_read();
+                            throw;
+                        }
+                    });
+        } catch (...) {
+            end_read();
+            throw;
+        }
     }
 
     std::shared_ptr<serialization::pimpl::data> get_cached_data(
@@ -267,9 +286,9 @@ protected:
                       spi::ClientContext* context);
 
 private:
-    using near_cache_type =
-      internal::nearcache::NearCache<serialization::pimpl::data,
-                                     serialization::pimpl::data>;
+    using near_cache_type = map::impl::nearcache::InvalidationAwareWrapper<
+      serialization::pimpl::data,
+      serialization::pimpl::data>;
 
     int target_partition_id_;
     std::shared_ptr<near_cache_type> near_cache_;
@@ -553,13 +572,14 @@ private:
         auto nearCacheConfig =
           get_context().get_client_config().get_near_cache_config(name_);
         if (nearCacheConfig) {
-            near_cache_ =
+            near_cache_ = std::make_shared<near_cache_type>(
               get_context()
                 .get_near_cache_manager()
                 .template get_or_create_near_cache<serialization::pimpl::data,
                                                    serialization::pimpl::data,
                                                    serialization::pimpl::data>(
-                  name_, *nearCacheConfig);
+                  name_, *nearCacheConfig),
+              get_context().get_partition_service().get_partition_count());
             if (nearCacheConfig->is_invalidate_on_change()) {
                 register_invalidation_listener();
             }
@@ -573,14 +593,6 @@ private:
                 deregister_listener(invalidation_listener_id_).get();
             }
         }
-    }
-
-    void invalidate(const std::shared_ptr<serialization::pimpl::data>& key)
-    {
-        if (!near_cache_) {
-            return;
-        }
-        near_cache_->invalidate(key);
     }
 
     /**
