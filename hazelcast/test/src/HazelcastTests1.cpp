@@ -713,6 +713,16 @@ TEST_F(RingbufferTest, testAPI)
     ASSERT_EQ(latestEmployee, rb->read_one<employee>(CAPACITY).get().value());
 }
 
+TEST_F(RingbufferTest, read_many_fails_with_the_exception_itself)
+{
+    auto closed_client = new_client(get_config()).get();
+    auto rb = closed_client.get_ringbuffer(get_test_name()).get();
+    closed_client.shutdown().get();
+
+    // read_many asks for the capacity first, and that call fails
+    ASSERT_THROW(rb->read_many(0, 1, 1).get(), exception::execution);
+}
+
 TEST_F(RingbufferTest, readManyAsync_whenHitsStale_useHeadAsStartSequence)
 {
     client2_ringbuffer_->add_all(items_,

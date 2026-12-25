@@ -237,7 +237,7 @@ protected:
                                        "capacity() method failed")));
             } catch (...) {
                 return boost::make_exceptional_future<protocol::ClientMessage>(
-                  std::current_exception());
+                  boost::current_exception());
             }
         }
 
