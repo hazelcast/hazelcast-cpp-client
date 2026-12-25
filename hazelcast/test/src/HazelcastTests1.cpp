@@ -656,6 +656,45 @@ HazelcastServer* RingbufferTest::instance = nullptr;
 hazelcast_client* RingbufferTest::client = nullptr;
 hazelcast_client* RingbufferTest::client2 = nullptr;
 
+TEST_F(RingbufferTest, first_calls_of_several_threads)
+{
+    // The first read_many() of a proxy asks for the capacity
+    for (int round = 0; round < 20; ++round) {
+        auto rb =
+          client->get_ringbuffer(get_test_name() + std::to_string(round)).get();
+        rb->add(1).get();
+        auto start = std::make_shared<std::atomic<bool>>(false);
+        std::vector<boost::future<int32_t>> counts;
+        for (int i = 0; i < 8; ++i) {
+            counts.push_back(boost::async(boost::launch::async, [start, rb]() {
+                while (!*start) {
+                    std::this_thread::yield();
+                }
+                return rb->read_many(0, 1, 10).get().read_count();
+            }));
+        }
+        *start = true;
+        for (auto& count : counts) {
+            ASSERT_EQ(boost::future_status::ready,
+                      count.wait_for(boost::chrono::seconds(60)));
+            ASSERT_EQ(1, count.get());
+        }
+        rb->destroy().get();
+    }
+}
+
+static_assert(std::is_copy_constructible<ringbuffer>::value,
+              "a program may copy a ringbuffer");
+
+TEST_F(RingbufferTest, add_with_overflow_policy)
+{
+    using hazelcast::client::rb::overflow_policy;
+
+    ASSERT_EQ(0, client_ringbuffer_->add(1, overflow_policy::OVERWRITE).get());
+    ASSERT_EQ(1, client_ringbuffer_->add(2, overflow_policy::FAIL).get());
+    ASSERT_EQ(2, client_ringbuffer_->read_one<int>(1).get().value());
+}
+
 TEST_F(RingbufferTest, testAPI)
 {
     std::shared_ptr<ringbuffer> rb =

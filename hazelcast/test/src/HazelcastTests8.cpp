@@ -1946,6 +1946,31 @@ TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
     client.shutdown().get();
 }
 
+TEST_F(IssueTest, ringbuffer_should_ask_again_for_its_capacity_after_a_failure)
+{
+    auto config = get_config();
+    config.set_property("hazelcast.client.invocation.timeout.seconds", "1");
+    std::unique_ptr<HazelcastServer> server(
+      new HazelcastServer(default_server_factory()));
+    auto client = new_client(std::move(config)).get();
+    auto rb = client.get_ringbuffer("ring").get();
+    server->terminate();
+    ASSERT_ANY_THROW(rb->capacity().get());
+
+    server.reset(new HazelcastServer(default_server_factory()));
+    int64_t capacity = 0;
+    for (int i = 0; i < 60 && capacity == 0; ++i) {
+        try {
+            capacity = rb->capacity().get();
+        } catch (const exception::iexception&) {
+            // Not connected yet
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+    ASSERT_LT(0, capacity);
+    client.shutdown().get();
+}
+
 TEST_F(IssueTest, testIssue221)
 {
     // start a server
