@@ -212,7 +212,7 @@ private:
         const std::string& name;
     };
 
-    struct proxy_key_hash
+    struct HAZELCAST_API proxy_key_hash
     {
         size_t operator()(const proxy_key& key) const;
         size_t operator()(const DefaultObjectNamespace& key) const;
