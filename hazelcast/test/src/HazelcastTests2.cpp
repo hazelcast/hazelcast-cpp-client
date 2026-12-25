@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -37,6 +38,7 @@
 #include <hazelcast/client/lifecycle_event.h>
 #include <hazelcast/client/client_config.h>
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
+#include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/client/exception/protocol_exceptions.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/hazelcast_json_value.h>
@@ -246,6 +248,29 @@ TEST(ClientUtilTest, testAvailableCoreCount)
     ASSERT_GT(hazelcast::util::get_available_core_count(), 0);
 }
 
+TEST(ClientUtilTest, a_random_choice_does_not_depend_on_a_seed_of_the_program)
+{
+    // With the same seed for rand(), as in every process that sets none
+    auto choices = [] {
+        srand(1);
+        std::vector<int32_t> result;
+        for (int i = 0; i < 100; ++i) {
+            result.push_back(hazelcast::util::random_below(3));
+        }
+        return result;
+    };
+    auto first = choices();
+    ASSERT_NE(first, choices());
+    std::vector<int32_t> of_another_thread;
+    std::thread([&]() { of_another_thread = choices(); }).join();
+    ASSERT_NE(first, of_another_thread);
+
+    // Each of them is chosen, and nothing else
+    std::sort(first.begin(), first.end());
+    first.erase(std::unique(first.begin(), first.end()), first.end());
+    ASSERT_EQ((std::vector<int32_t>{ 0, 1, 2 }), first);
+}
+
 #ifdef __linux__
 TEST(ClientUtilTest, only_the_cores_the_process_may_use_are_available)
 {
@@ -385,6 +410,19 @@ TEST(IoThreadCountTest, is_chosen_unless_it_is_configured)
         // The number of cores is not known
         ASSERT_EQ(3, count(configured, true, 0));
     }
+}
+
+TEST(ResponseThreadSpinTest, is_chosen_unless_it_is_configured)
+{
+    using us = std::chrono::microseconds;
+    auto spin = &spi::impl::ClientResponseHandler::find_spin;
+    ASSERT_EQ(us(100), spin(100, 4));
+    ASSERT_EQ(us(0), spin(0, 40));
+    ASSERT_EQ(us(0), spin(-1, 1));
+    ASSERT_EQ(us(0), spin(-1, 4));
+    ASSERT_EQ(us(100), spin(-1, 5));
+    // The number of cores is not known
+    ASSERT_EQ(us(100), spin(-1, 0));
 }
 
 TEST(ClientUtilTest, testStringUtilTimeToString)
@@ -1047,6 +1085,71 @@ TEST(pipelining_test, reports_an_exception_after_every_call_completed)
     promises[1].set_value(1);
     caller.join();
     ASSERT_TRUE(returned);
+}
+
+TEST(pipelining_test, returns_the_results_in_the_order_of_the_calls)
+{
+    auto calls = pipelining<int>::create(4);
+    std::vector<boost::promise<boost::optional<int>>> promises(20);
+    for (int i = 0; i < 20; ++i) {
+        calls->add(promises[i].get_future());
+        // In pairs, the later one first, so that some are read by the add
+        if (i % 2 == 1 && i < 18) {
+            promises[i].set_value(i);
+            promises[i - 1].set_value(i - 1);
+        }
+    }
+    std::thread responses([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        promises[19].set_value(19);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        promises[18].set_value(18);
+    });
+    auto results = calls->results();
+    responses.join();
+
+    ASSERT_EQ(20U, results.size());
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_TRUE(results[i]);
+        ASSERT_EQ(i, *results[i]);
+    }
+}
+
+TEST(pipelining_test, returns_the_results_again_with_the_ones_of_later_calls)
+{
+    auto calls = pipelining<std::string>::create(1);
+    calls->add(
+      boost::make_ready_future(boost::make_optional<std::string>("a")));
+    calls->add(
+      boost::make_ready_future(boost::make_optional<std::string>("b")));
+    std::vector<boost::optional<std::string>> expected{ std::string("a"),
+                                                        std::string("b") };
+    ASSERT_EQ(expected, calls->results());
+    ASSERT_EQ(expected, calls->results());
+
+    calls->add(
+      boost::make_ready_future(boost::make_optional<std::string>("c")));
+    expected.emplace_back(std::string("c"));
+    ASSERT_EQ(expected, calls->results());
+}
+
+TEST(pipelining_test, reports_the_exception_of_the_first_call_that_failed)
+{
+    auto calls = pipelining<int>::create(2);
+    std::vector<boost::promise<boost::optional<int>>> promises(4);
+    calls->add(promises[0].get_future());
+    calls->add(promises[1].get_future());
+    // The later one is read first, by an add which does not throw
+    promises[1].set_exception(boost::copy_exception(std::logic_error("later")));
+    ASSERT_NO_THROW(calls->add(promises[2].get_future()));
+    promises[2].set_value(2);
+    ASSERT_NO_THROW(calls->add(promises[3].get_future()));
+    promises[3].set_value(3);
+    promises[0].set_exception(
+      boost::copy_exception(std::runtime_error("first")));
+
+    ASSERT_THROW(calls->results(), std::runtime_error);
+    ASSERT_THROW(calls->results(), std::runtime_error);
 }
 
 TEST_F(PipeliningTest, testConstructor_whenNegativeDepth)

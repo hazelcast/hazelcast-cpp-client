@@ -49,8 +49,6 @@ public:
         return now_nanos - expiration_.load(std::memory_order_relaxed) < 0;
     }
 
-    void on_detected() { on_detected(now()); }
-
     void on_detected(int64_t now_nanos)
     {
         // Only move the expiration when half the window has passed, so that

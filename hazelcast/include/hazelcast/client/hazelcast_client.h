@@ -331,6 +331,11 @@ public:
      * the application exits, otherwise the shutdown may still be running at
      * exit.
      *
+     * Do not wait for the future in a continuation of a call, unless it was
+     * attached with boost::launch::async: the shutdown waits for all
+     * continuations that run on the user executor, and so for this one. Neither
+     * of them would end.
+     *
      * @return a future that becomes ready when the shutdown is complete.
      */
     boost::future<void> shutdown();

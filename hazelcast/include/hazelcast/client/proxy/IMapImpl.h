@@ -96,7 +96,7 @@ public:
      * Removes all of the mappings from this map (optional operation).
      * The map will be empty after this call returns.
      */
-    boost::future<protocol::ClientMessage> clear_data();
+    boost::future<void> clear_data();
 
 protected:
     /// @return the near cache of this map, null if there is none
@@ -117,10 +117,33 @@ protected:
         return spi::impl::future_of(std::move(result));
     }
 
-    /// Invokes a request which may change any entry. The future may go to the
-    /// application: its then() uses the user executor.
-    boost::future<protocol::ClientMessage> invoke_and_clear_near_cache(
-      protocol::ClientMessage& request);
+    /// Invokes a request which may change any entry
+    template<typename R, typename Decoder>
+    boost::future<R> invoke_and_clear_near_cache(
+      Decoder decoder,
+      protocol::ClientMessage& request)
+    {
+        auto near_cache = get_near_cache();
+        if (!near_cache) {
+            return invoke_and_decode<R>(std::move(decoder), request);
+        }
+        using clearing_decoder =
+          map::impl::nearcache::near_cache_clearing_decoder<Decoder>;
+        auto result = spi::impl::make_decoded_result<R>(
+          clearing_decoder{ near_cache, std::move(decoder) },
+          invocation_anchors_->guard_of_this_thread());
+        try {
+            invoke(
+              request,
+              boost::make_shared<map::impl::nearcache::near_cache_clear_result>(
+                near_cache, result));
+        } catch (...) {
+            near_cache->clear();
+            throw;
+        }
+        near_cache->clear();
+        return spi::impl::future_of(std::move(result));
+    }
 
     IMapImpl(const std::string& instance_name, spi::ClientContext* context);
 

@@ -42,6 +42,8 @@ public:
                                int32_t user_pool_size,
                                spi::lifecycle_service& service);
 
+    ~ClientExecutionServiceImpl();
+
     void start();
 
     void shutdown();
@@ -86,11 +88,20 @@ public:
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
 
     util::hz_thread_pool& get_user_executor();
+
+    /// For the futures which the application gets: they can outlive the client
+    const std::shared_ptr<util::hz_thread_pool>& share_user_executor() const
+    {
+        return user_executor_;
+    }
+
     util::hz_thread_pool& get_schema_replication_executor();
+
+    bool running_in_this_thread() const;
 
 private:
     std::unique_ptr<util::hz_thread_pool> internal_executor_;
-    std::unique_ptr<util::hz_thread_pool> user_executor_;
+    std::shared_ptr<util::hz_thread_pool> user_executor_;
     std::unique_ptr<util::hz_thread_pool> schema_replication_executor_;
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;

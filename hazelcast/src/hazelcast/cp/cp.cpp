@@ -1123,7 +1123,7 @@ counting_semaphore::reduce_permits(int32_t reduction)
     util::Preconditions::check_not_negative(reduction,
                                             "Reduction must be non-negative!");
     if (reduction == 0) {
-        return boost::make_ready_future();
+        return ready_void_future();
     }
     return do_change_permits(-reduction);
 }
@@ -1134,7 +1134,7 @@ counting_semaphore::increase_permits(int32_t increase)
     util::Preconditions::check_not_negative(increase,
                                             "Increase must be non-negative!");
     if (increase == 0) {
-        return boost::make_ready_future();
+        return ready_void_future();
     }
     return do_change_permits(increase);
 }

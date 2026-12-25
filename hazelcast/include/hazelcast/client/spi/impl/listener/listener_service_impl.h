@@ -71,6 +71,8 @@ public:
 
     boost::future<bool> deregister_listener(boost::uuids::uuid registration_id);
 
+    bool running_in_this_thread() const;
+
     /**
      * Hands the events of one read of a connection to the event threads. The
      * ones which are handled one after the other go together: that takes one

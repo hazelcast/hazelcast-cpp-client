@@ -95,6 +95,8 @@ public:
 
     void check_backup_timeouts(std::chrono::milliseconds backup_timeout);
 
+    bool running_in_this_thread() const;
+
 private:
     static constexpr const char* CLEAN_RESOURCES_MILLIS =
       "hazelcast.client.internal.clean.resources.millis";
@@ -122,6 +124,8 @@ private:
     ClientContext& client_;
     logger& logger_;
     std::atomic<bool> is_shutdown_{ false };
+    /// Of the check for a user executor whose threads are all busy
+    std::shared_ptr<boost::asio::steady_timer> busy_check_timer_;
     std::chrono::milliseconds invocation_timeout_;
     std::chrono::milliseconds invocation_retry_pause_;
     bool smart_routing_;

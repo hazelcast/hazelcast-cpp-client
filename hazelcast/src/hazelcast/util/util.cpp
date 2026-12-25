@@ -28,6 +28,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <shared_mutex>
 #include <sstream>
 #include <thread>
@@ -708,6 +709,13 @@ current_time_nanos()
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+int32_t
+random_below(int32_t bound)
+{
+    static thread_local std::minstd_rand generator{ std::random_device{}() };
+    return std::uniform_int_distribution<int32_t>(0, bound - 1)(generator);
 }
 
 int32_t
@@ -1559,9 +1567,16 @@ hz_thread_pool::~hz_thread_pool()
     // Running work, and queued work while it is dropped, may still use the
     // members. End both before the members go away.
     closed_ = true;
+    {
+        std::lock_guard<std::mutex> lock(frequent_mutex_);
+        is_stopped_ = true;
+    }
     pool_->stop();
     pool_->join();
     pool_.reset();
+    // Work which is dropped may submit other work, which then runs right away
+    auto dropped = std::move(frequent_);
+    dropped.clear();
 }
 
 void
@@ -1596,6 +1611,107 @@ hz_thread_pool::submit(boost::executors::work&& closure)
 }
 
 void
+hz_thread_pool::submit_frequent(boost::executors::work&& closure)
+{
+    if (!try_submit_frequent(closure)) {
+        closure();
+    }
+}
+
+bool
+hz_thread_pool::try_submit_frequent(boost::executors::work& closure)
+{
+    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    if (closed_) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(frequent_mutex_);
+    frequent_.push_back(std::move(closure));
+    wake_one_if_needed(lock);
+    return true;
+}
+
+void
+hz_thread_pool::wake_one_if_needed(std::unique_lock<std::mutex>& lock)
+{
+    if (is_waking_ || is_stopped_ || frequent_.empty()) {
+        lock.unlock();
+        return;
+    }
+    is_waking_ = true;
+    lock.unlock();
+    try {
+        boost::asio::post(*pool_, [this]() { run_frequent(); });
+    } catch (...) {
+        // Or no thread would be woken up any more
+        lock.lock();
+        is_waking_ = false;
+        lock.unlock();
+        throw;
+    }
+}
+
+hz_thread_pool::frequent_work_state
+hz_thread_pool::get_frequent_work_state()
+{
+    std::lock_guard<std::mutex> lock(frequent_mutex_);
+    return { frequent_.size(), started_ };
+}
+
+hz_thread_pool::busy_check::busy_check(clock::duration limit,
+                                       clock::duration pause)
+  : limit_(limit)
+  , pause_(pause)
+{
+}
+
+bool
+hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
+                                   clock::time_point now)
+{
+    if (state.waiting == 0) {
+        is_waiting_ = false;
+        return false;
+    }
+    if (!is_waiting_ || state.started != started_) {
+        is_waiting_ = true;
+        started_ = state.started;
+        since_ = now;
+        return false;
+    }
+    if (now - since_ < limit_ || (was_reported_ && now - reported_ < pause_)) {
+        return false;
+    }
+    was_reported_ = true;
+    reported_ = now;
+    return true;
+}
+
+void
+hz_thread_pool::run_frequent()
+{
+    // Other work of the pool, such as a timer, gets its turn after this many
+    constexpr int MAX_IN_A_ROW = 64;
+
+    std::unique_lock<std::mutex> lock(frequent_mutex_);
+    is_waking_ = false;
+    for (int i = 0; i < MAX_IN_A_ROW && !frequent_.empty() && !is_stopped_;
+         ++i) {
+        {
+            auto next = std::move(frequent_.front());
+            frequent_.pop_front();
+            ++started_;
+            // This work may block, so another thread takes what is left
+            wake_one_if_needed(lock);
+            next();
+        }
+        lock.lock();
+    }
+    // If work is left, another thread is on its way: woken above, or by the one
+    // who submitted it since
+}
+
+void
 hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
                              boost::executors::work&& closure)
 {
@@ -1627,6 +1743,12 @@ boost::asio::thread_pool::executor_type
 hz_thread_pool::get_executor() const
 {
     return pool_->get_executor();
+}
+
+bool
+hz_thread_pool::running_in_this_thread() const
+{
+    return pool_->get_executor().running_in_this_thread();
 }
 } // namespace util
 } // namespace hazelcast

@@ -23,6 +23,7 @@
 #include "hazelcast/client/internal/nearcache/NearCache.h"
 #include "hazelcast/client/internal/nearcache/NearCacheManager.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
+#include "hazelcast/util/Util.h"
 
 namespace hazelcast {
 namespace client {
@@ -246,7 +247,7 @@ protected:
 
         int partitionCount =
           get_context().get_partition_service().get_partition_count();
-        target_partition_id_ = rand() % partitionCount;
+        target_partition_id_ = util::random_below(partitionCount);
 
         init_near_cache();
     }

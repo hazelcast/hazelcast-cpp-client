@@ -36,6 +36,7 @@
 #include "hazelcast/client/protocol/ClientMessage.h"
 
 #include "hazelcast/client/serialization/pimpl/compact/default_schema_service.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 
 namespace hazelcast {
 class logger;
@@ -62,7 +63,6 @@ namespace impl {
 class ClientClusterServiceImpl;
 class ClientInvocationServiceImpl;
 class ClientExecutionServiceImpl;
-class invocation_result;
 
 namespace sequence {
 class CallIdSequence;
@@ -77,9 +77,14 @@ class CallIdSequence;
  */
 class HAZELCAST_API ClientInvocation
   : public std::enable_shared_from_this<ClientInvocation>
+  , public result_owner
 {
 public:
-    virtual ~ClientInvocation();
+    ~ClientInvocation() override;
+
+    util::hz_thread_pool& user_executor() const override;
+
+    util::lifetime_guard* client_guard() const override;
 
     static std::shared_ptr<ClientInvocation> create(
       spi::ClientContext& client_context,
@@ -121,6 +126,10 @@ public:
       const std::string& object_name,
       boost::uuids::uuid uuid);
 
+    /**
+     * A thread that waits in the get of the future needs no thread of the user
+     * executor: all of them can be waiting themselves.
+     */
     boost::future<protocol::ClientMessage> invoke();
 
     /**
@@ -135,14 +144,15 @@ public:
                        const boost::shared_ptr<invocation_result>& result,
                        bool may_block = true);
 
+    /**
+     * For a call of the client itself: it does not wait or fail if too many
+     * invocations are in flight.
+     */
     boost::future<protocol::ClientMessage> invoke_urgent();
 
-    /**
-     * Blocks until the response arrives. Unlike invoke_urgent().get(), it needs
-     * no thread of the user executor: all of them can be waiting for the
-     * caller.
-     */
-    protocol::ClientMessage invoke_urgent_and_wait();
+    static void invoke_urgent(
+      const std::shared_ptr<ClientInvocation>& invocation,
+      const boost::shared_ptr<invocation_result>& result);
 
     void run();
 
@@ -222,8 +232,6 @@ public:
 
     friend class ::hazelcast::client::test::client_invocation_test;
 
-    boost::promise<protocol::ClientMessage>& get_promise();
-
     /** If the response is there, but not every backup ack came in time. */
     bool is_backup_timed_out(
       const std::chrono::milliseconds& backup_timeout) const;
@@ -248,8 +256,8 @@ private:
      * The request, if it was given as a shared pointer; embedded_message_ is
      * the request otherwise. A retry sends a copy of the request, because the
      * connection may still be writing it, and the copy goes to
-     * replaced_message_. So the first message never changes and is read
-     * without a lock until a retry has happened.
+     * replaced_message_. So the first message does not change once it was
+     * sent, and it is read without a lock until a retry has happened.
      */
     std::shared_ptr<protocol::ClientMessage> first_message_;
     protocol::ClientMessage embedded_message_;
@@ -280,14 +288,9 @@ private:
     std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
     /**
-     * Created when it is first needed, since it is not used with a result.
-     */
-    boost::optional<boost::promise<protocol::ClientMessage>>
-      invocation_promise_;
-    /**
-     * Receives the outcome instead of invocation_promise_, if has_result_ is
-     * set. The future of the caller owns the result, and the result keeps this
-     * invocation alive; when the future is gone nobody waits for the outcome.
+     * Receives the outcome. The future of the caller owns the result, and the
+     * result keeps this invocation alive; when the future is gone nobody waits
+     * for the outcome.
      */
     boost::weak_ptr<invocation_result> result_;
     /**
@@ -295,7 +298,6 @@ private:
      * keep this invocation alive until the outcome is there.
      */
     boost::shared_ptr<invocation_result> kept_result_;
-    bool has_result_{ false };
     bool is_costly_to_deliver_{ false };
     std::atomic_bool result_delivered_{ false };
     bool urgent_;
@@ -364,8 +366,6 @@ private:
      */
     protocol::ClientMessage& current_message();
 
-    void send_urgent();
-
     void invoke_on_selection();
 
     /// @param self the pointer which the caller holds to this invocation
@@ -378,7 +378,7 @@ private:
                           bool may_block = true);
 
     /**
-     * Deliver the outcome to invocation_promise_ or to result_.
+     * Deliver the outcome to result_.
      * @throws boost::promise_already_satisfied if it is already delivered
      */
     void deliver(const std::shared_ptr<protocol::ClientMessage>& response);
@@ -439,7 +439,9 @@ private:
      */
     void notify_exception_with_owned_permission(std::exception_ptr exception);
 
-    boost::future<protocol::ClientMessage> complete_call_id_sequence();
+    /// Before the invocation is started
+    static void set_result(const std::shared_ptr<ClientInvocation>& self,
+                           const boost::shared_ptr<invocation_result>& result);
 };
 } // namespace impl
 } // namespace spi

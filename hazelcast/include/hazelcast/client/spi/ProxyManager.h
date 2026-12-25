@@ -50,7 +50,8 @@ public:
     {
         // Applications ask for the proxy again for each call they make
         if (auto existing = find_ready<T>(service, id)) {
-            return spi::impl::ready_future(std::move(existing)).share();
+            return spi::impl::ready_future(std::move(existing), user_executor())
+              .share();
         }
 
         DefaultObjectNamespace ns(service, id);
@@ -131,12 +132,17 @@ private:
     boost::shared_future<std::shared_ptr<T>> convert_to_concrete_proxy_future(
       boost::shared_future<std::shared_ptr<ClientProxy>> proxy_future)
     {
-        return proxy_future.then(
-          boost::launch::sync,
-          [](boost::shared_future<std::shared_ptr<ClientProxy>> f) {
-              return std::static_pointer_cast<T>(f.get());
-          });
+        return spi::impl::on_user_executor(
+                 proxy_future.then(
+                   boost::launch::sync,
+                   [](boost::shared_future<std::shared_ptr<ClientProxy>> f) {
+                       return std::static_pointer_cast<T>(f.get());
+                   }),
+                 user_executor())
+          .share();
     }
+
+    std::shared_ptr<util::hz_thread_pool> user_executor() const;
 
     /// What a lookup in ready_proxies_ is for
     struct proxy_key

@@ -113,8 +113,10 @@ public:
     {
     }
 
-    /// The next result does not need the invocation
-    void set_owner(std::shared_ptr<void>) override {}
+    void set_owner(std::shared_ptr<spi::impl::result_owner> owner) override
+    {
+        next_->set_owner(std::move(owner));
+    }
 
     bool is_needed_without_future() const override { return true; }
 
@@ -168,6 +170,86 @@ private:
     bool invalidated_{ false };
     /// If the near cache could not be invalidated
     boost::exception_ptr exception_;
+};
+
+/**
+ * For a call which may change any entry: clears the near cache when the
+ * response is there, before the future gets ready, and then decodes. The
+ * thread which receives the response does not do it, since a clear frees all
+ * entries. @see spi::impl::is_caller_changer
+ */
+template<typename Decoder>
+struct near_cache_clearing_decoder
+{
+    using changes_caller = void;
+
+    auto operator()(protocol::ClientMessage& response)
+      -> decltype(std::declval<Decoder&>()(response))
+    {
+        near_cache->clear();
+        return decoder(response);
+    }
+
+    std::shared_ptr<near_cache_write::near_cache_type> near_cache;
+    Decoder decoder;
+};
+
+/**
+ * Clears the near cache if the call fails, since the member may have executed
+ * it all the same, and passes the outcome on. This happens on the thread which
+ * receives the exception, so that a thread which waits for the call needs no
+ * other one.
+ */
+class near_cache_clear_result final : public spi::impl::invocation_result
+{
+public:
+    near_cache_clear_result(
+      std::shared_ptr<near_cache_write::near_cache_type> near_cache,
+      boost::shared_ptr<spi::impl::invocation_result> next)
+      : near_cache_(std::move(near_cache))
+      , next_(std::move(next))
+    {
+    }
+
+    void set_owner(std::shared_ptr<spi::impl::result_owner> owner) override
+    {
+        next_->set_owner(std::move(owner));
+    }
+
+    bool is_needed_without_future() const override { return true; }
+
+    bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
+                   bool may_block) override
+    {
+        return next_->set_value(response, may_block);
+    }
+
+    bool set_exception(const boost::exception_ptr& exception,
+                       bool may_block) override
+    {
+        clear_once();
+        return next_->set_exception(exception, may_block);
+    }
+
+    void abandon() override
+    {
+        clear_once();
+        next_->abandon();
+    }
+
+private:
+    /// The call which delivers the outcome may be repeated
+    void clear_once()
+    {
+        if (!cleared_) {
+            cleared_ = true;
+            near_cache_->clear();
+        }
+    }
+
+    const std::shared_ptr<near_cache_write::near_cache_type> near_cache_;
+    const boost::shared_ptr<spi::impl::invocation_result> next_;
+    bool cleared_{ false };
 };
 
 inline boost::shared_ptr<spi::impl::invocation_result>

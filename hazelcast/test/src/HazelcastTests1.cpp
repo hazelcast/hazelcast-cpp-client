@@ -2477,6 +2477,50 @@ TEST_F(ClientPNCounterConsistencyLostTest,
 }
 
 TEST_F(ClientPNCounterConsistencyLostTest,
+       every_replica_is_tried_once_with_one_user_thread)
+{
+    // The members do not replicate, so the others are behind the first target
+    HazelcastServerFactory factory(
+      "hazelcast/test/resources/hazelcast-pncounter-consistency-lost-test.xml");
+    std::vector<std::unique_ptr<HazelcastServer>> members;
+    for (int i = 0; i < 3; ++i) {
+        members.push_back(std::make_unique<HazelcastServer>(factory));
+    }
+    client_config config;
+    config.set_cluster_name("consistency-lost-dev");
+    config.set_executor_pool_size(1);
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    auto counter = hz.get_pn_counter(get_test_name()).get();
+    counter->add_and_get(5).get();
+
+    auto target =
+      boost::to_string(get_current_target_replica_address(counter)->get_uuid());
+    for (auto& m : members) {
+        if (m->get_member().uuid == target) {
+            m->terminate();
+        }
+    }
+    // Both calls go to the lost member first: the thread that finds out and
+    // chooses another one is busy
+    auto busy = keep_user_thread_busy(hz);
+    auto add = counter->add_and_get(5);
+    auto get = counter->get();
+    busy.reset();
+
+    if (add.wait_for(boost::chrono::seconds(60)) !=
+          boost::future_status::ready ||
+        get.wait_for(boost::chrono::seconds(60)) !=
+          boost::future_status::ready) {
+        // Its shutdown could wait for the user thread for ever
+        new hazelcast_client(hz);
+        FAIL() << "a call does not end";
+    }
+    ASSERT_THROW(add.get(), exception::consistency_lost);
+    ASSERT_THROW(get.get(), exception::consistency_lost);
+    hz.shutdown().get();
+}
+
+TEST_F(ClientPNCounterConsistencyLostTest,
        driverCanContinueSessionByCallingReset)
 {
     HazelcastServerFactory factory(
@@ -2922,6 +2966,13 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     return ids;
 }
 
+/// For a pool that lives longer than what uses it
+static std::shared_ptr<util::hz_thread_pool>
+unowned(util::hz_thread_pool& pool)
+{
+    return { std::shared_ptr<void>(), &pool };
+}
+
 static impl::auto_batcher::id_batch_supplier
 supply_from(const std::shared_ptr<sequential_batch_supplier>& supplier)
 {
@@ -3109,6 +3160,194 @@ TEST(HzThreadPoolTest, queued_work_can_use_the_pool_while_it_is_destroyed)
               result.wait_for(boost::chrono::seconds(120)));
 }
 
+TEST(HzThreadPoolTest, frequent_work_that_waits_for_other_work_gets_all_threads)
+{
+    constexpr int NUM_THREADS = 4;
+    util::hz_thread_pool pool(NUM_THREADS);
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < 1000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        // shared: the threads may still use them when the round ends
+        auto all_run = std::make_shared<boost::latch>(NUM_THREADS);
+        auto done = std::make_shared<boost::latch>(NUM_THREADS);
+        for (int i = 0; i < NUM_THREADS; ++i) {
+            pool.submit_frequent([all_run, done]() {
+                all_run->count_down_and_wait();
+                done->count_down();
+            });
+        }
+        ASSERT_OPEN_EVENTUALLY(*done);
+    }
+}
+
+TEST(HzThreadPoolTest, frequent_work_that_blocks_holds_up_no_other_work)
+{
+    constexpr int WORK_COUNT = 1000;
+    boost::latch go(1);
+    boost::latch done(WORK_COUNT);
+    util::hz_thread_pool pool(4);
+    for (int i = 0; i < 3; ++i) {
+        pool.submit_frequent([&]() { go.wait(); });
+    }
+
+    for (int i = 0; i < WORK_COUNT; ++i) {
+        pool.submit_frequent([&]() { done.count_down(); });
+    }
+
+    bool finished = done.wait_for(boost::chrono::seconds(120)) ==
+                    boost::cv_status::no_timeout;
+    go.count_down();
+    ASSERT_TRUE(finished);
+}
+
+TEST(HzThreadPoolTest,
+     one_thread_runs_frequent_work_in_the_order_of_its_arrival)
+{
+    std::vector<int> order;
+    util::hz_thread_pool pool(1);
+    for (int i = 0; i < 1000; ++i) {
+        pool.submit_frequent([&order, i]() { order.push_back(i); });
+    }
+    pool.close();
+
+    ASSERT_EQ(1000U, order.size());
+    ASSERT_TRUE(std::is_sorted(order.begin(), order.end()));
+}
+
+TEST(HzThreadPoolTest, delayed_work_runs_beside_a_stream_of_frequent_work)
+{
+    std::atomic<bool> ran{ false };
+    std::atomic<bool> ran_beside{ false };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    boost::latch done(1);
+    util::hz_thread_pool pool(1);
+    // Each run submits the next one, so there is always some
+    std::function<void()> next = [&]() {
+        if (ran || std::chrono::steady_clock::now() > deadline) {
+            ran_beside = ran.load();
+            done.count_down();
+            return;
+        }
+        pool.submit_frequent([&next]() { next(); });
+    };
+    pool.submit_after(std::chrono::milliseconds(1), [&ran]() { ran = true; });
+    pool.submit_frequent([&next]() { next(); });
+
+    ASSERT_OPEN_EVENTUALLY(done);
+    ASSERT_TRUE(ran_beside);
+}
+
+TEST(HzThreadPoolTest, tells_that_all_threads_are_busy_while_work_waits)
+{
+    boost::latch go(1);
+    boost::latch busy(2);
+    util::hz_thread_pool pool(2);
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+    for (int i = 0; i < 2; ++i) {
+        pool.submit_frequent([&]() {
+            busy.count_down();
+            go.wait();
+        });
+    }
+    busy.wait();
+    for (int i = 0; i < 3; ++i) {
+        pool.submit_frequent([]() {});
+    }
+
+    auto state = pool.get_frequent_work_state();
+    EXPECT_EQ(3U, state.waiting);
+    EXPECT_EQ(state.started, pool.get_frequent_work_state().started);
+
+    go.count_down();
+    pool.close();
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+    ASSERT_LT(state.started, pool.get_frequent_work_state().started);
+}
+
+TEST(HzThreadPoolTest, reports_busy_threads_after_a_while_and_not_too_often)
+{
+    using std::chrono::seconds;
+    util::hz_thread_pool::busy_check check(seconds(5), seconds(60));
+    // Any time will do
+    const util::hz_thread_pool::busy_check::clock::time_point start;
+    auto is_due = [&](std::size_t waiting, uint64_t started, int second) {
+        return check.is_due({ waiting, started }, start + seconds(second));
+    };
+
+    EXPECT_FALSE(is_due(1, 7, 0));
+    EXPECT_FALSE(is_due(1, 7, 4));
+    // A thread got to the work, so it starts again
+    EXPECT_FALSE(is_due(1, 8, 6));
+    EXPECT_FALSE(is_due(2, 8, 10));
+    EXPECT_TRUE(is_due(2, 8, 11));
+    EXPECT_FALSE(is_due(2, 8, 12));
+    EXPECT_FALSE(is_due(2, 8, 70));
+    EXPECT_TRUE(is_due(2, 8, 71));
+    // Nothing waits any more, and then again
+    EXPECT_FALSE(is_due(0, 8, 140));
+    EXPECT_FALSE(is_due(1, 8, 141));
+    EXPECT_TRUE(is_due(1, 8, 146));
+}
+
+TEST(HzThreadPoolTest, submit_frequent_on_a_closed_pool_runs_the_work)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+
+    bool ran = false;
+    pool.submit_frequent([&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, submit_frequent_during_close_loses_no_work)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        util::hz_thread_pool pool(2);
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit_frequent([&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        pool.close();
+        submitter.join();
+
+        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
+    }
+}
+
+// Work that is dropped with the pool may use the pool once more
+TEST(HzThreadPoolTest, dropped_frequent_work_can_use_the_pool)
+{
+    constexpr int ROUNDS = 1000;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        util::hz_thread_pool pool(1);
+        auto on_drop = [&pool](int*) { pool.submit_frequent([]() {}); };
+        for (int i = 0; i < 100; ++i) {
+            std::shared_ptr<int> guard(nullptr, on_drop);
+            pool.submit_frequent([guard]() {});
+        }
+    }
+}
+
 // With one ID per batch some callers lose the race for it and must retry. The
 // race is not forced, but 100 rounds make it near certain.
 TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
@@ -3120,8 +3359,10 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
         util::hz_thread_pool pool(1);
         pool.close();
         auto supplier = std::make_shared<sequential_batch_supplier>();
-        impl::auto_batcher batcher(
-          1, std::chrono::milliseconds(600000), pool, supply_from(supplier));
+        impl::auto_batcher batcher(1,
+                                   std::chrono::milliseconds(600000),
+                                   unowned(pool),
+                                   supply_from(supplier));
 
         std::atomic<int> incomplete{ 0 };
         std::mutex ids_mutex;
@@ -3158,8 +3399,10 @@ TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
 {
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(10000), pool, supply_from(supplier));
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(10000),
+                               unowned(pool),
+                               supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     EXPECT_EQ(1, batcher.new_id().get());
@@ -3172,7 +3415,7 @@ TEST(AutoBatcherTest, when_notValid_then_fetchNew)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(100), pool, supply_from(supplier));
+      3, std::chrono::milliseconds(100), unowned(pool), supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -3184,7 +3427,7 @@ TEST(AutoBatcherTest, validityZeroNeverExpires)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, supply_from(supplier));
+      3, std::chrono::milliseconds(0), unowned(pool), supply_from(supplier));
 
     int64_t prev = -1;
     for (int i = 0; i < 50; ++i) {
@@ -3202,8 +3445,10 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     constexpr int IDS_IN_THREAD = 100000;
     util::hz_thread_pool pool(NUM_THREADS);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, supply_from(supplier));
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               unowned(pool),
+                               supply_from(supplier));
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -3230,7 +3475,7 @@ TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(3,
                                std::chrono::milliseconds(600000),
-                               pool,
+                               unowned(pool),
                                [supplier](int32_t s, auto on_batch, auto) {
                                    std::this_thread::sleep_for(
                                      std::chrono::milliseconds(1));
@@ -3265,7 +3510,7 @@ TEST(AutoBatcherTest, waitingCallersAreServedInTheOrderOfTheirCalls)
     util::hz_thread_pool pool(1);
     pending_fetches fetches;
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+      3, std::chrono::milliseconds(0), unowned(pool), fetches.supplier());
 
     auto first = batcher.new_id();
     auto second = batcher.new_id();
@@ -3285,7 +3530,7 @@ TEST(AutoBatcherTest, aFailedFetchReachesEveryWaitingCaller)
     util::hz_thread_pool pool(1);
     pending_fetches fetches;
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+      3, std::chrono::milliseconds(0), unowned(pool), fetches.supplier());
     auto first = batcher.new_id();
     auto second = batcher.new_id();
 
@@ -3308,7 +3553,7 @@ struct batcher_owner : public std::enable_shared_from_this<batcher_owner>
                   impl::auto_batcher::id_batch_supplier supplier)
       : batcher(1,
                 std::chrono::milliseconds(0),
-                pool,
+                unowned(pool),
                 std::move(supplier),
                 [this]() { return shared_from_this(); })
     {
@@ -3370,7 +3615,7 @@ TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
     util::hz_thread_pool pool(1);
     pending_fetches fetches;
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, fetches.supplier());
+      3, std::chrono::milliseconds(0), unowned(pool), fetches.supplier());
     auto runs_on =
       batcher.new_id().then(boost::launch::sync, [](boost::future<int64_t> f) {
           f.get();
@@ -3379,6 +3624,8 @@ TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
 
     fetches.handlers[0].first(impl::id_batch(10, 1, 3));
 
+    // This thread would run the continuation itself in the get
+    runs_on.wait();
     ASSERT_NE(std::this_thread::get_id(), runs_on.get());
 }
 
@@ -3389,7 +3636,7 @@ TEST(AutoBatcherTest, fetch_should_leave_the_only_user_thread_to_the_response)
     boost::promise<impl::id_batch> response;
     impl::auto_batcher batcher(3,
                                std::chrono::milliseconds(600000),
-                               pool,
+                               unowned(pool),
                                supply_from_futures([&response](int32_t) {
                                    return response.get_future();
                                }));
@@ -3418,7 +3665,7 @@ TEST(AutoBatcherTest, waiting_callers_should_share_a_fetch_and_its_failure)
     boost::promise<impl::id_batch> failure;
     impl::auto_batcher batcher(3,
                                std::chrono::milliseconds(600000),
-                               pool,
+                               unowned(pool),
                                supply_from_futures([&](int32_t size) {
                                    return ++calls == 1
                                             ? failure.get_future()
@@ -3451,7 +3698,7 @@ TEST(AutoBatcherTest, new_id_should_fail_after_the_executor_was_closed)
     impl::auto_batcher batcher(
       3,
       std::chrono::milliseconds(600000),
-      pool,
+      unowned(pool),
       supply_from_futures([](int32_t) {
           return boost::make_exceptional_future<impl::id_batch>(
             std::runtime_error("expected"));
@@ -3470,7 +3717,7 @@ TEST(AutoBatcherTest, supplier_that_throws_should_fail_the_id)
     impl::auto_batcher batcher(
       3,
       std::chrono::milliseconds(600000),
-      pool,
+      unowned(pool),
       supply_from_futures(
         [&calls](int32_t size) -> boost::future<impl::id_batch> {
             if (++calls == 1) {
@@ -3491,7 +3738,7 @@ TEST(AutoBatcherTest, batch_without_ids_should_be_fetched_again)
     impl::auto_batcher batcher(
       3,
       std::chrono::milliseconds(600000),
-      pool,
+      unowned(pool),
       supply_from_futures([&calls](int32_t size) {
           return boost::make_ready_future(
             impl::id_batch(5, 1, ++calls < 3 ? 0 : size));
@@ -4958,7 +5205,7 @@ TEST(concurrency_detection_test, is_not_detected_before_any_detection)
 TEST(concurrency_detection_test, is_detected_within_the_window)
 {
     hazelcast::util::concurrency_detection detection(std::chrono::seconds(60));
-    detection.on_detected();
+    detection.on_detected(hazelcast::util::concurrency_detection::now());
     ASSERT_TRUE(detection.is_detected());
 }
 

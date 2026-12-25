@@ -132,13 +132,6 @@ private:
 
     client::spi::ClientContext& client_context_;
 
-    /**
-     * The service of the client, also in a copy of it such as the one of
-     * `auto sql = client.get_sql()`. The queries and their results refer to
-     * this one, since they may live longer than the copy.
-     */
-    sql_service* original_;
-
     bool is_smart_routing_;
 
     struct sql_execute_response_parameters

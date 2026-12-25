@@ -80,7 +80,7 @@ public:
      */
     auto_batcher(int32_t batch_size,
                  std::chrono::milliseconds validity,
-                 util::hz_thread_pool& executor,
+                 std::shared_ptr<util::hz_thread_pool> executor,
                  id_batch_supplier supplier,
                  owner_getter get_owner = nullptr);
 
@@ -140,7 +140,7 @@ private:
 
     const int32_t batch_size_;
     const std::chrono::milliseconds validity_;
-    util::hz_thread_pool& executor_;
+    const std::shared_ptr<util::hz_thread_pool> executor_;
     id_batch_supplier supplier_;
     owner_getter get_owner_;
 

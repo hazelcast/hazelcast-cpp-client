@@ -772,6 +772,42 @@ TEST_F(count_down_call_test, does_not_repeat_what_times_out_while_it_is_sent)
     ASSERT_NO_THROW(next.get());
 }
 
+TEST_F(count_down_call_test, passes_its_invocation_on_to_the_future)
+{
+    // The future finds the user executor of the client through it
+    class owner : public spi::impl::result_owner
+    {
+    public:
+        util::hz_thread_pool& user_executor() const override { return *pool_; }
+
+        std::shared_ptr<util::hz_thread_pool> pool_ =
+          std::make_shared<util::hz_thread_pool>(1);
+    };
+    auto invocation = std::make_shared<owner>();
+    std::shared_ptr<void> close_at_exit(
+      nullptr, [invocation](void*) { invocation->pool_->close(); });
+    boost::promise<std::thread::id> id;
+    invocation->pool_->submit(
+      [&id]() { id.set_value(std::this_thread::get_id()); });
+    auto future = start();
+
+    // What the client does with each of the two responses
+    for (std::size_t i = 0; i < 2; ++i) {
+        ASSERT_EQ(i + 1, sent_.size());
+        auto result = sent_[i].result;
+        result->set_owner(invocation);
+        ASSERT_TRUE(result->set_value(response(3), false));
+    }
+
+    auto ran_on = future.then([](boost::future<void> f) {
+        f.get();
+        return std::this_thread::get_id();
+    });
+    // Nobody is in its get(), so it is left to the user executor
+    ran_on.wait();
+    ASSERT_EQ(id.get_future().get(), ran_on.get());
+}
+
 TEST_F(count_down_call_test, delivers_a_failure_again_for_a_continuation)
 {
     auto next = start().then(boost::launch::sync, [](boost::future<void> f) {

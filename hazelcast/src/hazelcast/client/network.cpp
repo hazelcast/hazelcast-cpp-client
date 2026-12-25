@@ -161,8 +161,11 @@ ClientConnectionManagerImpl::start()
           new boost::asio::executor_work_guard<
             boost::asio::io_context::executor_type>(
             boost::asio::make_work_guard(*ctx))));
-        io_resolvers_.push_back(std::unique_ptr<boost::asio::ip::tcp::resolver>(
-          new boost::asio::ip::tcp::resolver(ctx->get_executor())));
+        if (i < io_thread_count) {
+            io_resolvers_.push_back(
+              std::unique_ptr<boost::asio::ip::tcp::resolver>(
+                new boost::asio::ip::tcp::resolver(ctx->get_executor())));
+        }
         auto raw_ctx = ctx.get();
         io_contexts_.push_back(std::move(ctx));
         io_threads_.emplace_back([raw_ctx, this]() {
@@ -482,8 +485,20 @@ ClientConnectionManagerImpl::fire_connection_removed_event(
 
 void
 ClientConnectionManagerImpl::shutdown_with_external_thread(
-  std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl)
+  logger::level level,
+  const std::string& reason)
 {
+    if (!client_.get_lifecycle_service().is_running()) {
+        // The application shuts the client down
+        return;
+    }
+
+    if (logger_.enabled(level)) {
+        logger_.log(level, reason);
+    }
+
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl =
+      client_.get_hazelcast_client_implementation();
     std::thread([=] {
         std::shared_ptr<client::impl::hazelcast_client_instance_impl>
           clientInstance = client_impl.lock();
@@ -513,8 +528,6 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
         return;
     }
 
-    std::weak_ptr<client::impl::hazelcast_client_instance_impl> c =
-      client_.get_hazelcast_client_implementation();
     boost::asio::post(executor_->get_executor(), [=]() {
         try {
             do_connect_to_cluster();
@@ -532,13 +545,11 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
             }
 
         } catch (std::exception& e) {
-            HZ_LOG(logger_,
-                   warning,
-                   boost::str(boost::format("Could not connect to any cluster, "
-                                            "shutting down the client: %1%") %
-                              e.what()));
-
-            shutdown_with_external_thread(c);
+            shutdown_with_external_thread(
+              logger::level::warning,
+              boost::str(boost::format("Could not connect to any cluster, "
+                                       "shutting down the client: %1%") %
+                         e.what()));
         }
     });
 }
@@ -1030,10 +1041,9 @@ ClientConnectionManagerImpl::trigger_cluster_reconnection()
 {
     if (reconnect_mode_ ==
         config::client_connection_strategy_config::reconnect_mode::OFF) {
-        HZ_LOG(
-          logger_, info, "RECONNECT MODE is off. Shutting down the client.");
         shutdown_with_external_thread(
-          client_.get_hazelcast_client_implementation());
+          logger::level::info,
+          "RECONNECT MODE is off. Shutting down the client.");
         return;
     }
 
@@ -1124,6 +1134,17 @@ ClientConnectionManagerImpl::client_initialized_on_cluster() const
     std::lock_guard<std::recursive_mutex> guard{ client_state_mutex_ };
 
     return client_state_ == client_state::INITIALIZED_ON_CLUSTER;
+}
+
+bool
+ClientConnectionManagerImpl::running_in_this_thread() const
+{
+    return (executor_ && executor_->running_in_this_thread()) ||
+           std::any_of(io_contexts_.begin(),
+                       io_contexts_.end(),
+                       [](const std::unique_ptr<boost::asio::io_context>& io) {
+                           return io->get_executor().running_in_this_thread();
+                       });
 }
 
 void
@@ -1414,15 +1435,12 @@ Connection::write(
   const std::shared_ptr<spi::impl::ClientInvocation>& client_invocation,
   std::shared_ptr<protocol::ClientMessage> message)
 {
-    auto correlation_id = message->get_correlation_id();
-    auto* entry =
-      client_invocation ? client_invocation->acquire_write_entry() : nullptr;
+    auto* entry = client_invocation->acquire_write_entry();
     if (entry) {
         entry->embedded = true;
     } else {
         entry = new internal::socket::OutboundEntry;
     }
-    entry->correlation_id = correlation_id;
     entry->message = std::move(message);
     entry->invocation = client_invocation;
     if (auto* group = write_group::of_this_thread()) {
@@ -1430,9 +1448,8 @@ Connection::write(
         return;
     }
     // The clock is read once for each attempt, when the invocation is created
-    auto now = client_invocation ? util::concurrency_detection::to_nanos(
-                                     client_invocation->recent_time())
-                                 : util::concurrency_detection::now();
+    auto now =
+      util::concurrency_detection::to_nanos(client_invocation->recent_time());
     write(connection,
           entry,
           entry,
@@ -1465,18 +1482,18 @@ thread_local write_group* group_of_this_thread = nullptr;
 } // namespace
 
 write_group::write_group()
-  : outer_(group_of_this_thread)
 {
     group_of_this_thread = this;
 }
 
 write_group::~write_group()
 {
-    group_of_this_thread = outer_;
+    group_of_this_thread = nullptr;
     try {
         write();
     } catch (...) {
-        // Only after another exception, or without memory: the calls time out
+        // Without memory only: the requests that are not written stay under way
+        // until their connections close or the client shuts down
     }
 }
 

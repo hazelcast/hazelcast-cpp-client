@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -22,17 +23,24 @@
 #include <utility>
 #include <vector>
 
+#include <boost/thread/executors/executor.hpp>
 #include <boost/thread/future.hpp>
 
 #include "hazelcast/client/exception/protocol_exceptions.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/util/export.h"
+#include "hazelcast/util/hz_thread_pool.h"
 #include "hazelcast/util/lifetime_guard.h"
 
 namespace hazelcast {
 namespace client {
 namespace spi {
 namespace impl {
+
+// A test can switch it off, to run what the other platforms run
+#if defined(__linux__) && !defined(HZ_RESULT_WITHOUT_FUTEX)
+#define HZ_RESULT_USES_FUTEX
+#endif
 
 #ifdef __linux__
 /// Sleeps as long as the word holds the value (futex wait).
@@ -67,12 +75,71 @@ public:
 };
 
 /**
+ * The executor of the futures which the client gives to the application. Boost
+ * uses it for a continuation without a launch policy, which would get a new
+ * thread otherwise.
+ *
+ * There is one for the process, which knows no client: a future of the client
+ * decides itself where its continuations run, see invocation_state. So nothing
+ * has to be freed with a client.
+ */
+class HAZELCAST_API default_executor final : public boost::executors::executor
+{
+public:
+    /// As long as it lives, this thread runs what it launches with the executor
+    class HAZELCAST_API launch_here
+    {
+    public:
+        launch_here();
+        ~launch_here();
+
+        launch_here(const launch_here&) = delete;
+        launch_here& operator=(const launch_here&) = delete;
+    };
+
+    /// The pointer counts no references
+    static const boost::shared_ptr<boost::executors::executor>& instance();
+
+    /// Whether the executor that Boost made for a continuation refers to this
+    static bool is_behind(boost::executors::executor& of_continuation);
+
+    /// Runs the work on a thread of the pool. If the pool is null or closed, it
+    /// gets a new thread.
+    static void run(util::hz_thread_pool* pool, work&& closure);
+
+    /// On this thread in the scope of a launch_here, else on a new one
+    void submit(work&& closure) override;
+    void close() override {}
+    bool closed() override;
+    bool try_executing_one() override { return false; }
+
+private:
+    default_executor() = default;
+};
+
+/// What a result keeps alive as long as its outcome may be read
+class HAZELCAST_API result_owner
+{
+public:
+    virtual ~result_owner() = default;
+
+    /// @return the user executor of the client, which the owner keeps alive
+    virtual util::hz_thread_pool& user_executor() const = 0;
+
+    /// @return closed before the client destroys what a handler may use, or
+    /// null if there is nothing
+    virtual util::lifetime_guard* client_guard() const { return nullptr; }
+};
+
+/**
  * The receiver of the outcome of one invocation.
  *
  * The thread which reads the response from the socket delivers the outcome.
  * That thread must not run code which may block, such as a continuation of the
- * user. If there is such code to run, both methods return false and do nothing,
- * and the caller repeats the call on a user executor thread with may_block set.
+ * user. If there is such code to run and no thread waits that will do it, both
+ * methods return false, and the caller repeats the call on a user executor
+ * thread with may_block set. A thread that reads the outcome meanwhile may run
+ * the code first; then the repeated call does nothing.
  */
 class invocation_result
 {
@@ -84,7 +151,7 @@ public:
      * which drops the outcome last frees the owner, and that is usually the
      * thread which allocated it.
      */
-    virtual void set_owner(std::shared_ptr<void> owner) = 0;
+    virtual void set_owner(std::shared_ptr<result_owner> owner) = 0;
 
     /**
      * Whether the outcome is to be delivered even if the future is gone. Then
@@ -116,23 +183,102 @@ public:
 
 /**
  * The shared state of a future that the thread which received a response
- * completes: how a thread waits for the outcome, and how it is woken up.
+ * completes: how a thread waits for the outcome, how it is woken up, and who
+ * runs what the outcome needs.
+ *
+ * An outcome can need a thread that may block: for a handler, for a decoder
+ * which changes something of the caller, or for a continuation. There is one
+ * rule for all of them. What is to be run stays in this state, and the first
+ * thread that may block takes it, under the mutex. That is a thread of the user
+ * executor, or one that waits for exactly this outcome, with get() or wait() or
+ * with the get() of a continuation, whether it came before the outcome or
+ * after. So a thread that waits needs no other one, also if all threads of the
+ * user executor wait. The future gets ready after a handler or a decoder which
+ * had to run, and before the continuations.
  */
 template<typename T>
 class invocation_state : public boost::detail::shared_state<T>
 {
 public:
+    invocation_state()
+    {
+        this->policy_ = boost::launch::executor;
+        this->ex_ = default_executor::instance();
+    }
+
     T get(boost::unique_lock<boost::mutex>& lock) override
     {
-        sleep_until_outcome(lock);
+        await_and_decode(lock);
         return boost::detail::shared_state<T>::get(lock);
     }
 
     typename boost::detail::shared_state<T>::shared_future_get_result_type
     get_sh(boost::unique_lock<boost::mutex>& lock) override
     {
-        sleep_until_outcome(lock);
+        await_and_decode(lock);
         return boost::detail::shared_state<T>::get_sh(lock);
+    }
+
+    void wait(boost::unique_lock<boost::mutex>& lock, bool rethrow) override
+    {
+        wait_for_outcome(lock);
+        boost::detail::shared_state<T>::wait(lock, rethrow);
+    }
+
+    /**
+     * Without a launch policy, and with launch::sync until the outcome is
+     * there, a continuation stays in this state until a thread takes it.
+     */
+    void set_continuation_ptr(
+      boost::detail::shared_state_base::continuation_ptr_type continuation,
+      boost::unique_lock<boost::mutex>& lock) override
+    {
+        const bool is_launched_here =
+          continuation->policy_ == boost::launch::none;
+        const bool is_default =
+          continuation->policy_ == boost::launch::executor &&
+          default_executor::is_behind(*continuation->ex_);
+        if (is_default) {
+            // Boost would let a continuation of this one refer to the executor
+            // object of this one, and the next to that of the next, and use
+            // them when they are freed
+            continuation->policy_ = boost::launch::none;
+        }
+        if (this->done && !is_default) {
+            if (is_launched_here) {
+                // With launch::sync or of an unwrap(). The state of an unwrap()
+                // is never ready if the value throws when it is read. The
+                // others decode the value where they run: that may wait for
+                // another request, which then() must not.
+                decode_outcome();
+            }
+            lock.unlock();
+            continuation->launch_continuation();
+            lock.lock();
+            return;
+        }
+        {
+            // The state of an unwrap() is attached to its second future when
+            // another thread may already wait for it. Boost locks the mutex of
+            // a continuation before the one of its parent, so this must not
+            // block. Without the callback the user executor runs it.
+            boost::unique_lock<boost::mutex> own(continuation->mutex,
+                                                 boost::try_to_lock);
+            if (own.owns_lock()) {
+                // Boost calls the wait callback of a state before a thread
+                // waits for it
+                continuation->callback =
+                  reader_of_continuation{ this->weak_from_this(),
+                                          continuation.get() };
+            }
+        }
+        // It keeps this state until it has run
+        this->continuations.push_back(std::move(continuation));
+        if (this->done) {
+            lock.unlock();
+            ask_for_thread();
+            lock.lock();
+        }
     }
 
 protected:
@@ -153,46 +299,154 @@ protected:
     }
 
     /**
-     * Called with the mutex held, right before the outcome is made available.
-     * @return whether wake_sleeping_readers has to be called after the mutex
-     * is released
+     * What the outcome needs before the future gets ready, on a thread that may
+     * block. Called once at most and without the mutex. Must not throw.
      */
-    bool publish_to_sleeping_reader()
+    virtual void run_outcome() {}
+
+    /**
+     * Called with the mutex held and the outcome there, before a continuation
+     * runs: decodes the value, so that the continuation sees a failure of that
+     * as the exception of its future. Must not throw.
+     */
+    virtual void decode_outcome() {}
+
+    /**
+     * To be called only when the outcome is there: the owner of a result can
+     * come with it, on another thread.
+     * @return the user executor of the client, valid as long as this state, or
+     * null if it is not known
+     */
+    virtual util::hz_thread_pool* user_executor() const { return nullptr; }
+
+    /**
+     * As user_executor.
+     * @return closed before the client destroys what run_outcome uses, or null
+     * if there is nothing. The threads of the user executor end before that, a
+     * thread of the application need not.
+     */
+    virtual util::lifetime_guard* client_guard() const { return nullptr; }
+
+    /// Whether deliver was not called yet. Called with the mutex held.
+    bool is_undelivered() const { return work_ == work::none && !this->done; }
+
+    /**
+     * Makes the outcome available, or leaves it to a thread that may block.
+     * @param lock holds the mutex; released when the function returns
+     * @param needs_run whether run_outcome has to run even if there is no
+     * continuation; looked at in the first call only
+     * @return @see invocation_result
+     */
+    bool deliver(boost::unique_lock<boost::mutex>& lock,
+                 bool may_block,
+                 bool needs_run = false)
     {
-        return wait_word_.exchange(2, std::memory_order_release) == 1;
+        if (is_undelivered()) {
+            needs_run_ = needs_run;
+        } else if (this->done || work_ != work::offered) {
+            // Another thread was first
+            return true;
+        }
+        if (!needs_run_ && !has_code_to_run()) {
+            publish(lock, false);
+            return true;
+        }
+        if (!may_block) {
+            return offer(lock);
+        }
+        run_and_publish(lock, true);
+        return true;
     }
 
-    /// Whether a thread sleeps in the get. Called with the mutex held.
-    bool reader_sleeps() const
+    /// No outcome will come: the future gets a broken promise, unless a thread
+    /// already has the outcome
+    void break_promise()
     {
-        return wait_word_.load(std::memory_order_relaxed) == 1;
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        if (this->done || work_ == work::promised || work_ == work::taken) {
+            return;
+        }
+        work_ = work::taken;
+        this->exception = boost::copy_exception(boost::broken_promise());
+        publish(lock, false);
     }
 
-    void wake_sleeping_readers()
+private:
+    /// The code that the outcome needs a thread for
+    enum class work : char
     {
-#ifdef __linux__
-        wake_sleepers(wait_word_);
-#endif
+        /// None that is known
+        none,
+        /// Any thread may take it. The user executor is asked for one.
+        offered,
+        /// A thread that sleeps in wait_for_outcome will take it. The user
+        /// executor is not asked, and the guard of the client is entered.
+        promised,
+        /// A thread runs it
+        taken
+    };
+
+    /// The wait callback of a continuation
+    struct reader_of_continuation
+    {
+        void operator()() const
+        {
+            // Boost marks the state as read before the get of a boost::future
+            // waits. A wait which may end before the continuation has run,
+            // such as wait_for, does not do that.
+            if (continuation->is_valid_) {
+                return;
+            }
+            if (auto parent = state.lock()) {
+                static_cast<invocation_state*>(parent.get())
+                  ->run_for_reader(continuation);
+            }
+        }
+
+        boost::weak_ptr<boost::detail::shared_state_base> state;
+        /// It owns this callback
+        boost::detail::shared_state_base* continuation;
+    };
+
+    void await_and_decode(boost::unique_lock<boost::mutex>& lock)
+    {
+        if (!was_awaited_) {
+            call_pattern::awaited();
+        }
+        wait_for_outcome(lock);
+        decode_outcome();
     }
 
     /**
-     * Sleeps until the outcome is there, on a futex word rather than on the
-     * condition variable of the state. A thread which returns from a wait on a
-     * condition variable holds a mutex that the kernel marked as contended, so
-     * its next unlock is a system call that wakes nobody. Here the reader
-     * makes one system call, and none if the outcome is already there.
+     * Sleeps until the outcome is available, or until it needs a thread: then
+     * this one is it.
      *
-     * A boost thread which can be interrupted, and a state with a wait
-     * callback, keep to the condition variable.
+     * On Linux it sleeps on a futex word rather than on the condition variable
+     * of the state. A thread which returns from a wait on a condition variable
+     * holds a mutex that the kernel marked as contended, so its next unlock is
+     * a system call that wakes nobody. Here the reader makes one system call,
+     * and none if the outcome is already there.
      */
-    void sleep_until_outcome(boost::unique_lock<boost::mutex>& lock)
+    void wait_for_outcome(boost::unique_lock<boost::mutex>& lock)
     {
-        call_pattern::awaited();
-#ifdef __linux__
-        if (this->done || this->is_deferred_ || this->callback ||
-            boost::this_thread::interruption_enabled()) {
-            return;
+        while (!this->done) {
+            if (take_outcome()) {
+                run_and_publish(lock, false);
+                lock.lock();
+            } else if (boost::this_thread::interruption_enabled()) {
+                // Can throw, so nothing may be promised to this thread
+                this->waiters.wait(lock);
+            } else {
+                ++sleepers_;
+                sleep(lock);
+                --sleepers_;
+            }
         }
+    }
+
+    void sleep(boost::unique_lock<boost::mutex>& lock)
+    {
+#ifdef HZ_RESULT_USES_FUTEX
         wait_word_.store(1, std::memory_order_relaxed);
         lock.unlock();
         while (wait_word_.load(std::memory_order_acquire) == 1) {
@@ -200,44 +454,233 @@ protected:
         }
         lock.lock();
 #else
-        (void)lock;
+        this->waiters.wait(lock);
 #endif
     }
 
-    /// @param lock holds the mutex; released when the function returns
-    bool finish(boost::unique_lock<boost::mutex>& lock, bool may_block)
+    /**
+     * Called with the mutex held, right before the sleepers have something to
+     * look at.
+     * @return whether a thread sleeps on the word, for wake
+     */
+    bool change_word()
     {
-        if (this->continuations.empty() && this->external_waiters.empty()) {
-            // Notify without the lock. Otherwise the thread which wakes up
-            // blocks again right away, on the lock.
-            bool reader_sleeps = publish_to_sleeping_reader();
-            this->done = true;
-            lock.unlock();
-            this->waiters.notify_all();
-            if (reader_sleeps) {
-                wake_sleeping_readers();
-            }
-            return true;
+        return wait_word_.exchange(2, std::memory_order_release) == 1;
+    }
+
+    /// Notifies without the lock. Otherwise the thread which wakes up blocks
+    /// again right away, on the lock.
+    void wake(bool word_sleeps)
+    {
+        this->waiters.notify_all();
+#ifdef HZ_RESULT_USES_FUTEX
+        if (word_sleeps) {
+            wake_sleepers(wait_word_);
         }
-        if (!may_block && !this->continuations.empty()) {
-            // If the repeated call never comes, abandon has to report a broken
-            // promise.
-            this->is_constructed = false;
-            return false;
-        }
-        bool reader_sleeps = publish_to_sleeping_reader();
-        this->mark_finished_internal(lock);
+#else
+        (void)word_sleeps;
+#endif
+    }
+
+    /**
+     * Called with the mutex held.
+     * @return whether code of the application would run on the thread that
+     * publishes the outcome. With launch::async it runs on a new thread, which
+     * must not wait for one of the user executor, and with launch::deferred on
+     * the one that reads the continuation. An executor of the application can
+     * block or run the code in its submit().
+     */
+    bool has_code_to_run() const
+    {
+        return !std::all_of(
+          this->continuations.begin(),
+          this->continuations.end(),
+          [](const boost::detail::shared_state_base::continuation_ptr_type&
+               each) {
+              return each->policy_ == boost::launch::async ||
+                     each->policy_ == boost::launch::deferred;
+          });
+    }
+
+    /// @param lock holds the mutex; released when the function returns
+    /// @return whether a thread that sleeps will do the work
+    bool offer(boost::unique_lock<boost::mutex>& lock)
+    {
+        // The client can be destroyed before the sleeper has woken up, but not
+        // before this function returns. So the guard is entered for it here.
+        auto* guard = client_guard();
+        const bool promised =
+          sleepers_ > 0 && (guard == nullptr || guard->enter());
+        work_ = promised ? work::promised : work::offered;
+        const bool word_sleeps = change_word();
         lock.unlock();
-        if (reader_sleeps) {
-            wake_sleeping_readers();
+        wake(word_sleeps);
+        return promised;
+    }
+
+    /// Called with the mutex held, by a thread which may block
+    /// @return whether this thread has to call run_and_publish
+    bool take_outcome()
+    {
+        if (work_ == work::offered) {
+            auto* guard = client_guard();
+            // If it is closed, the user executor has the work already
+            if (guard != nullptr && !guard->enter()) {
+                return false;
+            }
+        } else if (work_ != work::promised) {
+            return false;
         }
         return true;
     }
 
-private:
-    /// 0: no reader sleeps on this word, 1: at least one does, 2: the outcome
-    /// is there. Changed only with the mutex held.
+    /**
+     * @param lock holds the mutex; released when the function returns
+     * @param is_pool whether this is a thread of the user executor, which can
+     * run a continuation. Otherwise this thread waits for the outcome, not for
+     * the continuations, and take_outcome entered the guard.
+     */
+    void run_and_publish(boost::unique_lock<boost::mutex>& lock, bool is_pool)
+    {
+        work_ = work::taken;
+        lock.unlock();
+        run_outcome();
+        if (!is_pool) {
+            if (auto* guard = client_guard()) {
+                guard->leave();
+            }
+        }
+        lock.lock();
+        publish(lock, is_pool);
+    }
+
+    /**
+     * Makes the outcome available and launches the continuations.
+     * @param lock holds the mutex; released when the function returns
+     * @param may_run whether this thread runs a continuation if there is only
+     * one
+     */
+    void publish(boost::unique_lock<boost::mutex>& lock, bool may_run)
+    {
+        this->is_constructed = true;
+        const bool word_sleeps = change_word();
+        this->done = true;
+        if (this->continuations.empty() && this->external_waiters.empty()) {
+            lock.unlock();
+            wake(word_sleeps);
+            return;
+        }
+        for (auto* each : this->external_waiters) {
+            each->notify_all();
+        }
+        // The rest stay in this state until a thread takes them
+        const auto with_policy = std::stable_partition(
+          this->continuations.begin(),
+          this->continuations.end(),
+          [](const boost::detail::shared_state_base::continuation_ptr_type&
+               each) { return each->policy_ == boost::launch::none; });
+        const std::vector<
+          boost::detail::shared_state_base::continuation_ptr_type>
+          launched(with_policy, this->continuations.end());
+        this->continuations.erase(with_policy, this->continuations.end());
+        auto waiting = this->continuations.size();
+        // A continuation may be what keeps this state
+        const auto self = this->shared_from_this();
+        lock.unlock();
+        wake(word_sleeps);
+        for (const auto& each : launched) {
+            each->launch_continuation();
+        }
+        if (may_run && waiting == 1 && launched.empty()) {
+            run_waiting_continuation();
+            return;
+        }
+        for (; waiting > 0; --waiting) {
+            ask_for_thread();
+        }
+    }
+
+    /// Asks the user executor for a thread which runs a continuation that waits
+    /// in this state
+    void ask_for_thread()
+    {
+        auto self = this->shared_from_this();
+        default_executor::run(user_executor(), boost::executors::work([self]() {
+                                  static_cast<invocation_state*>(self.get())
+                                    ->run_waiting_continuation();
+                              }));
+    }
+
+    void run_waiting_continuation()
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        if (this->continuations.empty()) {
+            // The one who waits for the continuation was first
+            return;
+        }
+        auto taken = std::move(this->continuations.front());
+        this->continuations.erase(this->continuations.begin());
+        run(*taken, lock);
+    }
+
+    /// Runs the continuation on this thread, whose code waits for exactly that.
+    /// Does nothing if another thread is about to run it.
+    void run_for_reader(boost::detail::shared_state_base* continuation)
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        auto place = std::find_if(
+          this->continuations.begin(),
+          this->continuations.end(),
+          [continuation](
+            const boost::detail::shared_state_base::continuation_ptr_type&
+              each) { return each.get() == continuation; });
+        if (place == this->continuations.end()) {
+            return;
+        }
+        auto taken = std::move(*place);
+        this->continuations.erase(place);
+        if (!was_awaited_) {
+            // The continuation reads the value on this thread, which is the
+            // same call and not another one
+            was_awaited_ = true;
+            call_pattern::awaited();
+        }
+        try {
+            wait_for_outcome(lock);
+        } catch (...) {
+            // The thread was interrupted
+            if (!this->done) {
+                this->continuations.push_back(std::move(taken));
+                throw;
+            }
+            run(*taken, lock);
+            throw;
+        }
+        run(*taken, lock);
+    }
+
+    /// @param lock holds the mutex; released when the function returns
+    void run(boost::detail::shared_state_base& continuation,
+             boost::unique_lock<boost::mutex>& lock)
+    {
+        decode_outcome();
+        lock.unlock();
+        default_executor::launch_here here;
+        continuation.launch_continuation();
+    }
+
+    // The mutex guards all of these
+
+    /// 0: no reader sleeps on this word, 1: at least one does, 2: there is
+    /// something to look at. Not used without a futex.
     std::atomic<std::int32_t> wait_word_{ 0 };
+    /// The threads that sleep and do nothing else when they wake up
+    int sleepers_{ 0 };
+    work work_{ work::none };
+    bool needs_run_{ false };
+    /// Whether the thread which runs the continuation counted the call as
+    /// awaited
+    bool was_awaited_{ false };
 };
 
 /**
@@ -267,12 +710,9 @@ struct is_arrival_observer<Decoder, typename Decoder::observes_arrival>
 /**
  * Whether a decoder changes something of the caller besides the value it makes,
  * such as a container which the call fills. The change is there as soon as the
- * future is ready, also for a caller which only waits for the future: unless a
- * thread sleeps in the get of a boost::future, and so decodes right away, a
- * user executor thread decodes the response before the future gets ready. A
- * sleeper in the get of a boost::shared_future does not count: another thread
- * may wait for the same future without reading it. The change is made even if
- * nobody keeps the future. Such a decoder defines: using changes_caller = void;
+ * future is ready, also for a caller which only waits for the future, and it is
+ * made even if nobody keeps the future: see run_outcome of invocation_state.
+ * Such a decoder defines: using changes_caller = void;
  */
 template<typename Decoder, typename = void>
 struct is_caller_changer : std::false_type
@@ -304,7 +744,10 @@ struct caller_changer
  * received the response neither decodes nor allocates the value. No
  * intermediate future is needed, and a thread waiting on the future is woken up
  * directly by the thread which received the response. If a continuation is
- * attached, the value is decoded before the continuation runs.
+ * attached before the response arrives, the value is decoded before the
+ * continuation is launched. If the response is there already, that is so for a
+ * continuation with launch::sync or without a policy; the others decode the
+ * value when they read it.
  *
  * The result is the shared state of the future, so a call allocates one object
  * for both. The future owns it; the invocation refers to it weakly, and the
@@ -335,7 +778,7 @@ public:
         }
     }
 
-    void set_owner(std::shared_ptr<void> owner) override
+    void set_owner(std::shared_ptr<result_owner> owner) override
     {
         owner_ = std::move(owner);
     }
@@ -349,102 +792,61 @@ public:
     bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
                    bool may_block) override
     {
-        try {
-            notify_arrived(*response, is_observer());
-        } catch (...) {
-            this->exception = boost::current_exception();
-        }
+        auto refusal = notify_arrived(*response, is_observer());
         boost::unique_lock<boost::mutex> lock(this->mutex);
-        if (is_observer::value && this->exception) {
-            // The decoder refused the response when it arrived
-            this->is_constructed = true;
-            return this->finish(lock, may_block);
+        if (!this->is_undelivered()) {
+            return this->deliver(lock, may_block);
         }
-        if (this->continuations.empty() &&
-            (!is_caller_changer<Decoder>::value ||
-             (has_only_reader_ && this->reader_sleeps()))) {
-            // Without a continuation the value is decoded when it is read
-            response_ = response;
-            this->is_constructed = true;
-            return this->finish(lock, may_block);
+        if (refusal) {
+            this->exception = std::move(refusal);
+            return this->deliver(lock, may_block);
         }
-        // A continuation was attached, possibly after the first call, or the
-        // decoder has to run first: the value is decoded here, which only a
-        // call that may block does.
-        response_ = nullptr;
-        this->is_constructed = false;
-        lock.unlock();
-        if (!may_block) {
-            return false;
-        }
-        try {
-            response->wrap_for_read();
-            set_decoded(*response, std::is_void<T>());
-        } catch (...) {
-            return finish_with(boost::current_exception(), may_block);
-        }
-        lock.lock();
-        return this->finish(lock, may_block);
+        // Without a continuation the value is decoded when it is read
+        response_ = response;
+        return this->deliver(
+          lock, may_block, is_caller_changer<Decoder>::value);
     }
 
     bool set_exception(const boost::exception_ptr& exception,
                        bool may_block) override
     {
-        return finish_with(notify_failed(exception, is_observer()), may_block);
-    }
-
-    void abandon() override
-    {
+        auto failure = notify_failed(exception, is_observer());
         boost::unique_lock<boost::mutex> lock(this->mutex);
-        if (this->done || this->is_constructed) {
-            return;
+        if (this->is_undelivered()) {
+            this->exception = std::move(failure);
         }
-        bool reader_sleeps = this->publish_to_sleeping_reader();
-        this->mark_exceptional_finish_internal(
-          boost::copy_exception(boost::broken_promise()), lock);
-        lock.unlock();
-        if (reader_sleeps) {
-            this->wake_sleeping_readers();
-        }
+        return this->deliver(lock, may_block);
     }
 
-    T get(boost::unique_lock<boost::mutex>& lock) override
-    {
-        has_only_reader_ = true;
-        decode(lock);
-        return boost::detail::shared_state<T>::get(lock);
-    }
-
-    typename boost::detail::shared_state<T>::shared_future_get_result_type
-    get_sh(boost::unique_lock<boost::mutex>& lock) override
-    {
-        decode(lock);
-        return boost::detail::shared_state<T>::get_sh(lock);
-    }
+    void abandon() override { this->break_promise(); }
 
 private:
     using is_observer = is_arrival_observer<Decoder>;
 
-    bool finish_with(const boost::exception_ptr& exception, bool may_block)
+    static boost::exception_ptr notify_arrived(protocol::ClientMessage&,
+                                               std::false_type)
     {
-        this->set_exception_deferred(exception);
-        boost::unique_lock<boost::mutex> lock(this->mutex);
-        return this->finish(lock, may_block);
+        return boost::exception_ptr();
     }
 
-    void notify_arrived(protocol::ClientMessage&, std::false_type) {}
-
-    void notify_arrived(protocol::ClientMessage& response, std::true_type)
+    /// @return what the decoder threw, if it refused the response
+    boost::exception_ptr notify_arrived(protocol::ClientMessage& response,
+                                        std::true_type)
     {
         // The call which delivers the outcome may be repeated
         if (!notified_) {
             notified_ = true;
-            response.wrap_for_read();
-            decoder_.arrived(response);
+            try {
+                response.wrap_for_read();
+                decoder_.arrived(response);
+            } catch (...) {
+                return boost::current_exception();
+            }
         }
+        return boost::exception_ptr();
     }
 
-    static const boost::exception_ptr& notify_failed(
+    static boost::exception_ptr notify_failed(
       const boost::exception_ptr& exception,
       std::false_type)
     {
@@ -455,7 +857,7 @@ private:
                                        std::true_type)
     {
         if (notified_) {
-            return this->exception;
+            return exception;
         }
         notified_ = true;
         return decoder_.failed(exception);
@@ -495,61 +897,46 @@ private:
         }
     }
 
+    /// No other thread reads the value before it is there
+    void run_outcome() override { decode_outcome(); }
+
     /// Decodes the response once, on the first thread which reads the value
-    void decode(boost::unique_lock<boost::mutex>& lock)
+    void decode_outcome() override
     {
-        this->sleep_until_outcome(lock);
-        if (!this->done) {
-            // An exception is thrown by the get of the state, which follows
-            this->wait_internal(lock, false);
-        }
         if (!response_) {
             return;
         }
         auto message = std::move(response_);
         response_.reset();
+        if (guard_ && !guard_->enter()) {
+            this->exception =
+              boost::copy_exception(exception::hazelcast_client_not_active(
+                "decoded_invocation_result::decode",
+                "The client was destroyed before the value was read"));
+            return;
+        }
         try {
-            if (guard_ && !guard_->enter()) {
-                BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
-                  "decoded_invocation_result::decode",
-                  "The client was destroyed before the value was read"));
-            }
-            try {
-                message->wrap_for_read();
-                store(*message, std::is_void<T>());
-            } catch (...) {
-                leave_guard();
-                throw;
-            }
-            leave_guard();
+            message->wrap_for_read();
+            store(*message, std::is_void<T>());
         } catch (...) {
             this->exception = boost::current_exception();
-            throw;
         }
+        leave_guard();
     }
 
-    void set_decoded(protocol::ClientMessage& response, std::false_type)
+    util::hz_thread_pool* user_executor() const override
     {
-        this->emplace_deferred(decoder_(response));
-    }
-
-    void set_decoded(protocol::ClientMessage& response, std::true_type)
-    {
-        decoder_(response);
-        this->set_value_deferred();
+        return owner_ ? &owner_->user_executor() : nullptr;
     }
 
     /// The invocation, which lives as long as the outcome may be read
-    std::shared_ptr<void> owner_;
+    std::shared_ptr<result_owner> owner_;
     Decoder decoder_;
     std::shared_ptr<util::lifetime_guard> guard_;
     /// The response to decode when the value is read
     std::shared_ptr<protocol::ClientMessage> response_;
     /// Whether an arrival observer was told about the outcome
     bool notified_{ false };
-    /// Whether the thread which reads the value has the only future of it.
-    /// Guarded by the mutex of the state.
-    bool has_only_reader_{ false };
 };
 
 template<typename T, typename Decoder>
@@ -559,6 +946,23 @@ make_decoded_result(Decoder decoder,
 {
     return boost::make_shared<decoded_invocation_result<T, Decoder>>(
       std::move(decoder), std::move(guard));
+}
+
+/// For a caller which reads the response itself
+struct whole_response
+{
+    protocol::ClientMessage operator()(protocol::ClientMessage& response) const
+    {
+        return response;
+    }
+};
+
+inline boost::shared_ptr<
+  decoded_invocation_result<protocol::ClientMessage, whole_response>>
+make_message_result()
+{
+    return make_decoded_result<protocol::ClientMessage>(whole_response(),
+                                                        nullptr);
 }
 
 /// @return the future of the result; to be called once
@@ -592,8 +996,9 @@ future_of(boost::shared_ptr<decoded_invocation_result<T, Decoder>>&& result)
  *
  * The response handler runs on the thread which received the response, so it
  * must not block. The exception handler may block, for instance to repeat the
- * operation: it runs on a user executor thread. What a handler returns is the
- * value of the future, and what it throws is its exception.
+ * operation: it runs on the thread which waits for the future or on a user
+ * executor thread, see invocation_state. What a handler returns is the value of
+ * the future, and what it throws is its exception.
  */
 template<typename T, typename OnResponse, typename OnException>
 class handled_invocation_result final
@@ -607,7 +1012,7 @@ public:
     {
     }
 
-    void set_owner(std::shared_ptr<void> owner) override
+    void set_owner(std::shared_ptr<result_owner> owner) override
     {
         owner_ = std::move(owner);
     }
@@ -617,23 +1022,24 @@ public:
     bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
                    bool may_block) override
     {
-        if (!handled_) {
+        if (!is_known_) {
+            is_known_ = true;
             response->wrap_for_read();
             handle(on_response_, *response);
         }
-        return finish_handled(may_block);
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->deliver(lock, may_block);
     }
 
     bool set_exception(const boost::exception_ptr& exception,
                        bool may_block) override
     {
-        if (!handled_) {
-            if (!may_block) {
-                return false;
-            }
-            handle(on_exception_, exception);
+        if (!is_known_) {
+            is_known_ = true;
+            failure_ = exception;
         }
-        return finish_handled(may_block);
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->deliver(lock, may_block, true);
     }
 
     void abandon() override
@@ -645,7 +1051,6 @@ private:
     template<typename Handler, typename Outcome>
     void handle(Handler& handler, Outcome& outcome)
     {
-        handled_ = true;
         try {
             store(handler, outcome, std::is_void<T>());
         } catch (...) {
@@ -666,19 +1071,34 @@ private:
         this->set_value_deferred();
     }
 
-    bool finish_handled(bool may_block)
+    void run_outcome() override
     {
-        boost::unique_lock<boost::mutex> lock(this->mutex);
-        return this->finish(lock, may_block);
+        if (failure_) {
+            const auto failure = std::move(failure_);
+            failure_ = boost::exception_ptr();
+            handle(on_exception_, failure);
+        }
+    }
+
+    util::hz_thread_pool* user_executor() const override
+    {
+        return owner_ ? &owner_->user_executor() : nullptr;
+    }
+
+    util::lifetime_guard* client_guard() const override
+    {
+        return owner_ ? owner_->client_guard() : nullptr;
     }
 
     OnResponse on_response_;
     OnException on_exception_;
     /// The invocation, once the outcome is there
-    std::shared_ptr<void> owner_;
-    /// Whether a handler ran. The invocation delivers from one thread at a
-    /// time.
-    bool handled_{ false };
+    std::shared_ptr<result_owner> owner_;
+    /// The exception that the handler has to handle
+    boost::exception_ptr failure_;
+    /// Whether the outcome is there. The invocation delivers from one thread at
+    /// a time.
+    bool is_known_{ false };
 };
 
 template<typename T, typename OnResponse, typename OnException>
@@ -702,27 +1122,56 @@ future_of(const boost::shared_ptr<
 }
 
 /**
- * The state of a future whose value one response brings to several callers.
- * Like invocation_result: both methods return false and do nothing if there is
- * a continuation that a thread which must not block may not run; the call is
- * then repeated on a user executor thread with may_block set.
+ * The state of a future whose outcome does not come from an invocation of its
+ * own. Like invocation_result: the methods with may_block return false and do
+ * nothing if there is a continuation that a thread which must not block may not
+ * run; the call is then repeated on a user executor thread with may_block set.
  */
 template<typename T>
 class direct_state final : public invocation_state<T>
 {
 public:
-    bool set_value(const T& value, bool may_block)
+    /// @param user_executor null if it is not known: each continuation without
+    /// a launch policy then gets a new thread
+    explicit direct_state(
+      std::shared_ptr<util::hz_thread_pool> user_executor = nullptr)
+      : user_executor_(std::move(user_executor))
     {
-        this->emplace_deferred(value);
+    }
+
+    template<typename Value>
+    bool set_value(const Value& value, bool may_block)
+    {
         boost::unique_lock<boost::mutex> lock(this->mutex);
-        return this->finish(lock, may_block);
+        if (this->is_undelivered()) {
+            this->result.emplace(value);
+        }
+        return this->deliver(lock, may_block);
     }
 
     bool set_exception(const boost::exception_ptr& exception, bool may_block)
     {
-        this->set_exception_deferred(exception);
         boost::unique_lock<boost::mutex> lock(this->mutex);
-        return this->finish(lock, may_block);
+        if (this->is_undelivered()) {
+            this->exception = exception;
+        }
+        return this->deliver(lock, may_block);
+    }
+
+    /// Takes the outcome of a ready future; finish_deferred makes it available
+    void take_deferred(boost::future<T>& from)
+    {
+        try {
+            take(from, std::is_void<T>());
+        } catch (...) {
+            this->set_exception_deferred(boost::current_exception());
+        }
+    }
+
+    bool finish_deferred(bool may_block)
+    {
+        boost::unique_lock<boost::mutex> lock(this->mutex);
+        return this->deliver(lock, may_block);
     }
 
     /**
@@ -736,13 +1185,61 @@ public:
                this->continuations.empty() && this->external_waiters.empty();
     }
 
-    /// For a state which no future refers to yet: takes no lock
-    void make_ready(T&& value)
+    /// Counts no reference if it is the same as before
+    template<typename Owner>
+    void set_user_executor(const std::shared_ptr<Owner>& owner,
+                           util::hz_thread_pool* user_executor)
     {
-        this->result.emplace(std::move(value));
+        // This state keeps the owner, so another one has another address
+        if (user_executor_.get() != user_executor) {
+            user_executor_ = { owner, user_executor };
+        }
+    }
+
+    /// For a state which no future refers to yet: takes no lock. Without an
+    /// argument for void.
+    template<typename... Value>
+    void make_ready(Value&&... value)
+    {
+        emplace(std::forward<Value>(value)...);
         this->is_constructed = true;
         this->done = true;
     }
+
+    /// As make_ready
+    void make_exceptional(boost::exception_ptr exception)
+    {
+        this->exception = std::move(exception);
+        this->is_constructed = true;
+        this->done = true;
+    }
+
+private:
+    void take(boost::future<T>& from, std::false_type)
+    {
+        this->emplace_deferred(from.get());
+    }
+
+    void take(boost::future<T>& from, std::true_type)
+    {
+        from.get();
+        this->set_value_deferred();
+    }
+
+    void emplace() {}
+
+    template<typename Value>
+    void emplace(Value&& value)
+    {
+        this->result.emplace(std::forward<Value>(value));
+    }
+
+    util::hz_thread_pool* user_executor() const override
+    {
+        return user_executor_.get();
+    }
+
+    std::shared_ptr<util::hz_thread_pool> user_executor_;
 };
 
 /// @return the future of the state; to be called once
@@ -764,14 +1261,62 @@ future_of(boost::shared_ptr<direct_state<T>>&& state)
     return future;
 }
 
-/// boost::make_ready_future without a promise and the locks of it
+/**
+ * boost::make_ready_future without a promise and the locks of it, for a future
+ * that the application gets.
+ * @param user_executor @see direct_state
+ */
 template<typename T>
 boost::future<T>
-ready_future(T value)
+ready_future(
+  T value,
+  const std::shared_ptr<util::hz_thread_pool>& user_executor = nullptr)
 {
-    auto state = boost::make_shared<direct_state<T>>();
+    auto state = boost::make_shared<direct_state<T>>(user_executor);
     state->make_ready(std::move(value));
     return future_of(std::move(state));
+}
+
+inline boost::future<void>
+ready_void_future(const std::shared_ptr<util::hz_thread_pool>& user_executor)
+{
+    auto state = boost::make_shared<direct_state<void>>(user_executor);
+    state->make_ready();
+    return future_of(std::move(state));
+}
+
+template<typename T>
+boost::future<T>
+exceptional_future(boost::exception_ptr exception,
+                   const std::shared_ptr<util::hz_thread_pool>& user_executor)
+{
+    auto state = boost::make_shared<direct_state<T>>(user_executor);
+    state->make_exceptional(std::move(exception));
+    return future_of(std::move(state));
+}
+
+/**
+ * For a future that Boost made and the application gets: a continuation
+ * without a launch policy runs on the user executor, as for the other futures
+ * of the client.
+ */
+template<typename T>
+boost::future<T>
+on_user_executor(boost::future<T> from,
+                 const std::shared_ptr<util::hz_thread_pool>& user_executor)
+{
+    auto state = boost::make_shared<direct_state<T>>(user_executor);
+    auto future = future_of(state);
+    from.then(boost::launch::sync,
+              [state, user_executor](boost::future<T> outcome) {
+                  state->take_deferred(outcome);
+                  // This may be the only thread for something else
+                  if (!state->finish_deferred(false)) {
+                      user_executor->submit_frequent(
+                        [state]() { state->finish_deferred(true); });
+                  }
+              });
+    return future;
 }
 
 /**
@@ -782,16 +1327,25 @@ template<typename T>
 class spare_state
 {
 public:
-    static boost::shared_ptr<direct_state<T>> take()
+    template<typename Owner>
+    static boost::shared_ptr<direct_state<T>> take(
+      const std::shared_ptr<Owner>& owner,
+      util::hz_thread_pool* user_executor)
     {
+        auto make_state = [&] {
+            return boost::make_shared<direct_state<T>>(
+              std::shared_ptr<util::hz_thread_pool>(owner, user_executor));
+        };
         if (is_destroyed()) {
-            return boost::make_shared<direct_state<T>>();
+            return make_state();
         }
         static thread_local spare_state spare;
         // With a count of one no future has it, on any thread
         if (!spare.state_ || spare.state_.use_count() != 1 ||
             !spare.state_->can_be_used_again()) {
-            spare.state_ = boost::make_shared<direct_state<T>>();
+            spare.state_ = make_state();
+        } else {
+            spare.state_->set_user_executor(owner, user_executor);
         }
         return spare.state_;
     }
@@ -816,12 +1370,16 @@ private:
  * thread got here, unless that is still in use. A value which nobody took out
  * of its future is freed later than the future: by the next call or when the
  * thread ends. So this is for small values without a destructor of the user.
+ * The thread also keeps the user executor of the last client it was called for.
+ * @param owner keeps the executor alive
  */
-template<typename T>
+template<typename T, typename Owner>
 boost::future<T>
-ready_future_of_thread(T value)
+ready_future_of_thread(T value,
+                       const std::shared_ptr<Owner>& owner,
+                       util::hz_thread_pool* user_executor)
 {
-    auto state = spare_state<T>::take();
+    auto state = spare_state<T>::take(owner, user_executor);
     state->make_ready(std::move(value));
     return future_of(std::move(state));
 }
@@ -887,7 +1445,7 @@ private:
     class part final : public invocation_result
     {
     public:
-        void set_owner(std::shared_ptr<void> owner) override
+        void set_owner(std::shared_ptr<result_owner> owner) override
         {
             owner_ = std::move(owner);
         }
@@ -920,7 +1478,7 @@ private:
 
         response_collector* collector_{ nullptr };
         /// The invocation, which lives as long as the outcome may be read
-        std::shared_ptr<void> owner_;
+        std::shared_ptr<result_owner> owner_;
         std::shared_ptr<protocol::ClientMessage> response_;
         boost::exception_ptr exception_;
         /// Whether the outcome is in. An invocation delivers from one thread
@@ -935,7 +1493,8 @@ private:
      */
     bool outcome_arrived(part& arrived, bool may_block)
     {
-        if (!arrived.counted_) {
+        const bool is_repeated = arrived.counted_;
+        if (!is_repeated) {
             arrived.counted_ = true;
             if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
                 return true;
@@ -946,6 +1505,10 @@ private:
         auto target = target_.lock();
         if (!target) {
             return true;
+        }
+        if (!is_repeated) {
+            // Later a thread that waits for the target may read the owner
+            target->set_owner(arrived.owner_);
         }
         for (auto& each : parts_) {
             if (each.exception_) {

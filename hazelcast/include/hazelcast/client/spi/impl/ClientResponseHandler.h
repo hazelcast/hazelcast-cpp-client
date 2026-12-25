@@ -68,6 +68,14 @@ public:
                           std::chrono::microseconds spin,
                           const util::concurrency_detection& detection);
 
+    /**
+     * @param configured_micros the property; with -1 the time is chosen
+     * @param core_count the CPU cores that the client may use, 0 if unknown
+     * @return how long a response thread waits awake before it sleeps
+     */
+    static std::chrono::microseconds find_spin(int configured_micros,
+                                               int core_count);
+
     void start();
 
     void shutdown();
@@ -94,6 +102,8 @@ public:
      */
     void enqueue(
       std::vector<std::shared_ptr<protocol::ClientMessage>>& messages);
+
+    bool running_in_this_thread() const;
 
 private:
     struct ResponseQueue

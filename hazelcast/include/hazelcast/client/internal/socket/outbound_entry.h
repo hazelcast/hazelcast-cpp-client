@@ -42,7 +42,6 @@ struct OutboundEntry
 {
     /// The entry pushed before this one; used by the queue
     OutboundEntry* next{ nullptr };
-    int64_t correlation_id{ 0 };
     std::shared_ptr<protocol::ClientMessage> message;
     std::shared_ptr<spi::impl::ClientInvocation> invocation;
     /// Whether the entry is a member of its invocation
@@ -75,14 +74,10 @@ class outbound_queue
 {
 public:
     /**
+     * Pushes one entry, or several at once.
+     * @param newest linked through next up to the oldest one
      * @return true if there was no writer; then the calling thread is the
      * writer, or has to start one
-     */
-    bool push(OutboundEntry* entry) { return push(entry, entry); }
-
-    /**
-     * Pushes several entries at once.
-     * @param newest linked through next up to the oldest one
      */
     bool push(OutboundEntry* newest, OutboundEntry* oldest)
     {
@@ -133,8 +128,7 @@ public:
         return head_.entry.compare_exchange_strong(expected,
                                                    no_writer(),
                                                    std::memory_order_release,
-                                                   std::memory_order_relaxed) ||
-               expected == no_writer();
+                                                   std::memory_order_relaxed);
     }
 
 private:

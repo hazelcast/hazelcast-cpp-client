@@ -573,7 +573,7 @@ PNCounterImpl::reset()
 {
     observed_clock_ =
       std::shared_ptr<impl::vector_clock>(new impl::vector_clock());
-    return boost::make_ready_future();
+    return ready_void_future();
 }
 
 boost::shared_ptr<member>
@@ -586,16 +586,15 @@ PNCounterImpl::get_crdt_operation_target(
         return replicaAddress;
     }
 
-    {
-        std::lock_guard<std::mutex> guard(target_selection_mutex_);
-        replicaAddress = current_target_replica_address_.load();
-        if (!replicaAddress || excluded_addresses.find(*replicaAddress) !=
-                                 excluded_addresses.end()) {
-            current_target_replica_address_ =
-              choose_target_replica(excluded_addresses);
-        }
+    std::lock_guard<std::mutex> guard(target_selection_mutex_);
+    replicaAddress = current_target_replica_address_.load();
+    if (!replicaAddress ||
+        excluded_addresses.find(*replicaAddress) != excluded_addresses.end()) {
+        replicaAddress = choose_target_replica(excluded_addresses);
+        current_target_replica_address_ = replicaAddress;
     }
-    return current_target_replica_address_;
+    // Not what another call has chosen meanwhile, that can be excluded here
+    return replicaAddress;
 }
 
 boost::shared_ptr<member>
@@ -607,10 +606,8 @@ PNCounterImpl::choose_target_replica(
     if (replicaAddresses.empty()) {
         return nullptr;
     }
-    // TODO: Use a random generator as used in Java (ThreadLocalRandomProvider)
-    // which is per thread
-    int randomReplicaIndex = std::abs(rand()) % (int)replicaAddresses.size();
-    return boost::make_shared<member>(replicaAddresses[randomReplicaIndex]);
+    return boost::make_shared<member>(
+      replicaAddresses[util::random_below((int32_t)replicaAddresses.size())]);
 }
 
 std::vector<member>
@@ -738,6 +735,11 @@ void
 PNCounterImpl::update_observed_replica_timestamps(
   impl::vector_clock::timestamp_vector received_logical_timestamps)
 {
+    // As long as nobody updates the counter, every read brings the same clock.
+    // To store it again would only make the other callers wait.
+    if (observed_clock_.get()->entry_set() == received_logical_timestamps) {
+        return;
+    }
     auto received = std::make_shared<impl::vector_clock>(
       std::move(received_logical_timestamps));
     for (;;) {
@@ -1078,12 +1080,12 @@ auto_batcher::block::usable() const
 
 auto_batcher::auto_batcher(int32_t batch_size,
                            std::chrono::milliseconds validity,
-                           util::hz_thread_pool& executor,
+                           std::shared_ptr<util::hz_thread_pool> executor,
                            id_batch_supplier supplier,
                            owner_getter get_owner)
   : batch_size_(batch_size)
   , validity_(validity)
-  , executor_(executor)
+  , executor_(std::move(executor))
   , supplier_(std::move(supplier))
   , get_owner_(std::move(get_owner))
   , block_(nullptr)
@@ -1104,11 +1106,13 @@ auto_batcher::new_id()
     if (b) {
         int64_t v = b->next();
         if (v != INT64_MIN) {
-            return spi::impl::ready_future(v);
+            return spi::impl::ready_future_of_thread(
+              v, executor_, executor_.get());
         }
     }
 
-    auto waiting = boost::make_shared<spi::impl::direct_state<int64_t>>();
+    auto waiting =
+      boost::make_shared<spi::impl::direct_state<int64_t>>(executor_);
     auto future = spi::impl::future_of(waiting);
     {
         std::lock_guard<std::mutex> g(mutex_);
@@ -1118,7 +1122,8 @@ auto_batcher::new_id()
         if (b2 && b2 != b) {
             int64_t v = b2->next();
             if (v != INT64_MIN) {
-                return spi::impl::ready_future(v);
+                return spi::impl::ready_future_of_thread(
+                  v, executor_, executor_.get());
             }
         }
         waiters_.push_back(std::move(waiting));
@@ -1190,7 +1195,7 @@ auto_batcher::batch_arrived(id_batch batch)
     }
     if (fetch_again) {
         // On this thread if the executor is closed; the fetch then fails
-        executor_.submit([this]() { fetch(); });
+        executor_->submit([this]() { fetch(); });
     }
 }
 
@@ -1218,7 +1223,7 @@ void
 auto_batcher::complete(F set)
 {
     if (!set(false)) {
-        executor_.submit([set]() { set(true); });
+        executor_->submit([set]() { set(true); });
     }
 }
 
@@ -1240,7 +1245,7 @@ flake_id_generator_impl::flake_id_generator_impl(
       context->get_client_config()
         .find_flake_id_generator_config(object_name)
         ->get_prefetch_validity_duration(),
-      execution_service_->get_user_executor(),
+      execution_service_->share_user_executor(),
       [this](int32_t size,
              impl::auto_batcher::batch_handler on_batch,
              impl::auto_batcher::exception_handler on_exception) {
@@ -1475,6 +1480,8 @@ SerializingProxy::SerializingProxy(spi::ClientContext& context,
   , object_name_(object_name)
   , client_context_(context)
   , invocation_anchors_(context.get_invocation_anchors())
+  , user_executor_(
+      context.get_client_execution_service().share_user_executor().get())
 {
 }
 
@@ -1740,32 +1747,6 @@ IMapImpl::replace_request(const serialization::pimpl::data& key,
       get_name(), key, value, util::get_current_thread_id());
 }
 
-boost::future<protocol::ClientMessage>
-IMapImpl::invoke_and_clear_near_cache(protocol::ClientMessage& request)
-{
-    auto near_cache = get_near_cache();
-    if (!near_cache) {
-        return invoke(request);
-    }
-    boost::future<protocol::ClientMessage> call;
-    try {
-        call = invoke(request);
-    } catch (...) {
-        near_cache->clear();
-        throw;
-    }
-    near_cache->clear();
-    // As in near_cache_write. Not on the thread which receives the response,
-    // since a clear frees all entries.
-    auto clear_again = [near_cache](boost::future<protocol::ClientMessage> f) {
-        near_cache->clear();
-        return f.get();
-    };
-    return call.then(
-      get_context().get_client_execution_service().get_user_executor(),
-      std::move(clear_again));
-}
-
 boost::future<bool>
 IMapImpl::remove(const serialization::pimpl::data& key,
                  const serialization::pimpl::data& value)
@@ -1780,10 +1761,8 @@ IMapImpl::remove_all(const serialization::pimpl::data& predicate_data)
 {
     auto request =
       protocol::codec::map_removeall_encode(get_name(), predicate_data);
-    if (get_near_cache()) {
-        return to_void_future(invoke_and_clear_near_cache(request));
-    }
-    return invoke_and_get_future<void>(request);
+    return invoke_and_clear_near_cache<void>([](protocol::ClientMessage&) {},
+                                             request);
 }
 
 boost::future<void>
@@ -2008,7 +1987,8 @@ boost::future<protocol::ClientMessage>
 IMapImpl::evict_all()
 {
     auto request = protocol::codec::map_evictall_encode(get_name());
-    return invoke_and_clear_near_cache(request);
+    return invoke_and_clear_near_cache<protocol::ClientMessage>(
+      spi::impl::whole_response(), request);
 }
 
 void
@@ -2122,11 +2102,12 @@ IMapImpl::put_all_data(
     invoke_on_partition(request, partition_id, result);
 }
 
-boost::future<protocol::ClientMessage>
+boost::future<void>
 IMapImpl::clear_data()
 {
     auto request = protocol::codec::map_clear_encode(get_name());
-    return invoke_and_clear_near_cache(request);
+    return invoke_and_clear_near_cache<void>([](protocol::ClientMessage&) {},
+                                             request);
 }
 
 protocol::ClientMessage

@@ -45,7 +45,8 @@ class Connection;
  * responses of others, since there are too many requests, the ones kept so far
  * are written first. If the client is configured to fail in that case, not to
  * wait, a call with more requests than may be under way always fails, since no
- * response can arrive before the last request is there.
+ * response can arrive before the last request is there. A thread has one group
+ * at a time.
  */
 class HAZELCAST_API write_group
 {
@@ -76,8 +77,6 @@ private:
 
     /// One for each member; there are few
     std::vector<part> parts_;
-    /// Of a call which contains this one
-    write_group* outer_;
 };
 } // namespace connection
 } // namespace client

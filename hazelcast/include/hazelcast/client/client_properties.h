@@ -249,12 +249,15 @@ public:
 
     /**
      * Microseconds a response thread waits awake for more responses before it
-     * sleeps. The default is 100. A thread that is awake takes the next
-     * response at once, and the IO thread which hands it over needs no system
-     * call to wake it. A thread waits awake only while its responses come, on
-     * average, less than a tenth of this time apart, so that the wait costs
-     * no more CPU time than sleeping and waking would; a client with little
-     * to do sleeps at once. With 0 a response thread never waits awake.
+     * sleeps. A thread that is awake takes the next response at once, and the
+     * IO thread which hands it over needs no system call to wake it. A thread
+     * waits awake only while its responses come, on average, less than a tenth
+     * of this time apart; a client with little to do sleeps at once. With 0 a
+     * response thread never waits awake.
+     *
+     * The default is -1: 100, or 0 if the client may use at most 4 CPU cores,
+     * where a thread that waits awake takes one from the calling threads. The
+     * cores are counted as for hazelcast.client.io.thread.count.
      */
     static const std::string RESPONSE_THREAD_SPIN_MICROS;
     static const std::string RESPONSE_THREAD_SPIN_MICROS_DEFAULT;
@@ -289,6 +292,11 @@ public:
      * invocations has been exceeded and a new invocation comes in, then
      * hazelcast will throw hazelcast_overload_exception <p/> By default it is
      * configured as INT32_MAX.
+     * <p/>
+     * A get_all or put_all of a map is one invocation for each partition that
+     * has some of the keys. If these are more than the maximum, the call always
+     * fails, unless BACKPRESSURE_BACKOFF_TIMEOUT_MILLIS lets it wait. A put_all
+     * that fails may have written some of its entries.
      */
     static const std::string MAX_CONCURRENT_INVOCATIONS;
     static const std::string MAX_CONCURRENT_INVOCATIONS_DEFAULT;

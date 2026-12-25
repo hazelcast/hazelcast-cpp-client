@@ -80,6 +80,17 @@ HAZELCAST_API int64_t
 current_time_nanos();
 
 /**
+ * Not rand(): the program has to seed that one. Without a seed every client
+ * process makes the same choices, for instance of the member that it uses for a
+ * PN counter.
+ *
+ * @param bound greater than 0
+ * @return a random number from 0 up to, but without, the bound
+ */
+HAZELCAST_API int32_t
+random_below(int32_t bound);
+
+/**
  * @return the number of CPU cores that this process may use. On Linux that
  * takes its CPU affinity and its CPU quota into account.
  */

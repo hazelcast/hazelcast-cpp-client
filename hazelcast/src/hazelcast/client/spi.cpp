@@ -181,6 +181,14 @@ ProxyManager::release_proxies()
     }
 }
 
+std::shared_ptr<util::hz_thread_pool>
+ProxyManager::user_executor() const
+{
+    // Counted on the anchor of this thread, @see SerializingProxy
+    auto& pool = client_.get_client_execution_service().share_user_executor();
+    return { client_.get_invocation_anchors()->of_this_thread(), pool.get() };
+}
+
 boost::future<void>
 ProxyManager::initialize(const std::shared_ptr<ClientProxy>& client_proxy)
 {
@@ -255,7 +263,7 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
         }
         throw;
     }
-    return boost::make_ready_future();
+    return impl::ready_void_future(user_executor());
 }
 
 ClientContext::ClientContext(const client::hazelcast_client& hazelcast_client)
@@ -518,11 +526,15 @@ lifecycle_service::start()
 void
 lifecycle_service::shutdown()
 {
+    // The last copy of the client can go away before this function returns
+    auto client = client_context_.get_hazelcast_client_implementation();
+
     bool expected = true;
     if (!active_.compare_exchange_strong(expected, false)) {
         shutdown_completed_latch_.wait();
         return;
     }
+    shutdown_thread_ = std::this_thread::get_id();
     try {
         fire_lifecycle_event(lifecycle_event::SHUTTING_DOWN);
         client_context_.get_proxy_session_manager().shutdown();
@@ -539,6 +551,7 @@ lifecycle_service::shutdown()
         // The threads which run what follows a call have ended
         client_context_.get_proxy_manager().release_proxies();
         client_context_.get_serialization_service().dispose();
+        shutdown_thread_ = std::thread::id();
         shutdown_completed_latch_.count_down();
     } catch (std::exception& e) {
         HZ_LOG(
@@ -548,6 +561,7 @@ lifecycle_service::shutdown()
             boost::format(
               "An exception occured during LifecycleService shutdown. %1%") %
             e.what()));
+        shutdown_thread_ = std::thread::id();
         shutdown_completed_latch_.count_down();
     }
 }
@@ -674,12 +688,19 @@ lifecycle_service::is_running()
     return active_;
 }
 
-lifecycle_service::~lifecycle_service()
+bool
+lifecycle_service::running_in_this_thread() const
 {
-    if (active_) {
-        shutdown();
-    }
+    return shutdown_thread_.load() == std::this_thread::get_id() ||
+           client_context_.get_client_execution_service()
+             .running_in_this_thread() ||
+           client_context_.get_connection_manager().running_in_this_thread() ||
+           client_context_.get_invocation_service().running_in_this_thread() ||
+           client_context_.get_client_listener_service()
+             .running_in_this_thread();
 }
+
+lifecycle_service::~lifecycle_service() = default;
 
 void
 lifecycle_service::wait_for_initial_membership_event() const
@@ -798,16 +819,14 @@ ClientProxy::get_serialization_service()
 boost::future<void>
 ClientProxy::destroy_remotely()
 {
-    auto clientMessage = protocol::codec::client_destroyproxy_encode(
+    auto request = protocol::codec::client_destroyproxy_encode(
       get_name(), get_service_name());
-    return spi::impl::ClientInvocation::create(
-             get_context(),
-             std::make_shared<protocol::ClientMessage>(
-               std::move(clientMessage)),
-             get_name())
-      ->invoke()
-      .then(boost::launch::sync,
-            [](boost::future<protocol::ClientMessage> f) { f.get(); });
+    auto result =
+      impl::make_decoded_result<void>([](protocol::ClientMessage&) {}, nullptr);
+    impl::ClientInvocation::invoke(
+      impl::ClientInvocation::create(get_context(), request, get_name()),
+      result);
+    return impl::future_of(std::move(result));
 }
 
 boost::future<boost::uuids::uuid>
@@ -876,9 +895,11 @@ ClientInvocationServiceImpl::start_response_handler()
     bool dynamic = props.get_boolean(
       client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
                       client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
-    std::chrono::microseconds spin(props.get_integer(
-      client_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
-                      client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT)));
+    auto spin = ClientResponseHandler::find_spin(
+      props.get_integer(client_property(
+        client_properties::RESPONSE_THREAD_SPIN_MICROS,
+        client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT)),
+      util::get_available_core_count());
     response_handler_ =
       std::make_unique<ClientResponseHandler>(*this,
                                               logger_,
@@ -893,6 +914,34 @@ void
 ClientInvocationServiceImpl::start()
 {
     start_response_handler();
+
+    // Continuations of the application that wait for each other block all
+    // threads without a sign
+    auto check = std::make_shared<util::hz_thread_pool::busy_check>(
+      std::chrono::seconds(5), std::chrono::minutes(1));
+    busy_check_timer_ =
+      client_.get_client_execution_service().schedule_with_repetition(
+        [this, check]() {
+            auto state = client_.get_client_execution_service()
+                           .get_user_executor()
+                           .get_frequent_work_state();
+            if (check->is_due(state, std::chrono::steady_clock::now())) {
+                HZ_LOG(
+                  logger_,
+                  warning,
+                  boost::str(
+                    boost::format(
+                      "No thread of the user executor was free for 5 seconds, "
+                      "and %1% result(s) or continuation(s) wait for one. Do "
+                      "continuations wait for something that needs "
+                      "another thread of it? Attach them with "
+                      "boost::launch::async, or raise the number of threads "
+                      "with client_config::set_executor_pool_size().") %
+                    state.waiting));
+            }
+        },
+        std::chrono::seconds(1),
+        std::chrono::seconds(1));
 
     if (backup_acks_enabled_) {
         std::chrono::milliseconds clean_resources_millis =
@@ -923,6 +972,10 @@ void
 ClientInvocationServiceImpl::shutdown()
 {
     is_shutdown_.store(true);
+    if (busy_check_timer_) {
+        // The internal executor would wait for the next check when it ends
+        client_.get_client_execution_service().cancel(busy_check_timer_);
+    }
     if (response_handler_) {
         response_handler_->shutdown();
     }
@@ -1142,6 +1195,17 @@ ClientInvocationServiceImpl::invoke(
     return send(invocation, connection);
 }
 
+bool
+ClientInvocationServiceImpl::running_in_this_thread() const
+{
+    return response_handler_ && response_handler_->running_in_this_thread();
+}
+
+namespace {
+/// Set in the threads of a response handler
+thread_local const ClientResponseHandler* handler_of_this_thread = nullptr;
+} // namespace
+
 ClientResponseHandler::ClientResponseHandler(
   ClientInvocationServiceImpl& invocation_service,
   logger& lg,
@@ -1161,7 +1225,20 @@ ClientResponseHandler::ClientResponseHandler(
       client_properties::RESPONSE_THREAD_COUNT + " must not be negative");
     util::Preconditions::check_not_negative(
       static_cast<int>(spin_.count()),
-      client_properties::RESPONSE_THREAD_SPIN_MICROS + " must not be negative");
+      client_properties::RESPONSE_THREAD_SPIN_MICROS +
+        " must not be negative, except for -1");
+}
+
+std::chrono::microseconds
+ClientResponseHandler::find_spin(int configured_micros, int core_count)
+{
+    if (configured_micros != -1) {
+        return std::chrono::microseconds(configured_micros);
+    }
+    // With 8 cores the wait still pays for itself with 32 calling threads
+    constexpr int cores_without_wait = 4;
+    return std::chrono::microseconds(
+      core_count > 0 && core_count <= cores_without_wait ? 0 : 100);
 }
 
 void
@@ -1331,6 +1408,7 @@ constexpr int SPINS_PER_GAP = 10;
 void
 ClientResponseHandler::run(int thread_index)
 {
+    handler_of_this_thread = this;
     auto& q = *queues_[thread_index];
     std::vector<ResponseEntry> batch;
     // Whether the responses of this thread came close together lately, found
@@ -1380,6 +1458,12 @@ ClientResponseHandler::run(int thread_index)
         }
         batch.clear();
     }
+}
+
+bool
+ClientResponseHandler::running_in_this_thread() const
+{
+    return handler_of_this_thread == this;
 }
 
 bool
@@ -1935,6 +2019,21 @@ ClientExecutionServiceImpl::ClientExecutionServiceImpl(
     (void)name;
 }
 
+ClientExecutionServiceImpl::~ClientExecutionServiceImpl()
+{
+    // A future may keep it longer than this. Without its threads: one of them
+    // could drop the last reference then, and would have to join itself.
+    shutdown_thread_pool(user_executor_.get());
+}
+
+namespace {
+/// The user executor gets at least this many threads if the application sets no
+/// number. In a container with one core 2 is what two threads for each core
+/// give; a higher number makes it less likely that continuations which wait
+/// for each other block all of them.
+constexpr int32_t MIN_DEFAULT_USER_THREADS = 2;
+} // namespace
+
 void
 ClientExecutionServiceImpl::start()
 {
@@ -1948,12 +2047,13 @@ ClientExecutionServiceImpl::start()
     internal_executor_.reset(
       new hazelcast::util::hz_thread_pool(internalPoolSize));
 
-    if (user_pool_size_ <= 0) {
-        user_executor_.reset(new hazelcast::util::hz_thread_pool());
-    } else {
-        user_executor_.reset(
-          new hazelcast::util::hz_thread_pool(user_pool_size_));
-    }
+    // Two for each core that this process may use, as many as asio takes for
+    // the cores of the host. The count is 0 if it is not known.
+    const auto user_pool_size =
+      user_pool_size_ > 0 ? user_pool_size_
+                          : std::max(2 * util::get_available_core_count(),
+                                     MIN_DEFAULT_USER_THREADS);
+    user_executor_.reset(new hazelcast::util::hz_thread_pool(user_pool_size));
 
     int schemaReplicationPoolSize = client_properties_.get_integer(
       client_properties_.get_schema_replication_pool_size());
@@ -1986,6 +2086,19 @@ ClientExecutionServiceImpl::get_schema_replication_executor()
     return *schema_replication_executor_;
 }
 
+bool
+ClientExecutionServiceImpl::running_in_this_thread() const
+{
+    for (auto* pool : { internal_executor_.get(),
+                        user_executor_.get(),
+                        schema_replication_executor_.get() }) {
+        if (pool && pool->running_in_this_thread()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void
 ClientExecutionServiceImpl::shutdown_thread_pool(
   hazelcast::util::hz_thread_pool* pool)
@@ -1994,6 +2107,68 @@ ClientExecutionServiceImpl::shutdown_thread_pool(
         return;
     }
     pool->close();
+}
+
+namespace {
+/// Whether this thread is in the scope of a launch_here
+thread_local bool is_launching_here = false;
+/// Set when the default_executor is asked whether it is closed
+thread_local bool default_executor_was_asked = false;
+} // namespace
+
+default_executor::launch_here::launch_here()
+{
+    is_launching_here = true;
+}
+
+default_executor::launch_here::~launch_here()
+{
+    is_launching_here = false;
+}
+
+const boost::shared_ptr<boost::executors::executor>&
+default_executor::instance()
+{
+    // Never freed: a future may be used after the static objects are gone
+    static const auto* const pointer =
+      new boost::shared_ptr<boost::executors::executor>(
+        boost::shared_ptr<void>(), new default_executor());
+    return *pointer;
+}
+
+bool
+default_executor::is_behind(boost::executors::executor& of_continuation)
+{
+    default_executor_was_asked = false;
+    of_continuation.closed();
+    return default_executor_was_asked;
+}
+
+bool
+default_executor::closed()
+{
+    default_executor_was_asked = true;
+    return false;
+}
+
+void
+default_executor::run(util::hz_thread_pool* pool, work&& closure)
+{
+    if (!pool || !pool->try_submit_frequent(closure)) {
+        boost::thread(std::move(closure)).detach();
+    }
+}
+
+void
+default_executor::submit(work&& closure)
+{
+    if (is_launching_here) {
+        // What the continuation launches is not in the scope
+        is_launching_here = false;
+        closure();
+        return;
+    }
+    run(nullptr, std::move(closure));
 }
 
 #ifdef __linux__
@@ -2018,7 +2193,7 @@ thread_local int64_t last_call = 0;
 
 /// After a pause this long the unread calls do not count: the thread may never
 /// read them
-constexpr int64_t PAUSE_NANOS = 100 * 1000;
+constexpr int64_t PAUSE_NANOS = 20 * 1000;
 } // namespace
 
 bool
@@ -2122,41 +2297,46 @@ ClientInvocation::ClientInvocation(
 
 ClientInvocation::~ClientInvocation()
 {
-    if (has_result_ && !result_delivered_.load(std::memory_order_relaxed)) {
+    if (!result_delivered_.load(std::memory_order_relaxed)) {
+        // Null also if the invocation was never started
         if (auto result = result_.lock()) {
             result->abandon();
         }
     }
 }
 
+util::hz_thread_pool&
+ClientInvocation::user_executor() const
+{
+    return anchor_->execution_service->get_user_executor();
+}
+
+util::lifetime_guard*
+ClientInvocation::client_guard() const
+{
+    return &anchor_->guard;
+}
+
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke()
 {
     assert(get_client_message());
-    get_promise();
+    auto result = make_message_result();
+    invoke(shared_from_this(), result);
+    return future_of(std::move(result));
+}
 
-    auto self = shared_from_this();
-
-    auto actual_work = [this]() {
-        start_invocation();
-        return complete_call_id_sequence();
-    };
-
-    const auto& schemas = current_message().schemas_will_be_replicated();
-
-    if (!schemas.empty()) {
-
-        return replicate_schemas(schemas)
-          .then(boost::launch::sync,
-                [actual_work, self](boost::future<void> replication) {
-                    replication.get();
-
-                    return actual_work();
-                })
-          .unwrap();
+void
+ClientInvocation::set_result(const std::shared_ptr<ClientInvocation>& self,
+                             const boost::shared_ptr<invocation_result>& result)
+{
+    self->result_ = result;
+    self->is_costly_to_deliver_ = result->is_costly_to_set();
+    if (result->is_needed_without_future()) {
+        self->kept_result_ = result;
+    } else {
+        result->set_owner(self);
     }
-
-    return actual_work();
 }
 
 void
@@ -2164,14 +2344,7 @@ ClientInvocation::invoke(std::shared_ptr<ClientInvocation> self,
                          const boost::shared_ptr<invocation_result>& result,
                          bool may_block)
 {
-    self->result_ = result;
-    self->has_result_ = true;
-    self->is_costly_to_deliver_ = result->is_costly_to_set();
-    if (result->is_needed_without_future()) {
-        self->kept_result_ = result;
-    } else {
-        result->set_owner(self);
-    }
+    set_result(self, result);
 
     const auto& schemas = self->current_message().schemas_will_be_replicated();
     if (schemas.empty()) {
@@ -2240,7 +2413,7 @@ ClientInvocation::deliver_to_result(
     }
     // On this thread if the pool is closed, which must not be asked first: it
     // can close in between, and a closed pool drops what is posted to it
-    anchor_->execution_service->get_user_executor().submit(
+    anchor_->execution_service->get_user_executor().submit_frequent(
       [set]() mutable { set(true); });
 }
 
@@ -2248,10 +2421,6 @@ void
 ClientInvocation::deliver(
   const std::shared_ptr<protocol::ClientMessage>& response)
 {
-    if (!has_result_) {
-        get_promise().set_value(*response);
-        return;
-    }
     // Null if the future is gone: then nobody waits for the outcome
     auto result = result_.lock();
     deliver_to_result(result, [result, response](bool may_block) {
@@ -2262,10 +2431,6 @@ ClientInvocation::deliver(
 void
 ClientInvocation::deliver(boost::exception_ptr exception)
 {
-    if (!has_result_) {
-        get_promise().set_exception(std::move(exception));
-        return;
-    }
     auto result = result_.lock();
     deliver_to_result(result, [result, exception](bool may_block) {
         return !result || result->set_exception(exception, may_block);
@@ -2275,32 +2440,25 @@ ClientInvocation::deliver(boost::exception_ptr exception)
 boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
-    send_urgent();
-    return complete_call_id_sequence();
-}
-
-protocol::ClientMessage
-ClientInvocation::invoke_urgent_and_wait()
-{
-    send_urgent();
-    auto response = get_promise().get_future();
-    response.wait();
-    anchor_->call_id_sequence->complete();
-    return response.get();
+    auto result = make_message_result();
+    invoke_urgent(shared_from_this(), result);
+    return future_of(std::move(result));
 }
 
 void
-ClientInvocation::send_urgent()
+ClientInvocation::invoke_urgent(
+  const std::shared_ptr<ClientInvocation>& invocation,
+  const boost::shared_ptr<invocation_result>& result)
 {
-    assert(get_client_message());
-    get_promise();
-    urgent_ = true;
+    assert(invocation->get_client_message());
+    set_result(invocation, result);
+    invocation->urgent_ = true;
 
     // Mirrors Java: clientMessage.setCorrelationId(callIdSequence.forceNext())
-    auto correlation_id = anchor_->call_id_sequence->force_next();
-    current_message().set_correlation_id(correlation_id);
-    correlation_id_.store(correlation_id);
-    invoke_on_selection();
+    auto correlation_id = invocation->anchor_->call_id_sequence->force_next();
+    invocation->current_message().set_correlation_id(correlation_id);
+    invocation->correlation_id_.store(correlation_id);
+    invocation->invoke_on_selection(invocation);
 }
 
 boost::future<void>
@@ -2412,6 +2570,7 @@ ClientInvocation::retry()
     // connection.
     {
         auto copy = copy_message();
+        copy->set_correlation_id(correlation_id_.load());
         std::lock_guard<std::mutex> guard(replaced_message_mutex_);
         replaced_message_ = std::move(copy);
         message_replaced_.store(true, std::memory_order_release);
@@ -2791,9 +2950,9 @@ ClientInvocation::execute()
     // old invocation slot immediately after It is important that we first
     // 'force' taking a new slot; otherwise it could be that a sneaky invocation
     // gets through that takes our slot!
-    int64_t callId = anchor_->call_id_sequence->force_next();
-    get_client_message()->set_correlation_id(callId);
-    correlation_id_.store(callId);
+    // The request gets the new id in the copy that retry() sends: a writer may
+    // still send this one.
+    correlation_id_.store(anchor_->call_id_sequence->force_next());
 
     // we release the old slot
     anchor_->call_id_sequence->complete();
@@ -2823,15 +2982,6 @@ std::shared_ptr<protocol::ClientMessage>
 ClientInvocation::copy_message()
 {
     return std::make_shared<protocol::ClientMessage>(*get_client_message());
-}
-
-boost::promise<protocol::ClientMessage>&
-ClientInvocation::get_promise()
-{
-    if (!invocation_promise_) {
-        invocation_promise_.emplace();
-    }
-    return *invocation_promise_;
 }
 
 void
@@ -3063,19 +3213,6 @@ ClientInvocation::notify_exception_with_owned_permission(
     } catch (...) {
         assert(false);
     }
-}
-
-boost::future<protocol::ClientMessage>
-ClientInvocation::complete_call_id_sequence()
-{
-    auto id_seq = anchor_->call_id_sequence;
-    auto self = shared_from_this();
-    return get_promise().get_future().then(
-      anchor_->execution_service->get_user_executor(),
-      [self, id_seq](boost::future<protocol::ClientMessage> f) {
-          id_seq->complete();
-          return f.get();
-      });
 }
 
 ClientContext&
@@ -3668,7 +3805,9 @@ listener_service_impl::register_listener(
     auto task = boost::packaged_task<boost::uuids::uuid()>([=]() {
         return register_listener_internal(listener_message_codec, handler);
     });
-    auto f = task.get_future();
+    auto f = on_user_executor(
+      task.get_future(),
+      client_context_.get_client_execution_service().share_user_executor());
     registration_executor_->submit(std::move(task));
     return f;
 }
@@ -3681,7 +3820,9 @@ listener_service_impl::deregister_listener(boost::uuids::uuid registration_id)
 
     boost::packaged_task<bool()> task(
       [=]() { return deregister_listener_internal(registration_id); });
-    auto f = task.get_future();
+    auto f = on_user_executor(
+      task.get_future(),
+      client_context_.get_client_execution_service().share_user_executor());
     registration_executor_->submit(std::move(task));
     return f;
 }
@@ -3755,6 +3896,17 @@ listener_service_impl::post_events(const Executor& executor,
                               e.what()));
         }
     }
+}
+
+bool
+listener_service_impl::running_in_this_thread() const
+{
+    for (auto* pool : { event_executor_.get(), registration_executor_.get() }) {
+        if (pool && pool->running_in_this_thread()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void
@@ -3836,7 +3988,7 @@ listener_service_impl::deregister_listener_internal(
               listenerMessageCodec->encode_remove_request(serverRegistrationId);
             auto invocation = ClientInvocation::create(
               client_context_, request, "", subscriber);
-            invocation->invoke_urgent_and_wait();
+            invocation->invoke_urgent().get();
 
             remove_event_handler(registration->call_id, subscriber);
 
@@ -3924,7 +4076,7 @@ listener_service_impl::invoke(
       "",
       connection);
     invocation->set_event_handler(handler);
-    auto clientMessage = invocation->invoke_urgent_and_wait();
+    auto clientMessage = invocation->invoke_urgent().get();
 
     auto serverRegistrationId = codec->decode_add_response(clientMessage);
     handler->on_listener_register();
@@ -3995,6 +4147,48 @@ cluster_view_listener::cluster_view_listener(ClientContext& client_context)
 {
 }
 
+namespace {
+/// Calls a function with the outcome where it arrives. The functions must not
+/// block. So no thread of the user executor is needed.
+class registration_result final : public invocation_result
+{
+public:
+    registration_result(
+      std::function<void()> on_success,
+      std::function<void(const boost::exception_ptr&)> on_failure)
+      : on_success_(std::move(on_success))
+      , on_failure_(std::move(on_failure))
+    {
+    }
+
+    void set_owner(std::shared_ptr<result_owner>) override {}
+
+    bool is_needed_without_future() const override { return true; }
+
+    bool set_value(const std::shared_ptr<protocol::ClientMessage>&,
+                   bool) override
+    {
+        on_success_();
+        return true;
+    }
+
+    bool set_exception(const boost::exception_ptr& exception, bool) override
+    {
+        on_failure_(exception);
+        return true;
+    }
+
+    void abandon() override
+    {
+        on_failure_(boost::copy_exception(boost::broken_promise()));
+    }
+
+private:
+    const std::function<void()> on_success_;
+    const std::function<void(const boost::exception_ptr&)> on_failure_;
+};
+} // namespace
+
 void
 cluster_view_listener::try_register(
   std::shared_ptr<connection::Connection> connection)
@@ -4021,30 +4215,36 @@ cluster_view_listener::try_register(
     std::weak_ptr<cluster_view_listener> weak_self = shared_from_this();
     auto conn_id = connection->get_connection_id();
 
-    invocation->invoke_urgent().then(
-      boost::launch::sync,
-      [weak_self, handler, conn_id](boost::future<protocol::ClientMessage> f) {
-          auto self = weak_self.lock();
-          if (!self)
-              return;
-
-          if (f.has_value()) {
-              handler->on_listener_register();
-              return;
-          }
-
-          try {
-              f.get();
-          } catch (exception::hazelcast_client_not_active&) {
-              /**
-               * If client is shutdown, we should not retry for another
-               * connection
-               * */
-              return;
-          }
-          // completes with exception, listener needs to be reregistered
-          self->try_reregister_to_random_connection(conn_id);
-      });
+    ClientInvocation::invoke_urgent(
+      invocation,
+      boost::make_shared<registration_result>(
+        [weak_self, handler]() {
+            if (weak_self.lock()) {
+                handler->on_listener_register();
+            }
+        },
+        [weak_self, conn_id](const boost::exception_ptr& exception) {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
+            try {
+                boost::rethrow_exception(exception);
+            } catch (exception::hazelcast_client_not_active&) {
+                // If client is shutdown, we should not retry for another
+                // connection
+                return;
+            } catch (...) {
+                // completes with exception, listener needs to be reregistered
+            }
+            // Not on the thread which received the response
+            self->client_context_.get_client_execution_service().execute(
+              [weak_self, conn_id]() {
+                  if (auto listener = weak_self.lock()) {
+                      listener->try_reregister_to_random_connection(conn_id);
+                  }
+              });
+        }));
 }
 
 void

@@ -35,6 +35,7 @@
 #include "hazelcast/client/iset.h"
 #include "hazelcast/client/transaction_context.h"
 #include "hazelcast/client/spi/impl/ClientTransactionManagerServiceImpl.h"
+#include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
 
 namespace hazelcast {
@@ -185,7 +186,8 @@ TransactionProxy::commit()
         progress_->transaction_exists.store(false);
         client_transaction_util::transaction_exception_factory()->rethrow(
           std::current_exception(), "TransactionProxy::commit() failed");
-        return boost::make_ready_future();
+        return spi::impl::ready_void_future(
+          client_context_.get_client_execution_service().share_user_executor());
     }
 }
 
@@ -242,7 +244,8 @@ TransactionProxy::rollback()
         client_transaction_util::transaction_exception_factory()->rethrow(
           std::current_exception(), "TransactionProxy::rollback() failed");
     }
-    return boost::make_ready_future();
+    return spi::impl::ready_void_future(
+      client_context_.get_client_execution_service().share_user_executor());
 }
 
 serialization::pimpl::SerializationService&

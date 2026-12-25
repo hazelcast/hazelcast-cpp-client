@@ -15,12 +15,16 @@
  */
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
+#include <exception>
+#include <memory>
+#include <utility>
 #include <vector>
 #include <mutex>
 #include <condition_variable>
 
+#include <boost/iterator/transform_iterator.hpp>
+#include <boost/optional.hpp>
 #include <boost/thread/future.hpp>
 
 #include "hazelcast/util/Preconditions.h"
@@ -58,12 +62,16 @@ namespace client {
  * The Pipelining isn't threadsafe. So only a single thread should add requests
  * to the Pipelining and wait for results.
  *
- * Currently all {@link ICompletableFuture} and their responses are stored in
- * the Pipelining. So be careful executing a huge number of request with a
- * single Pipelining because it can lead to a huge memory bubble. In this cases
- * it is better to periodically, after waiting for completion, to replace the
- * Pipelining by a new one. In the future we might provide this as an out of the
- * box experience, but currently we do not.
+ * Currently the results of all calls are stored in the Pipelining. So be
+ * careful executing a huge number of request with a single Pipelining because
+ * it can lead to a huge memory bubble. In this cases it is better to
+ * periodically, after waiting for completion, to replace the Pipelining by a
+ * new one. In the future we might provide this as an out of the box experience,
+ * but currently we do not.
+ *
+ * {@link #add()} reads, and so deserializes, the results which are there
+ * already when it has to wait for capacity. What fails is reported by {@link
+ * #results()}.
  *
  * A Pipelining provides its own backpressure on the system. So there will not
  * be more in flight invocations than the depth of the Pipelining. This means
@@ -117,15 +125,20 @@ public:
      */
     std::vector<boost::optional<E>> results()
     {
-        for (auto& f : futures_) {
-            f.wait();
-        }
-        outstanding_.clear();
         std::vector<boost::optional<E>> result;
-        result.reserve(futures_.size());
-        for (auto& f : futures_) {
-            result.emplace_back(f.get());
+        result.reserve(results_.size());
+        read_completed();
+        while (!outstanding_.empty()) {
+            // The results are copied while there is still a call to wait for
+            copy_results(result, outstanding_.front().position);
+            outstanding_.front().future.wait();
+            take_completed();
+            read_completed();
         }
+        if (failure_) {
+            std::rethrow_exception(failure_);
+        }
+        copy_results(result, results_.size());
         return result;
     }
 
@@ -142,8 +155,8 @@ public:
     {
         down();
 
-        futures_.push_back(future.share());
-        outstanding_.push_back(futures_.back());
+        results_.emplace_back();
+        outstanding_.push_back(call{ std::move(future), results_.size() - 1 });
     }
 
 private:
@@ -153,41 +166,120 @@ private:
     {
     }
 
+    struct call
+    {
+        boost::future<boost::optional<E>> future;
+        /// Of its result
+        std::size_t position;
+    };
+
     void down()
     {
         if (outstanding_.size() < permits_) {
             return;
         }
-        remove_completed();
+        take_completed();
+        if (outstanding_.size() < permits_) {
+            return;
+        }
+        // As many calls as allowed are under way, so this is the time to read
+        // the ones before them. At the end nothing would be under way
+        // meanwhile.
+        read_while_waiting();
+        take_completed();
         if (outstanding_.size() < permits_) {
             return;
         }
         // Most calls complete in the order they were made. To wait for the
         // oldest one costs a single wait, to wait for any of them a
         // registration with each.
-        if (outstanding_.front().wait_for(boost::chrono::milliseconds(1)) !=
-            boost::future_status::ready) {
-            boost::wait_for_any(outstanding_.begin(), outstanding_.end());
+        if (outstanding_.front().future.wait_for(
+              boost::chrono::milliseconds(1)) != boost::future_status::ready) {
+            auto future_of = [](call& c) -> boost::future<boost::optional<E>>& {
+                return c.future;
+            };
+            boost::wait_for_any(
+              boost::make_transform_iterator(outstanding_.begin(), future_of),
+              boost::make_transform_iterator(outstanding_.end(), future_of));
         }
-        remove_completed();
+        take_completed();
     }
 
-    void remove_completed()
+    /// Moves the completed calls out of the outstanding ones
+    void take_completed()
     {
-        outstanding_.erase(
-          std::remove_if(outstanding_.begin(),
-                         outstanding_.end(),
-                         [](const boost::shared_future<boost::optional<E>>& f) {
-                             return f.is_ready();
-                         }),
-          outstanding_.end());
+        auto kept = outstanding_.begin();
+        for (auto& each : outstanding_) {
+            if (each.future.is_ready()) {
+                completed_.push_back(std::move(each));
+            } else {
+                if (&*kept != &each) {
+                    *kept = std::move(each);
+                }
+                ++kept;
+            }
+        }
+        outstanding_.erase(kept, outstanding_.end());
+    }
+
+    /// Reads the completed calls until there probably is capacity again
+    void read_while_waiting()
+    {
+        while (!completed_.empty()) {
+            read(completed_.back());
+            completed_.pop_back();
+            // At the end nothing is under way, so not too many are left for it
+            if (completed_.size() < permits_ &&
+                outstanding_.front().future.is_ready()) {
+                return;
+            }
+        }
+    }
+
+    /// Reads all completed calls
+    void read_completed()
+    {
+        for (auto& each : completed_) {
+            read(each);
+        }
+        completed_.clear();
+    }
+
+    /// Keeps the result, or the exception for results()
+    void read(call& completed)
+    {
+        try {
+            auto result = completed.future.get();
+            if (result) {
+                results_[completed.position].emplace(std::move(*result));
+            }
+        } catch (...) {
+            if (!failure_ || completed.position < failed_position_) {
+                failure_ = std::current_exception();
+                failed_position_ = completed.position;
+            }
+        }
+    }
+
+    /// Appends the results before the given position which are missing
+    void copy_results(std::vector<boost::optional<E>>& to, std::size_t end)
+    {
+        while (to.size() < end) {
+            to.push_back(results_[to.size()]);
+        }
     }
 
     std::size_t permits_;
-    /// All futures, in the order they were added
-    std::vector<boost::shared_future<boost::optional<E>>> futures_;
-    /// The ones which were not completed when they were last looked at
-    std::vector<boost::shared_future<boost::optional<E>>> outstanding_;
+    /// Of all calls, in the order they were added
+    std::vector<boost::optional<E>> results_;
+    /// The calls which were not completed when they were last looked at, the
+    /// oldest first
+    std::vector<call> outstanding_;
+    /// The calls which are completed and not read yet
+    std::vector<call> completed_;
+    /// Of the first call that failed
+    std::exception_ptr failure_;
+    std::size_t failed_position_{ 0 };
 };
 } // namespace client
 } // namespace hazelcast

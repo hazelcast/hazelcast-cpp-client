@@ -97,9 +97,8 @@ private:
         return boost::none;
     };
 
-    /// Whether next_ takes the members in turn. That is the default, and the
-    /// client does it itself without the copies of the members that next_
-    /// takes.
+    /// Whether the client takes the members in turn. That is the default. It
+    /// does so without next_, which copies the members.
     bool round_robin_{ false };
 
     friend class connection::ClientConnectionManagerImpl;

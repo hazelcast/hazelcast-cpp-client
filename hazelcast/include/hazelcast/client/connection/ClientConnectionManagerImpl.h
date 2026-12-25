@@ -75,6 +75,10 @@ namespace security {
 class credentials;
 }
 
+namespace test {
+class map_response_processing_test;
+}
+
 namespace connection {
 class Connection;
 
@@ -110,6 +114,11 @@ public:
 
     std::vector<std::shared_ptr<Connection>> get_active_connections();
 
+    /**
+     * The pointer may be a handle of the calling thread, which goes away when
+     * the connections change. A weak pointer has to be made from
+     * shared_from_this() of the connection.
+     */
     std::shared_ptr<Connection> get_connection(boost::uuids::uuid uuid);
 
     bool is_alive();
@@ -119,6 +128,7 @@ public:
     void add_connection_listener(
       const std::shared_ptr<ConnectionListener>& connection_listener);
 
+    /// @see get_connection about weak pointers
     std::shared_ptr<Connection> get_random_connection();
 
     /**
@@ -167,6 +177,8 @@ public:
 
     void connect_to_all_cluster_members();
 
+    bool running_in_this_thread() const;
+
     enum class client_state
     {
         /**
@@ -204,6 +216,8 @@ public:
                                                   client_state);
 
 private:
+    friend class ::hazelcast::client::test::map_response_processing_test;
+
     /// @return the member that the load balancer chooses, none without members
     boost::optional<boost::uuids::uuid> next_member();
 
@@ -365,8 +379,8 @@ private:
 
     void connect_to_all_members();
 
-    static void shutdown_with_external_thread(
-      std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl);
+    void shutdown_with_external_thread(logger::level level,
+                                       const std::string& reason);
 
     void do_connect_to_cluster();
 
@@ -420,9 +434,10 @@ private:
     logger& logger_;
     std::chrono::milliseconds connection_timeout_millis_;
     spi::ClientContext& client_;
-    std::vector<std::unique_ptr<boost::asio::io_context>> io_contexts_;
-    /// Of the second half of the contexts
+    /// Of the second half of the contexts. Before them, since a handler that is
+    /// left over in a context can have the last pointer to a connection.
     std::unique_ptr<internal::socket::write_threads> write_threads_;
+    std::vector<std::unique_ptr<boost::asio::io_context>> io_contexts_;
     std::vector<std::unique_ptr<boost::asio::ip::tcp::resolver>> io_resolvers_;
     std::unique_ptr<internal::socket::SocketFactory> socket_factory_;
     std::vector<std::thread> io_threads_;

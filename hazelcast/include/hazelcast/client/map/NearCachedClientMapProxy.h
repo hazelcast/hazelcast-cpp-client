@@ -122,7 +122,7 @@ protected:
             auto* cached =
               find_near_cached(serialization::pimpl::lookup_key(key_data));
             if (cached) {
-                return boost::make_ready_future(*cached != nullptr);
+                return this->ready_future_of_thread(*cached != nullptr);
             }
         }
 

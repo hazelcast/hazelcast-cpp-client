@@ -345,6 +345,8 @@ private:
     /** The client may be destroyed before the result. No other member that
      * points into the client may be used when this one is closed. */
     std::shared_ptr<util::lifetime_guard> client_guard_;
+    /// For the futures of this result
+    std::shared_ptr<util::hz_thread_pool> user_executor_;
     spi::ClientContext* client_context_;
     sql_service* service_;
     serialization::pimpl::SerializationService* serialization_service_;

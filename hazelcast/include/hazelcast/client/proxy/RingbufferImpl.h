@@ -250,8 +250,9 @@ protected:
                   exception::execution("ClientRingbufferProxy::readManyData",
                                        "capacity() method failed")));
             } catch (...) {
-                return boost::make_exceptional_future<rb::read_result_set>(
-                  std::current_exception());
+                return give_out(
+                  boost::make_exceptional_future<rb::read_result_set>(
+                    std::current_exception()));
             }
         }
 

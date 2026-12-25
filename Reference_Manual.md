@@ -43,6 +43,7 @@
             * [6.1.2.3. Constraining The Used Cipher List](#6123-constraining-the-used-cipher-list)
    * [7. Using the Hazelcast C++ Client](#7-using-the-hazelcast-c-client)
       * [7.1. C++ Client API Overview](#71-c-client-api-overview)
+        * [7.1.1. Continuations](#711-continuations)
       * [7.2. C++ Client Operation Modes](#72-c-client-operation-modes)
          * [7.2.1. Smart Client](#721-smart-client)
          * [7.2.2. Unisocket Client](#722-unisocket-client)
@@ -1064,7 +1065,55 @@ As the final step, if you are done with your client, you can shut it down as sho
 client.shutdown().get();
 ```
 
-The client object destructor also shuts down the client upon destruction if you do not explicitly call the shutdown method.
+If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
+
+### 7.1.1. Continuations
+
+You can attach a continuation to the future of a call with `then()`:
+
+```c++
+map->get<std::string, std::string>("key").then([](boost::future<boost::optional<std::string>> f) {
+    std::cout << f.get().value_or("no value") << std::endl;
+});
+```
+
+**Earlier versions gave each such continuation a thread of its own. If yours blocks, add `boost::launch::async`, as shown below.**
+
+Without a launch policy, the continuation runs
+
+- on the thread that calls `get()` of the `boost::future` which `then()` returned, unless a thread of the user executor was faster. This is so also if the result was already there when you called `then()`. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
+- otherwise on a thread of the user executor of the client. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, and for most continuations behind `unwrap()`.
+- on a new thread instead of one of the user executor, if the client is already shut down when you call `then()`.
+
+Do not rely on one of the first two: which one it is depends on the call and on the time.
+
+With `boost::launch::sync`, the thread that calls `then()` runs the continuation if the result is already there, also after the shutdown of the client. If it is not there, the rules above hold.
+
+The above is about the futures that the client returns. The future that `then()` returns is one of Boost: a second continuation, attached to it without a launch policy, gets a new thread. The futures of `new_client()` and `hazelcast_client::shutdown()` give each continuation without a launch policy a new thread, too.
+
+#### Continuations that block
+
+The user executor has two threads for each processor that your application may use, or as many as you set with `client_config::set_executor_pool_size()`. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
+
+A continuation can call the client and wait for the result with `get()`, also behind one `then()`. That needs no thread of the user executor. The following can need one, so do not wait for it in a continuation without a thread of its own:
+
+- something that another continuation does, such as a latch that it counts down.
+- the creation of a data structure: the first call of `get_map()`, `get_queue()` and the like for its name. Get your data structures before.
+- a wait other than `get()`: `wait_for()`, `wait_until()`, `boost::wait_for_any()`, `has_exception()` in a loop, `get_exception_ptr()`, and `wait()` for a future that `then()` returned.
+- a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`.
+- `shutdown().get()`: it waits for all continuations, and so for this one, whatever the number of threads.
+
+A continuation that waits for one of these, or that takes long, should have a thread of its own:
+
+```c++
+map->get<std::string, std::string>("key").then(boost::launch::async, [](boost::future<boost::optional<std::string>> f) {
+    // May block. Each such continuation starts a thread.
+});
+```
+
+You can also give an executor of your own to `then()`. A thread of the user executor hands the continuation to it. While all of them are busy, the continuation does not start, unless a thread waits in `get()` of its future.
+
+The same holds with `boost::launch::async` for a call that failed: the client may have to turn the failure into a result first.
 
 ## 7.2. C++ Client Operation Modes
 
@@ -1132,7 +1181,7 @@ To prevent the system from crashing, Hazelcast provides back pressure. Back pres
 
 Sometimes, e.g., when your servers are overloaded, you may want to slow down the client operations to the cluster. Then the client can be configured to wait until the number of outstanding invocations whose responses are not received to become less than a certain number. This is called Client Back Pressure. By default, the backpressure is disabled. There are a few properties which control the back pressure. The following are these client configuration properties:
 
-- `hazelcast.client.max.concurrent.invocations`: The maximum number of concurrent invocations allowed. To prevent the system from overloading, you can apply a constraint on the number of concurrent invocations. If the maximum number of concurrent invocations has been exceeded and a new invocation comes in, then Hazelcast will throw `hazelcast_overload`. By default this property is configured as INT32_MAX.
+- `hazelcast.client.max.concurrent.invocations`: The maximum number of concurrent invocations allowed. To prevent the system from overloading, you can apply a constraint on the number of concurrent invocations. If the maximum number of concurrent invocations has been exceeded and a new invocation comes in, then Hazelcast will throw `hazelcast_overload`. By default this property is configured as INT32_MAX. The client splits a `get_all` or `put_all` of a map into one invocation for each partition that has some of the keys. If these are more than the maximum, the call always fails with `hazelcast_overload`, unless `hazelcast.client.invocation.backoff.timeout.millis` lets it wait. A `put_all` that fails may have written some of its entries.
 - `hazelcast.client.invocation.backoff.timeout.millis`: Controls the maximum timeout in milliseconds to wait for an invocation space to be available. If an invocation can't be made because there are too many pending invocations, then an exponential backoff is done to give the system time to deal with the backlog of invocations. This property controls how long an invocation is allowed to wait before getting `hazelcast_overload`. When set to -1 then `hazelcast_overload` is thrown immediately without any waiting. This is the default value.
 
 For details of backpressure, see the [Back Pressure section](https://docs.hazelcast.com/hazelcast/latest/performance/back-pressure.html) in the Hazelcast Reference Manual.

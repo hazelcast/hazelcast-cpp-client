@@ -230,8 +230,10 @@ public:
     {
     }
 
-    /// The next result does not need the invocation
-    void set_owner(std::shared_ptr<void>) override {}
+    void set_owner(std::shared_ptr<spi::impl::result_owner> owner) override
+    {
+        to_->set_owner(std::move(owner));
+    }
 
     bool is_needed_without_future() const override { return true; }
 

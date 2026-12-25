@@ -170,7 +170,8 @@ private:
         return reinterpret_cast<slot*>(aligned);
     }
 
-    /// Held for a few instructions only
+    /// Held for a short time only: at most for a lookup in the map, or while a
+    /// snapshot adds the invocation
     class slot_lock
     {
     public:
