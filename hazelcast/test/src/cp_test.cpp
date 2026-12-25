@@ -918,6 +918,29 @@ TEST_F(basic_lock_test, test_lock_auto_release_on_client_shutdown)
        response.success && response.result == "0"));
 }
 
+TEST_F(basic_lock_test, test_shutdown_when_call_limit_is_reached)
+{
+    auto config = get_client_config();
+    config.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    auto c = hazelcast::new_client(std::move(config)).get();
+    auto l =
+      c.get_cp_subsystem().get_lock(get_test_name() + "@cp_test_group").get();
+
+    // client_ holds the lock, so the lock() of c opens a CP session and waits.
+    // It is the one call that c may have in flight.
+    cp_structure_->lock().get();
+    auto waiting = l->lock();
+    ASSERT_THROW(l->is_locked().get(), exception::hazelcast_overload);
+
+    // closing the CP session needs a call, which the limit refuses
+    c.shutdown().get();
+
+    // the shutdown went on and closed the connections
+    ASSERT_EQ(boost::future_status::ready,
+              waiting.wait_for(boost::chrono::seconds(30)));
+    ASSERT_THROW(waiting.get(), exception::hazelcast_client_not_active);
+}
+
 TEST_F(basic_lock_test, test_equality_operator)
 {
     auto fenced_locked_1 =

@@ -16,6 +16,7 @@
 
 #include <boost/thread/shared_lock_guard.hpp>
 #include <boost/container_hash/hash.hpp>
+#include <boost/format.hpp>
 
 #include "hazelcast/cp/cp_impl.h"
 #include "hazelcast/cp/cp.h"
@@ -25,6 +26,7 @@
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 #include "hazelcast/client/proxy/SerializingProxy.h"
+#include "hazelcast/logger.h"
 
 namespace hazelcast {
 namespace cp {
@@ -246,7 +248,18 @@ proxy_session_manager::shutdown()
 
     std::vector<boost::future<client::protocol::ClientMessage>> invocations;
     for (const auto& s : sessions_) {
-        invocations.emplace_back(close_session(s.first, s.second.id));
+        try {
+            invocations.emplace_back(close_session(s.first, s.second.id));
+        } catch (std::exception& e) {
+            // The request is not sent, for example when the limit of
+            // concurrent calls is reached. The CP group closes the session
+            // when it expires.
+            HZ_LOG(client_.get_logger(),
+                   warning,
+                   boost::str(boost::format("Could not close the CP session "
+                                            "%1% of the group %2%. %3%") %
+                              s.second.id % s.first.name % e.what()));
+        }
     }
 
     auto waiting_future =

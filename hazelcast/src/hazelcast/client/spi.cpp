@@ -410,32 +410,41 @@ lifecycle_service::shutdown()
         shutdown_completed_latch_.wait();
         return;
     }
-    try {
-        fire_lifecycle_event(lifecycle_event::SHUTTING_DOWN);
-        client_context_.get_proxy_session_manager().shutdown();
-        client_context_.get_clientstatistics().shutdown();
-        client_context_.get_proxy_manager().destroy();
-        client_context_.get_connection_manager().shutdown();
-        client_context_.get_client_cluster_service().shutdown();
-        client_context_.get_invocation_service().shutdown();
-        client_context_.get_client_listener_service().shutdown();
-        client_context_.get_near_cache_manager().destroy_all_near_caches();
-        fire_lifecycle_event(lifecycle_event::SHUTDOWN);
-        client_context_.get_client_execution_service().shutdown();
-        // The threads which run what follows a call have ended
-        client_context_.get_proxy_manager().release_proxies();
-        client_context_.get_serialization_service().dispose();
-        shutdown_completed_latch_.count_down();
-    } catch (std::exception& e) {
-        HZ_LOG(
-          client_context_.get_logger(),
-          info,
-          boost::str(
-            boost::format(
-              "An exception occured during LifecycleService shutdown. %1%") %
-            e.what()));
-        shutdown_completed_latch_.count_down();
-    }
+    logger& lg = client_context_.get_logger();
+    // Every step runs, also when a step before it has thrown: the later steps
+    // stop and join the threads of the client.
+    auto step = [&lg](const std::function<void()>& run) {
+        try {
+            run();
+        } catch (std::exception& e) {
+            HZ_LOG(lg,
+                   warning,
+                   boost::str(boost::format("An exception occured during "
+                                            "LifecycleService shutdown. %1%") %
+                              e.what()));
+        } catch (...) {
+            HZ_LOG(lg,
+                   warning,
+                   "An unknown exception occured during LifecycleService "
+                   "shutdown.");
+        }
+    };
+    auto& ctx = client_context_;
+    step([&]() { fire_lifecycle_event(lifecycle_event::SHUTTING_DOWN); });
+    step([&]() { ctx.get_proxy_session_manager().shutdown(); });
+    step([&]() { ctx.get_clientstatistics().shutdown(); });
+    step([&]() { ctx.get_proxy_manager().destroy(); });
+    step([&]() { ctx.get_connection_manager().shutdown(); });
+    step([&]() { ctx.get_client_cluster_service().shutdown(); });
+    step([&]() { ctx.get_invocation_service().shutdown(); });
+    step([&]() { ctx.get_client_listener_service().shutdown(); });
+    step([&]() { ctx.get_near_cache_manager().destroy_all_near_caches(); });
+    step([&]() { fire_lifecycle_event(lifecycle_event::SHUTDOWN); });
+    step([&]() { ctx.get_client_execution_service().shutdown(); });
+    // The threads which run what follows a call have ended
+    step([&]() { ctx.get_proxy_manager().release_proxies(); });
+    step([&]() { ctx.get_serialization_service().dispose(); });
+    shutdown_completed_latch_.count_down();
 }
 
 boost::uuids::uuid
