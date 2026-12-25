@@ -2643,6 +2643,19 @@ TEST_F(FlakeIdGeneratorApiTest, testStartingValue)
     ASSERT_NO_THROW(flake_id_generator_->new_id().get());
 }
 
+TEST_F(FlakeIdGeneratorApiTest, new_id_after_shutdown_throws)
+{
+    auto hz = new_client(get_config()).get();
+    auto generator = hz.get_flake_id_generator(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto id = generator->new_id();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
 TEST_F(FlakeIdGeneratorApiTest, testSmoke)
 {
     boost::latch startLatch(1);
@@ -2761,6 +2774,215 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     // duplicates would shrink the set below the expected count
     EXPECT_EQ(static_cast<size_t>(num_threads) * ids_in_thread, ids.size());
     return ids;
+}
+
+TEST(HzThreadPoolTest, submit_on_a_closed_pool_runs_the_work)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+
+    bool ran = false;
+    pool.submit([&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+TEST(HzThreadPoolTest, submit_after_waits_for_the_delay)
+{
+    util::hz_thread_pool pool(1);
+    boost::latch done(1);
+    auto start = std::chrono::steady_clock::now();
+
+    pool.submit_after(std::chrono::milliseconds(50),
+                      [&done]() { done.count_down(); });
+
+    ASSERT_OPEN_EVENTUALLY(done);
+    ASSERT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(50));
+}
+
+TEST(HzThreadPoolTest, close_waits_for_delayed_work)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<bool> ran{ false };
+    pool.submit_after(std::chrono::milliseconds(200), [&ran]() { ran = true; });
+
+    pool.close();
+
+    ASSERT_TRUE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, submit_during_close_loses_no_work)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        util::hz_thread_pool pool(1);
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit([&ran]() { ++ran; });
+                pool.submit_after(std::chrono::milliseconds(0),
+                                  [&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        pool.close();
+        submitter.join();
+
+        ASSERT_EQ(2 * WORK_COUNT, ran.load()) << "round " << round;
+    }
+}
+
+TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_closes)
+{
+    // shared: a deadlocked thread must not outlive them
+    auto pool = std::make_shared<util::hz_thread_pool>(1);
+    auto done = std::make_shared<boost::latch>(1);
+    pool->submit([pool, done]() {
+        while (!pool->closed()) {
+            std::this_thread::yield();
+        }
+        pool->submit([pool, done]() {
+            pool->close();
+            done->count_down();
+        });
+    });
+    std::thread closer([pool]() { pool->close(); });
+
+    bool finished = done->wait_for(boost::chrono::seconds(120)) ==
+                    boost::cv_status::no_timeout;
+    if (finished) {
+        closer.join();
+    } else {
+        closer.detach();
+    }
+
+    ASSERT_TRUE(finished);
+}
+
+TEST(HzThreadPoolTest, destroying_the_pool_does_not_wait_for_delayed_work)
+{
+    std::atomic<bool> ran{ false };
+    {
+        util::hz_thread_pool pool(1);
+        pool.submit_after(std::chrono::seconds(30), [&ran]() { ran = true; });
+    }
+
+    ASSERT_FALSE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain. It fails on
+// macOS only: a destroyed lock still works with libstdc++.
+TEST(HzThreadPoolTest, work_can_use_the_pool_while_it_is_destroyed)
+{
+    constexpr int ROUNDS = 2000;
+    constexpr int WORK_COUNT = 200;
+    for (int round = 0; round < ROUNDS; ++round) {
+        boost::latch started(1);
+        util::hz_thread_pool pool(1);
+        pool.submit([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit([]() {});
+            }
+        });
+        started.wait();
+    }
+}
+
+TEST(HzThreadPoolTest, running_work_can_use_the_executor_during_destruction)
+{
+    boost::latch started(1);
+    util::hz_thread_pool pool(1);
+    pool.submit([&]() {
+        started.count_down();
+        while (!pool.closed()) {
+            std::this_thread::yield();
+        }
+        // lets the destructor go on, so it must wait for this work
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        boost::asio::post(pool.get_executor(), []() {});
+    });
+    started.wait();
+}
+
+// A regression in the lifetime of the lock shows on macOS only, see above.
+TEST(HzThreadPoolTest, queued_work_can_use_the_pool_while_it_is_destroyed)
+{
+    boost::future<void> result;
+    {
+        util::hz_thread_pool pool(1);
+        // keeps the only thread busy until the pool stops, so the task stays
+        // queued
+        pool.submit([&pool]() {
+            auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!pool.closed() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        });
+        boost::packaged_task<void()> queued([]() {});
+        result = queued.get_future().then(
+          pool, [](boost::future<void> f) { f.get(); });
+        pool.submit(std::move(queued));
+    }
+
+    ASSERT_EQ(boost::future_status::ready,
+              result.wait_for(boost::chrono::seconds(120)));
+}
+
+// With one ID per batch some callers lose the race for it and must retry. The
+// race is not forced, but 100 rounds make it near certain. Each lost race nests
+// on the caller's stack, so a round has few calls to keep the stack small.
+TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
+{
+    constexpr int ROUNDS = 100;
+    constexpr int NUM_THREADS = 4;
+    constexpr int IDS_IN_THREAD = 10;
+    for (int round = 0; round < ROUNDS; ++round) {
+        util::hz_thread_pool pool(1);
+        pool.close();
+        auto supplier = std::make_shared<sequential_batch_supplier>();
+        impl::auto_batcher batcher(
+          1, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
+              return (*supplier)(s);
+          });
+
+        std::atomic<int> incomplete{ 0 };
+        std::mutex ids_mutex;
+        std::unordered_set<int64_t> ids;
+        boost::latch start(NUM_THREADS);
+        std::vector<std::thread> threads;
+        for (int i = 0; i < NUM_THREADS; ++i) {
+            threads.emplace_back([&]() {
+                start.count_down_and_wait();
+                for (int j = 0; j < IDS_IN_THREAD; ++j) {
+                    // the work ran on this thread, so the ID is ready already
+                    auto id = batcher.new_id();
+                    if (!id.is_ready()) {
+                        ++incomplete;
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> guard(ids_mutex);
+                    ids.insert(id.get());
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+
+        ASSERT_EQ(0, incomplete.load()) << "round " << round;
+        ASSERT_EQ(static_cast<size_t>(NUM_THREADS) * IDS_IN_THREAD, ids.size())
+          << "round " << round;
+    }
 }
 
 TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
