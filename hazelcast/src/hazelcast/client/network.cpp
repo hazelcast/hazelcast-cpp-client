@@ -179,6 +179,7 @@ ClientConnectionManagerImpl::start()
 void
 ClientConnectionManagerImpl::schedule_connect_to_all_members()
 {
+    std::lock_guard<std::mutex> guard(connect_to_members_timer_mutex_);
     if (!client_.get_lifecycle_service().is_running()) {
         return;
     }
@@ -203,6 +204,7 @@ ClientConnectionManagerImpl::shutdown()
     }
 
     if (connect_to_members_timer_) {
+        std::lock_guard<std::mutex> guard(connect_to_members_timer_mutex_);
         connect_to_members_timer_->cancel();
     }
 
@@ -1661,7 +1663,7 @@ void
 HeartbeatManager::shutdown()
 {
     if (timer_) {
-        timer_->cancel();
+        client_.get_client_execution_service().cancel(timer_);
         // Release the timer while the execution service's thread pool is still
         // alive. The timer holds an executor reference into that pool; if we
         // defer releasing it to the HeartbeatManager destructor the pool will
