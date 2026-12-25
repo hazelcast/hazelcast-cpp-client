@@ -1232,12 +1232,12 @@ auto_batcher::try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p)
               return;
           }
           // More concurrent waiters than the batch could serve: retry from
-          // an empty stack (async analogue of Java's for(;;)). Posting, rather
-          // than calling try_get_id inline, also covers the case where the
-          // next fetch is already complete and a sync continuation would run
-          // immediately on this thread.
-          boost::asio::post(executor_.get_executor(),
-                            [this, p]() { try_get_id(p); });
+          // an empty stack (async analogue of Java's for(;;)). Submitting,
+          // rather than calling try_get_id inline, also covers the case where
+          // the next fetch is already complete and a sync continuation would
+          // run immediately on this thread. A closed executor does run it
+          // inline; the next fetch then fails and ends the retries.
+          executor_.submit([this, p]() { try_get_id(p); });
       });
 
     if (fetched) {
