@@ -24,7 +24,6 @@
 #include <boost/asio/thread_pool.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
-#include <boost/asio/steady_timer.hpp>
 
 #include "hazelcast/util/Sync.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
@@ -206,8 +205,6 @@ private:
      */
     std::atomic<std::chrono::steady_clock::time_point>
       pending_response_received_time_;
-
-    std::shared_ptr<boost::asio::steady_timer> retry_timer_;
 
     ClientInvocation(
       spi::ClientContext& client_context,

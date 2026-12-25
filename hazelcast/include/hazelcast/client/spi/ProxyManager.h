@@ -102,11 +102,17 @@ public:
     void destroy();
 
     /**
-     * Waits for the proxies that are being created and drops all of them. The
-     * connections have to be closed, which makes the calls of the creations
-     * end, and the user executor has to run.
+     * Waits for the proxies that are being created and takes all of them out
+     * of use. The connections have to be closed, which makes the calls of the
+     * creations end, and the user executor has to run. The proxies stay alive
+     * until release_proxies: the calls in flight fail later in the shutdown of
+     * the client, and what runs then may use the proxy of the call, which the
+     * application need not have kept.
      */
     void clear();
+
+    /// Called when no thread is left that could run what follows a call
+    void release_proxies();
 
 private:
     boost::future<void> initialize(
@@ -126,6 +132,8 @@ private:
     proxy_map proxies_;
     std::recursive_mutex lock_;
     ClientContext& client_;
+    /// Shut down, but not released yet
+    proxy_map shut_down_proxies_;
 };
 } // namespace spi
 } // namespace client
