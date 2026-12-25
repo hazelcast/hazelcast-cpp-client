@@ -146,6 +146,42 @@ ClientTest::default_server_factory()
     return factory;
 }
 
+short_lived_client::short_lived_client(client_config config)
+  : client_(
+      new hazelcast_client(hazelcast::new_client(std::move(config)).get()))
+  , impl_(spi::ClientContext(*client_).get_hazelcast_client_implementation())
+{
+}
+
+short_lived_client::~short_lived_client() = default;
+
+hazelcast_client*
+short_lived_client::operator->() const
+{
+    return client_.get();
+}
+
+hazelcast_client&
+short_lived_client::operator*() const
+{
+    return *client_;
+}
+
+void
+short_lived_client::destroy(bool shutdown_first)
+{
+    if (shutdown_first) {
+        client_->shutdown().get();
+    }
+    client_.reset();
+}
+
+bool
+short_lived_client::freed() const
+{
+    return impl_.expired();
+}
+
 } // namespace test
 } // namespace client
 } // namespace hazelcast

@@ -256,6 +256,37 @@ TEST_F(basic_atomic_long_test, test_multiple_destroy)
     ASSERT_NO_THROW(cp_structure_->destroy().get());
 }
 
+TEST_F(basic_atomic_long_test, test_call_after_the_client_is_gone)
+{
+    const std::string name = get_test_name() + "_gone@cp_test_group";
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        short_lived_client hz(get_client_config());
+        auto value = hz->get_cp_subsystem().get_atomic_long(name).get();
+        value->set(5).get();
+        // the client keeps its locks, and the lock has a session
+        auto lock = hz->get_cp_subsystem().get_lock(name).get();
+        lock->lock().get();
+        lock->unlock().get();
+
+        hz.destroy(shutdown_first);
+        // otherwise the objects would use freed memory
+        ASSERT_FALSE(hz.freed());
+
+        ASSERT_THROWS_NOT_ACTIVE(value->get());
+        ASSERT_THROWS_NOT_ACTIVE(lock->is_locked());
+        // the session manager refuses it before a call is made
+        ASSERT_THROW(lock->try_lock(),
+                     exception::hazelcast_instance_not_active);
+
+        value.reset();
+        ASSERT_FALSE(hz.freed());
+        lock.reset();
+        ASSERT_TRUE(hz.freed());
+    }
+}
+
 class basic_atomic_ref_test : public cp_test<hazelcast::cp::atomic_reference>
 {
 protected:
@@ -916,6 +947,60 @@ TEST_F(basic_lock_test, test_lock_auto_release_on_client_shutdown)
                                                       script.str().c_str(),
                                                       Lang::JAVASCRIPT),
        response.success && response.result == "0"));
+}
+
+TEST_F(basic_lock_test, test_lock_created_after_shutdown_is_not_kept)
+{
+    const std::string name = get_test_name();
+    const auto group_id = cp_structure_->get_group_id();
+    short_lived_client hz(get_client_config());
+    spi::ClientContext context(*hz);
+    // as the factory of the client, which a test cannot reach
+    hazelcast::cp::raft_proxy_factory factory(context);
+
+    auto kept = factory.create_fenced_lock(
+      hazelcast::cp::raft_group_id(group_id), name, name);
+    ASSERT_EQ(2, kept.use_count());
+
+    hz->shutdown().get();
+    factory.release_locks();
+    ASSERT_EQ(1, kept.use_count());
+
+    // where the continuation of a get_lock() can get to after the shutdown
+    auto late = factory.create_fenced_lock(
+      hazelcast::cp::raft_group_id(group_id), name, name);
+    ASSERT_NE(kept, late);
+    ASSERT_EQ(1, late.use_count());
+}
+
+TEST_F(basic_lock_test, test_client_is_freed_when_call_limit_is_reached)
+{
+    auto config = get_client_config();
+    config.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    short_lived_client hz(std::move(config));
+    auto lock =
+      hz->get_cp_subsystem().get_lock(get_test_name() + "@cp_test_group").get();
+
+    // client_ holds the lock, so the lock() of hz opens a CP session and
+    // waits. It is the one call that hz may have in flight.
+    cp_structure_->lock().get();
+    auto waiting = lock->lock();
+    ASSERT_THROW(lock->is_locked().get(), exception::hazelcast_overload);
+    ASSERT_NE(
+      ::hazelcast::cp::internal::session::proxy_session_manager::NO_SESSION_ID,
+      spi::ClientContext(*hz).get_proxy_session_manager().get_session(
+        lock->get_group_id()));
+
+    // closing the CP session needs a call, which the limit refuses
+    hz.destroy(false);
+    ASSERT_FALSE(hz.freed());
+
+    // the steps after it have closed the connections
+    ASSERT_EQ(boost::future_status::ready,
+              waiting.wait_for(boost::chrono::seconds(30)));
+    ASSERT_THROW(waiting.get(), exception::hazelcast_client_not_active);
+    lock.reset();
+    ASSERT_TRUE(hz.freed());
 }
 
 TEST_F(basic_lock_test, test_equality_operator)
