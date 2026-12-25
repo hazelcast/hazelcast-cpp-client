@@ -55,7 +55,9 @@ protected:
     SerializingProxy(spi::ClientContext& context,
                      const std::string& object_name);
 
-    boost::future<protocol::ClientMessage> invoke(
+    virtual ~SerializingProxy() = default;
+
+    virtual boost::future<protocol::ClientMessage> invoke(
       protocol::ClientMessage& request);
 
     boost::future<protocol::ClientMessage> invoke_on_connection(
