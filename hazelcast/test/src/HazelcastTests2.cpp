@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -235,6 +236,29 @@ namespace test {
 TEST(ClientUtilTest, testAvailableCoreCount)
 {
     ASSERT_GT(hazelcast::util::get_available_core_count(), 0);
+}
+
+TEST(ClientUtilTest, a_random_choice_does_not_depend_on_a_seed_of_the_program)
+{
+    // With the same seed for rand(), as in every process that sets none
+    auto choices = [] {
+        srand(1);
+        std::vector<int32_t> result;
+        for (int i = 0; i < 100; ++i) {
+            result.push_back(hazelcast::util::random_below(3));
+        }
+        return result;
+    };
+    auto first = choices();
+    ASSERT_NE(first, choices());
+    std::vector<int32_t> of_another_thread;
+    std::thread([&]() { of_another_thread = choices(); }).join();
+    ASSERT_NE(first, of_another_thread);
+
+    // Each of them is chosen, and nothing else
+    std::sort(first.begin(), first.end());
+    first.erase(std::unique(first.begin(), first.end()), first.end());
+    ASSERT_EQ((std::vector<int32_t>{ 0, 1, 2 }), first);
 }
 
 TEST(ClientUtilTest, testStringUtilTimeToString)

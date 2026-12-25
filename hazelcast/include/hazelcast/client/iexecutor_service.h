@@ -28,6 +28,7 @@
 #include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/spi/impl/ClientInvocation.h"
 #include "hazelcast/util/exception_util.h"
+#include "hazelcast/util/Util.h"
 #include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 
 // CODECs
@@ -163,7 +164,7 @@ public:
                  const member_selector& member_selector)
     {
         std::vector<member> members = select_members(member_selector);
-        int selectedMember = rand() % (int)members.size();
+        int selectedMember = util::random_below((int32_t)members.size());
         execute_on_member<HazelcastSerializable>(command,
                                                  members[selectedMember]);
     }
@@ -397,7 +398,7 @@ public:
                                const member_selector& member_selector)
     {
         std::vector<member> members = select_members(member_selector);
-        int selectedMember = rand() % (int)members.size();
+        int selectedMember = util::random_below((int32_t)members.size());
         return submit_to_member<HazelcastSerializable, T>(
           task, members[selectedMember]);
     }

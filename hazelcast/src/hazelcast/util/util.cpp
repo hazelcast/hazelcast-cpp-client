@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <thread>
 
@@ -461,6 +462,13 @@ current_time_nanos()
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+int32_t
+random_below(int32_t bound)
+{
+    static thread_local std::minstd_rand generator{ std::random_device{}() };
+    return std::uniform_int_distribution<int32_t>(0, bound - 1)(generator);
 }
 
 int32_t
