@@ -73,9 +73,8 @@ HAZELCAST_API int64_t
 current_time_nanos();
 
 /**
- * Not rand(): the program has to seed that one. Without a seed every client
- * process makes the same choices, for instance of the member that it uses for a
- * PN counter.
+ * Returns a random number below the bound. The generator belongs to the
+ * calling thread and has a random seed of its own, unlike rand().
  *
  * @param bound greater than 0
  * @return a random number from 0 up to, but without, the bound

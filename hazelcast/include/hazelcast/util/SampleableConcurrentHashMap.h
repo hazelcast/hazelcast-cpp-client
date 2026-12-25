@@ -234,7 +234,7 @@ private:
           const SampleableConcurrentHashMap<K, V, KS, VS>& sampleable_map)
           : max_entry_count_(max_count)
           , random_number_(
-              util::random_below(std::numeric_limits<int32_t>::max()))
+              util::random_below((std::numeric_limits<int32_t>::max)()))
           , returned_entry_count_(0)
           , current_index_(-1)
           , reached_to_end_(false)

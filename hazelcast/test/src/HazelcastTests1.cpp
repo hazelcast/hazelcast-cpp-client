@@ -16,9 +16,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <ostream>
+#include <set>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -2126,6 +2129,31 @@ TEST_F(ClientPNCounterConsistencyLostTest,
     pnCounter->reset().get();
 
     pnCounter->add_and_get(5).get();
+
+    hz.shutdown().get();
+}
+
+TEST_F(ClientPNCounterConsistencyLostTest, the_replica_is_chosen_at_random)
+{
+    HazelcastServerFactory factory(
+      "hazelcast/test/resources/hazelcast-pncounter-consistency-lost-test.xml");
+    HazelcastServer instance(factory);
+    HazelcastServer instance2(factory);
+
+    client_config config;
+    config.set_cluster_name("consistency-lost-dev");
+    hazelcast_client hz{ hazelcast::new_client(std::move(config)).get() };
+
+    std::set<boost::uuids::uuid> replicas;
+    for (int i = 0; i < 40; ++i) {
+        auto counter = hz.get_pn_counter("counter-" + std::to_string(i)).get();
+        // The same seed for rand(), as in every process that sets none
+        srand(1);
+        counter->get().get();
+        replicas.insert(
+          get_current_target_replica_address(counter)->get_uuid());
+    }
+    ASSERT_EQ(2U, replicas.size());
 
     hz.shutdown().get();
 }

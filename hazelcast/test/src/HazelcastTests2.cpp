@@ -18,8 +18,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <ostream>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <boost/thread/barrier.hpp>
@@ -49,6 +52,7 @@
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/concurrent/locks/LockSupport.h>
 #include <hazelcast/util/MurmurHash3.h>
+#include <hazelcast/util/SampleableConcurrentHashMap.h>
 #include <hazelcast/util/Util.h>
 #include <hazelcast/client/big_decimal.h>
 
@@ -249,16 +253,47 @@ TEST(ClientUtilTest, a_random_choice_does_not_depend_on_a_seed_of_the_program)
         }
         return result;
     };
+    // The generator of a new thread has given no number yet, so two new
+    // threads show a generator that has the same seed in every thread
     auto first = choices();
-    ASSERT_NE(first, choices());
-    std::vector<int32_t> of_another_thread;
-    std::thread([&]() { of_another_thread = choices(); }).join();
-    ASSERT_NE(first, of_another_thread);
+    std::vector<int32_t> second, third;
+    std::thread([&]() { second = choices(); }).join();
+    std::thread([&]() { third = choices(); }).join();
+    ASSERT_NE(first, second);
+    ASSERT_NE(first, third);
+    ASSERT_NE(second, third);
 
     // Each of them is chosen, and nothing else
     std::sort(first.begin(), first.end());
     first.erase(std::unique(first.begin(), first.end()), first.end());
     ASSERT_EQ((std::vector<int32_t>{ 0, 1, 2 }), first);
+}
+
+TEST(ClientUtilTest, the_samples_of_a_map_start_at_a_random_entry)
+{
+    // The map asks whether a value can expire, so the value has a virtual
+    // function
+    struct value
+    {
+        virtual ~value() = default;
+    };
+    hazelcast::util::SampleableConcurrentHashMap<int, value, int, value> map(
+      100);
+    for (int i = 0; i < 100; ++i) {
+        map.put(std::make_shared<int>(i), std::make_shared<value>());
+    }
+
+    std::set<int> first_samples;
+    for (int i = 0; i < 40; ++i) {
+        // The same seed for rand(), as in every process that sets none
+        srand(1);
+        auto samples = map.get_random_samples(1);
+        ASSERT_TRUE(samples);
+        auto it = samples->iterator();
+        ASSERT_TRUE(it->has_next());
+        first_samples.insert(*it->next()->get_entry_key());
+    }
+    ASSERT_GT(first_samples.size(), 1U);
 }
 
 TEST(ClientUtilTest, testStringUtilTimeToString)
