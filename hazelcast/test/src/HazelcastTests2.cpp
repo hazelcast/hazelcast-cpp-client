@@ -550,6 +550,38 @@ TEST_F(ConfiguredBehaviourTest, testAsyncStartTrueNoCluster_thenShutdown)
     client.shutdown().get();
 }
 
+TEST_F(ConfiguredBehaviourTest, testShutdownWhenLifecycleListenerThrows)
+{
+    std::atomic<bool> shutdown_fired{ false };
+    client_config_.get_connection_strategy_config().set_async_start(true);
+    client_config_.add_listener(
+      lifecycle_listener()
+        .on_shutting_down([]() { throw std::runtime_error("expected"); })
+        .on_shutdown([&shutdown_fired]() { shutdown_fired = true; }));
+    hazelcast_client client(new_client(std::move(client_config_)).get());
+
+    client.shutdown().get();
+
+    // the shutdown went on after the listener
+    ASSERT_TRUE(shutdown_fired);
+}
+
+TEST_F(ConfiguredBehaviourTest, testShutdownWhenLifecycleListenerThrowsAnInt)
+{
+    std::atomic<bool> shutdown_fired{ false };
+    client_config_.get_connection_strategy_config().set_async_start(true);
+    client_config_.add_listener(
+      lifecycle_listener()
+        .on_shutting_down([]() { throw 1; })
+        .on_shutdown([&shutdown_fired]() { shutdown_fired = true; }));
+    hazelcast_client client(new_client(std::move(client_config_)).get());
+
+    ASSERT_NO_THROW(client.shutdown().get());
+
+    // the shutdown went on after the listener
+    ASSERT_TRUE(shutdown_fired);
+}
+
 TEST_F(ConfiguredBehaviourTest, testAsyncStartTrue)
 {
     boost::latch connectedLatch(1);
