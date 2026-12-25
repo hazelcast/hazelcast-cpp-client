@@ -1156,12 +1156,9 @@ TEST_F(LifecycleListenerThreadTest,
                                          seen->note("shutdown");
                                      }));
 
-    std::unique_ptr<boost::future<void>> done(
-      new boost::future<void>(client->shutdown()));
-    if (done->wait_for(limit()) != boost::future_status::ready) {
-        // Neither the future nor the client can be destroyed. Leave them
-        // behind, so that the tests that follow run.
-        (void)done.release();
+    if (client->shutdown().wait_for(limit()) != boost::future_status::ready) {
+        // The client cannot be destroyed: that waits for the shutdown. Leave
+        // it behind, so that the tests that follow run.
         (void)client.release();
         FAIL() << "The shutdown did not end";
     }
@@ -1173,34 +1170,56 @@ TEST_F(LifecycleListenerThreadTest,
        a_listener_can_drop_the_last_copy_of_the_client)
 {
     HazelcastServer member(default_server_factory());
-    auto seen = std::make_shared<events>();
+    // The logger of the client holds the only copy, so this object is gone
+    // when the client is
+    auto held_by_logger = std::make_shared<int>(0);
+    std::weak_ptr<int> client_alive = held_by_logger;
+    auto config = get_config();
+    config.get_logger_config().handler([held_by_logger](const std::string&,
+                                                        const std::string&,
+                                                        logger::level,
+                                                        const std::string&) {});
+    held_by_logger.reset();
     auto holder = std::make_shared<std::unique_ptr<hazelcast_client>>(
-      new_client_on_heap(get_config()));
+      new_client_on_heap(std::move(config)));
+    ASSERT_FALSE(client_alive.expired());
+
     // The client keeps the listener, and so this object, until it is
     // destroyed and the thread that calls the listeners has ended
     auto held_by_client = std::make_shared<int>(0);
     std::weak_ptr<int> listener_alive = held_by_client;
+    auto calls_without_client = std::make_shared<std::atomic<int>>(0);
+    auto count = [client_alive, calls_without_client]() {
+        return [client_alive, calls_without_client]() {
+            if (client_alive.expired()) {
+                ++*calls_without_client;
+            }
+        };
+    };
     (*holder)->add_lifecycle_listener(
       lifecycle_listener()
-        .on_disconnected([holder, seen, held_by_client]() {
-            // destroys the client
+        .on_disconnected([holder, held_by_client]() {
+            // Destroys the client, unless one of its threads holds it at
+            // this moment: then that thread destroys it, and the listeners
+            // are called for its shutdown before it is gone.
             holder->reset();
-            seen->note("disconnected");
+            // The logger of the client can be gone. Only AddressSanitizer
+            // sees a use of it.
+            throw std::runtime_error("thrown after the last copy is gone");
         })
-        .on_shutting_down(note(seen, "shutting down"))
-        .on_shutdown(note(seen, "shutdown")));
+        .on_shutting_down(count())
+        .on_shutdown(count()));
     held_by_client.reset();
     // Only the listener holds the client now
     holder.reset();
 
     member.shutdown();
 
-    ASSERT_EQ(boost::cv_status::no_timeout,
-              seen->shutdown_seen.wait_for(limit()));
-    ASSERT_EQ(
-      (std::vector<std::string>{ "disconnected", "shutting down", "shutdown" }),
-      seen->get());
     ASSERT_TRUE_EVENTUALLY(listener_alive.expired());
+    ASSERT_TRUE_EVENTUALLY(client_alive.expired());
+    // No listener is called when the client is destroyed: it could use the
+    // client
+    ASSERT_EQ(0, *calls_without_client);
 }
 
 TEST_F(LifecycleListenerThreadTest,
@@ -1272,39 +1291,299 @@ TEST_F(LifecycleListenerThreadTest,
     HazelcastServer member(default_server_factory());
     auto client = new_client(get_config()).get();
 
-    struct removed_listener
+    struct removed_listener : gate
     {
-        boost::latch entered{ 1 };
-        boost::latch removal_started{ 1 };
         std::atomic<bool> running{ false };
         std::atomic<int> calls{ 0 };
     };
     auto listener = std::make_shared<removed_listener>();
+    auto release_at_the_end = gate::release_at_the_end(listener);
     auto count = [listener]() { return [listener]() { ++listener->calls; }; };
-    auto id = client.add_lifecycle_listener(
-      lifecycle_listener()
-        .on_disconnected([listener]() {
-            ++listener->calls;
-            listener->running = true;
-            listener->entered.try_count_down();
-            listener->removal_started.wait_for(limit());
-            listener->running = false;
-        })
-        .on_shutting_down(count())
-        .on_shutdown(count()));
+    auto id = client.add_lifecycle_listener(lifecycle_listener()
+                                              .on_disconnected([listener]() {
+                                                  ++listener->calls;
+                                                  listener->running = true;
+                                                  listener->wait();
+                                                  listener->running = false;
+                                              })
+                                              .on_shutting_down(count())
+                                              .on_shutdown(count()));
 
     member.shutdown();
     ASSERT_EQ(boost::cv_status::no_timeout,
               listener->entered.wait_for(limit()));
 
-    // The listener returns when the removal starts, so the removal may have
-    // to wait for it
-    listener->removal_started.try_count_down();
-    ASSERT_TRUE(client.remove_lifecycle_listener(id));
+    auto removal = boost::async(boost::launch::async, [client, id]() mutable {
+        return client.remove_lifecycle_listener(id);
+    });
+    // That the removal waits can only be seen by waiting
+    ASSERT_EQ(boost::future_status::timeout,
+              removal.wait_for(boost::chrono::seconds(1)));
+    ASSERT_TRUE(listener->running);
+
+    listener->release();
+    ASSERT_EQ(boost::future_status::ready, removal.wait_for(limit()));
+    ASSERT_TRUE(removal.get());
     ASSERT_FALSE(listener->running);
 
     ASSERT_EQ(boost::future_status::ready, client.shutdown().wait_for(limit()));
     ASSERT_EQ(1, listener->calls);
+}
+
+TEST_F(LifecycleListenerThreadTest,
+       an_event_that_waits_is_for_the_listeners_of_the_time_it_was_fired)
+{
+    HazelcastServer member(default_server_factory());
+    auto client = new_client(get_config()).get();
+
+    struct blocked_listener : gate
+    {
+        std::atomic<bool> called{ false };
+        std::atomic<int> calls_of_removed{ 0 };
+        std::atomic<int> calls_of_added{ 0 };
+    };
+    auto blocked = std::make_shared<blocked_listener>();
+    auto release_at_the_end = gate::release_at_the_end(blocked);
+    client.add_lifecycle_listener(
+      lifecycle_listener().on_disconnected([blocked]() {
+          if (!blocked->called.exchange(true)) {
+              blocked->wait();
+          }
+      }));
+    auto removed =
+      client.add_lifecycle_listener(lifecycle_listener().on_connected(
+        [blocked]() { ++blocked->calls_of_removed; }));
+
+    member.shutdown();
+    HazelcastServer member2(default_server_factory());
+    ASSERT_EQ(boost::cv_status::no_timeout, blocked->entered.wait_for(limit()));
+    // The client sets this state and fires CLIENT_CONNECTED with one lock
+    // held, which this call takes. So the event waits behind the listener
+    // that blocks from here on.
+    ASSERT_TRUE_EVENTUALLY(spi::ClientContext(client)
+                             .get_connection_manager()
+                             .client_initialized_on_cluster());
+
+    ASSERT_TRUE(client.remove_lifecycle_listener(removed));
+    client.add_lifecycle_listener(lifecycle_listener().on_connected(
+      [blocked]() { ++blocked->calls_of_added; }));
+
+    blocked->release();
+    ASSERT_EQ(boost::future_status::ready, client.shutdown().wait_for(limit()));
+    ASSERT_EQ(0, blocked->calls_of_removed);
+    ASSERT_EQ(0, blocked->calls_of_added);
+}
+
+TEST_F(LifecycleListenerThreadTest,
+       new_client_waits_for_the_listeners_of_the_start)
+{
+    HazelcastServer member(default_server_factory());
+    auto blocked = std::make_shared<gate>();
+    auto release_at_the_end = gate::release_at_the_end(blocked);
+    auto config = get_config();
+    config.add_listener(
+      lifecycle_listener().on_connected([blocked]() { blocked->wait(); }));
+
+    auto started = new_client(std::move(config));
+    ASSERT_EQ(boost::cv_status::no_timeout, blocked->entered.wait_for(limit()));
+    // That the start waits can only be seen by waiting
+    ASSERT_EQ(boost::future_status::timeout,
+              started.wait_for(boost::chrono::seconds(1)));
+
+    blocked->release();
+    ASSERT_EQ(boost::future_status::ready, started.wait_for(limit()));
+    auto client = started.get();
+    ASSERT_EQ(boost::future_status::ready, client.shutdown().wait_for(limit()));
+}
+
+TEST_F(LifecycleListenerThreadTest,
+       a_start_that_fails_calls_the_listeners_before_it_throws)
+{
+    auto seen = std::make_shared<events>();
+    auto config = get_config();
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(1));
+    config.add_listener(lifecycle_listener()
+                          .on_starting(note(seen, "starting"))
+                          .on_started(note(seen, "started"))
+                          .on_shutting_down(note(seen, "shutting down"))
+                          .on_shutdown(note(seen, "shutdown")));
+
+    // no member
+    ASSERT_THROW(new_client(std::move(config)).get(), exception::illegal_state);
+
+    ASSERT_EQ((std::vector<std::string>{
+                "starting", "started", "shutting down", "shutdown" }),
+              seen->get());
+}
+
+TEST_F(LifecycleListenerThreadTest,
+       the_executors_run_while_a_listener_of_the_shutdown_runs)
+{
+    HazelcastServer member(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto blocked = std::make_shared<gate>();
+    auto release_at_the_end = gate::release_at_the_end(blocked);
+    client.add_lifecycle_listener(
+      lifecycle_listener().on_shutdown([blocked]() { blocked->wait(); }));
+
+    auto done = client.shutdown();
+    ASSERT_EQ(boost::cv_status::no_timeout, blocked->entered.wait_for(limit()));
+    // That the shutdown waits can only be seen by waiting
+    ASSERT_EQ(boost::future_status::timeout,
+              done.wait_for(boost::chrono::seconds(1)));
+
+    // and it has not closed the executors: a task still runs
+    auto ran = std::make_shared<boost::latch>(1);
+    boost::asio::post(spi::ClientContext(client)
+                        .get_client_execution_service()
+                        .get_user_executor()
+                        .get_executor(),
+                      [ran]() { ran->count_down(); });
+    ASSERT_EQ(boost::cv_status::no_timeout, ran->wait_for(limit()));
+
+    blocked->release();
+    ASSERT_EQ(boost::future_status::ready, done.wait_for(limit()));
+}
+
+TEST_F(LifecycleListenerThreadTest,
+       a_second_shutdown_waits_for_the_listeners_of_the_first)
+{
+    HazelcastServer member(default_server_factory());
+    auto client = new_client_on_heap(get_config());
+    auto seen = std::make_shared<events>();
+    auto blocked = std::make_shared<gate>();
+    auto release_at_the_end = gate::release_at_the_end(blocked);
+    auto c = client.get();
+    client->add_lifecycle_listener(
+      lifecycle_listener()
+        .on_disconnected([c, seen, blocked]() {
+            // runs the shutdown, on this thread
+            c->shutdown();
+            blocked->wait();
+            seen->note("disconnected");
+        })
+        .on_shutting_down(note(seen, "shutting down"))
+        .on_shutdown(note(seen, "shutdown")));
+
+    member.shutdown();
+
+    if (blocked->entered.wait_for(limit()) != boost::cv_status::no_timeout) {
+        // The client cannot be shut down any more. Leave it behind, so that
+        // the tests that follow run.
+        (void)client.release();
+        FAIL() << "The shutdown that a listener asked for did not end";
+    }
+    auto done = client->shutdown();
+    // That the shutdown waits can only be seen by waiting
+    ASSERT_EQ(boost::future_status::timeout,
+              done.wait_for(boost::chrono::seconds(1)));
+
+    blocked->release();
+    ASSERT_EQ(boost::future_status::ready, done.wait_for(limit()));
+    ASSERT_EQ(
+      (std::vector<std::string>{ "disconnected", "shutting down", "shutdown" }),
+      seen->get());
+}
+
+TEST_F(LifecycleListenerThreadTest, a_shutdown_ends_the_call_of_a_listener)
+{
+    HazelcastServer member(default_server_factory());
+    auto config = get_config();
+    // The call of the listener has to end because of the shutdown, not
+    // because it times out
+    config.set_property("hazelcast.client.invocation.timeout.seconds", "600");
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(random_map_name()).get();
+
+    auto called = std::make_shared<std::atomic<bool>>(false);
+    auto calling = std::make_shared<boost::latch>(1);
+    auto result = std::make_shared<boost::promise<void>>();
+    auto call_ended = result->get_future();
+    client.add_lifecycle_listener(
+      lifecycle_listener().on_disconnected([map, called, calling, result]() {
+          if (called->exchange(true)) {
+              return;
+          }
+          try {
+              auto call = map->get<int, int>(1);
+              calling->try_count_down();
+              // The limit ends a run in which the shutdown does not end the
+              // call. The test has failed by then.
+              if (call.wait_for(boost::chrono::seconds(120)) !=
+                  boost::future_status::ready) {
+                  throw std::runtime_error("The call did not end");
+              }
+              call.get();
+              result->set_value();
+          } catch (...) {
+              result->set_exception(boost::current_exception());
+          }
+      }));
+
+    // No member is left, so the call of the listener waits
+    member.shutdown();
+    ASSERT_EQ(boost::cv_status::no_timeout, calling->wait_for(limit()));
+
+    ASSERT_EQ(boost::future_status::ready, client.shutdown().wait_for(limit()));
+    // The listener has returned when the shutdown is complete
+    ASSERT_EQ(boost::future_status::ready,
+              call_ended.wait_for(boost::chrono::seconds(0)));
+    ASSERT_THROW(call_ended.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(LifecycleListenerThreadTest,
+       what_a_listener_throws_is_logged_and_skips_no_listener)
+{
+    HazelcastServer member(default_server_factory());
+
+    struct log
+    {
+        std::mutex mutex;
+        std::vector<std::string> warnings;
+    };
+    auto logged = std::make_shared<log>();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto config = get_config();
+    config.get_logger_config()
+      .level(logger::level::warning)
+      .handler([logged](const std::string&,
+                        const std::string&,
+                        logger::level level,
+                        const std::string& message) {
+          if (level == logger::level::warning &&
+              message.find("lifecycle listener") != std::string::npos) {
+              std::lock_guard<std::mutex> lock(logged->mutex);
+              logged->warnings.push_back(message);
+          }
+      });
+    for (int i = 0; i < 2; ++i) {
+        config.add_listener(lifecycle_listener()
+                              .on_starting([calls]() {
+                                  ++*calls;
+                                  throw std::runtime_error("thrown in a test");
+                              })
+                              .on_started([calls]() {
+                                  ++*calls;
+                                  // not a std::exception
+                                  throw 1;
+                              }));
+    }
+
+    auto started = new_client(std::move(config));
+    // An exception of a listener that reaches the start leaves it waiting
+    ASSERT_EQ(boost::future_status::ready, started.wait_for(limit()));
+    auto client = started.get();
+
+    ASSERT_EQ(4, *calls);
+    ASSERT_EQ(boost::future_status::ready, client.shutdown().wait_for(limit()));
+    const std::string text = "A lifecycle listener threw an exception";
+    std::lock_guard<std::mutex> lock(logged->mutex);
+    ASSERT_EQ(
+      (std::vector<std::string>{
+        text + ": thrown in a test", text + ": thrown in a test", text, text }),
+      logged->warnings);
 }
 } // namespace test
 } // namespace client
