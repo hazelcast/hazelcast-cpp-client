@@ -96,11 +96,20 @@ public:
     void init();
 
     /**
-     * Shuts the proxies down. They stay alive until release_proxies: the calls
-     * in flight fail later in the shutdown of the client, and what runs then
-     * may use the proxy of the call, which the application need not have kept.
+     * Shuts the proxies down. It does not wait for the ones that are being
+     * created: a member that does not answer could keep it waiting for ever.
      */
     void destroy();
+
+    /**
+     * Waits for the proxies that are being created and takes all of them out
+     * of use. The connections have to be closed, which makes the calls of the
+     * creations end, and the user executor has to run. The proxies stay alive
+     * until release_proxies: the calls in flight fail later in the shutdown of
+     * the client, and what runs then may use the proxy of the call, which the
+     * application need not have kept.
+     */
+    void clear();
 
     /// Called when no thread is left that could run what follows a call
     void release_proxies();
