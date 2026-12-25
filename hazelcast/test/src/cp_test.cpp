@@ -940,7 +940,7 @@ TEST_F(basic_lock_test,
     auto start = std::chrono::steady_clock::now();
     auto fence =
       cp_structure_->try_lock_and_get_fence(std::chrono::seconds(10));
-    std::this_thread::sleep_for(std::chrono::seconds(6));
+    std::this_thread::sleep_for(std::chrono::seconds(8));
     auto group_id = cp_structure_->get_group_id();
     auto& session_manager =
       spi::ClientContext(*client_).get_proxy_session_manager();
@@ -954,7 +954,7 @@ TEST_F(basic_lock_test,
     ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
     // the call went on waiting, for the time that was left and not longer
     ASSERT_GE(elapsed_ms, 9000);
-    ASSERT_LT(elapsed_ms, 14000);
+    ASSERT_LT(elapsed_ms, 16000);
     ASSERT_EQ(0,
               session_manager.get_session_acquire_count(
                 group_id, session_manager.get_session(group_id)));

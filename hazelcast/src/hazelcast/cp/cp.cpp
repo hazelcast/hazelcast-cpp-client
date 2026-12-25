@@ -766,17 +766,15 @@ fenced_lock::try_lock_and_get_fence(int64_t thread_id,
 
                 // The session was closed. Try again with a new one for the
                 // time that is left. The future of that call is returned, so
-                // that no thread waits for it here.
-                if (timeout <= milliseconds::zero()) {
-                    return boost::make_ready_future(int64_t(INVALID_FENCE));
-                }
-                auto time_left = timeout - duration_cast<milliseconds>(
-                                             steady_clock::now() - start);
-                if (time_left <= milliseconds::zero()) {
+                // that no thread waits for it here. This nests one more
+                // future for each closed session, not for each attempt.
+                auto elapsed =
+                  duration_cast<milliseconds>(steady_clock::now() - start);
+                if (elapsed >= timeout) {
                     return boost::make_ready_future(int64_t(INVALID_FENCE));
                 }
                 return try_lock_and_get_fence(
-                  thread_id, invocation_uid, time_left);
+                  thread_id, invocation_uid, timeout - elapsed);
             })
       .unwrap();
 }
