@@ -931,9 +931,19 @@ TEST_F(basic_lock_test, test_shutdown_when_call_limit_is_reached)
     cp_structure_->lock().get();
     auto waiting = l->lock();
     ASSERT_THROW(l->is_locked().get(), exception::hazelcast_overload);
+    auto& session_manager = spi::ClientContext(c).get_proxy_session_manager();
+    auto group_id = l->get_group_id();
+    ASSERT_NE(
+      ::hazelcast::cp::internal::session::proxy_session_manager::NO_SESSION_ID,
+      session_manager.get_session(group_id));
 
     // closing the CP session needs a call, which the limit refuses
     c.shutdown().get();
+
+    // the session manager was shut down although the request was refused
+    ASSERT_EQ(
+      ::hazelcast::cp::internal::session::proxy_session_manager::NO_SESSION_ID,
+      session_manager.get_session(group_id));
 
     // the shutdown went on and closed the connections
     ASSERT_EQ(boost::future_status::ready,
