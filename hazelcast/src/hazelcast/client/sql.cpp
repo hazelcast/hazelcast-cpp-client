@@ -724,7 +724,10 @@ query_utils::member_of_same_larger_version_group(
     }
 
     // otherwise return a random member from the larger group
-    static thread_local std::mt19937 generator{ std::random_device{}() };
+    // A small generator: every thread of the process has room for a
+    // thread_local object, also the threads which never come here. Seeded,
+    // for otherwise the first query of every thread goes to the same member.
+    static thread_local std::minstd_rand generator{ std::random_device{}() };
     std::uniform_int_distribution<int> distribution(0, (int)(count - 1));
     auto random_member_index = distribution(generator);
     for (const auto& m : members) {
