@@ -223,9 +223,11 @@ public:
      * Number of threads which process the responses of invocations. The default
      * is 4. With 0 the IO thread which reads a response also processes it.
      * Continuations attached to a future never run on the IO threads or the
-     * response threads, regardless of this setting. Of the application, only a
-     * log handler can run there, and the destructor of a value if its future
-     * is dropped at the very moment when the response is delivered.
+     * response threads, regardless of this setting. Of the application, only
+     * these can run there: a log handler, the handler of a lifecycle listener
+     * for the state "disconnected" when the last connection fails while it is
+     * read, and the destructor of a value if its future is dropped at the very
+     * moment when the response is delivered.
      */
     static const std::string RESPONSE_THREAD_COUNT;
     static const std::string RESPONSE_THREAD_COUNT_DEFAULT;

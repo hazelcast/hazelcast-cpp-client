@@ -39,6 +39,7 @@ namespace protocol {
 const std::string ClientTypes::CPP = "CPP";
 
 constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+constexpr size_t ClientMessage::LARGEST_REUSED_LENGTH;
 constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{
@@ -134,7 +135,7 @@ void
 ClientMessage::clear()
 {
     // A buffer longer than this is not kept for the next message
-    const size_t largest_kept = 8 * EXPECTED_DATA_BLOCK_SIZE;
+    const size_t largest_kept = LARGEST_REUSED_LENGTH;
 
     if (!data_buffer_.empty() && data_buffer_[0].capacity() <= largest_kept) {
         const auto length = size();

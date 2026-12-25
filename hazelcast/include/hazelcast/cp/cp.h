@@ -46,8 +46,10 @@ struct HAZELCAST_API raft_group_id
 };
 
 // What handles the outcome of a call and uses the proxy holds it: the
-// application can drop it while the call waits. The client itself keeps each
-// fenced_lock.
+// application can drop it while the call waits. The handlers of a fenced_lock
+// do not hold it: the client keeps each lock under its name. It drops a lock
+// when the CP group of the name has got a new id, so a call of that lock which
+// is still in flight then relies on the handle of its caller.
 class HAZELCAST_API cp_proxy
   : public client::proxy::ProxyImpl
   , public std::enable_shared_from_this<cp_proxy>

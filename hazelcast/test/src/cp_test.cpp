@@ -644,7 +644,8 @@ protected:
         bool may_block;
     };
 
-    boost::future<void> start()
+    boost::future<void> start(
+      boost::uuids::uuid invocation_uid = boost::uuids::random_generator()())
     {
         return hazelcast::cp::count_down_call::start(
           [this](protocol::ClientMessage& request,
@@ -659,14 +660,25 @@ protected:
                   bytes.insert(bytes.end(), piece.begin(), piece.end());
               }
               sent_.push_back({ bytes, result, may_block });
-              if (time_out_ && sent_.size() > 1) {
+              // Not without end: a call that repeats such a request would
+              // do so until the stack is full
+              if (time_out_ && sent_.size() > 1 && sent_.size() < 10) {
                   result->set_exception(failure<exception::operation_timeout>(),
                                         false);
               }
           },
           hazelcast::cp::raft_group_id{ "group", 1, 2 },
           "latch",
-          boost::uuids::random_generator()());
+          invocation_uid);
+    }
+
+    /// @return the count down request of a new call that got the round
+    std::vector<byte> count_down_of(boost::uuids::uuid invocation_uid,
+                                    int32_t round)
+    {
+        start(invocation_uid);
+        sent_.back().result->set_value(response(round), false);
+        return sent_.back().bytes;
     }
 
     static std::shared_ptr<protocol::ClientMessage> response(int32_t round)
@@ -707,9 +719,11 @@ TEST_F(count_down_call_test, sends_the_round_that_it_got)
     ASSERT_TRUE(future.is_ready());
     ASSERT_NO_THROW(future.get());
 
-    auto other = start();
-    sent_[2].result->set_value(response(8), false);
-    ASSERT_NE(sent_[1].bytes, sent_[3].bytes);
+    // With one id, so that the requests differ in nothing but the round
+    const auto id = boost::uuids::random_generator()();
+    const auto of_round_7 = count_down_of(id, 7);
+    ASSERT_NE(of_round_7, count_down_of(id, 8));
+    ASSERT_EQ(of_round_7, count_down_of(id, 7));
 }
 
 TEST_F(count_down_call_test, repeats_the_same_request_after_a_timeout)
@@ -758,8 +772,9 @@ TEST_F(count_down_call_test, does_not_repeat_what_times_out_while_it_is_sent)
     time_out_ = true;
     sent_[0].result->set_value(response(7), false);
 
-    ASSERT_THROW(future.get(), exception::operation_timeout);
+    // Before the get(): nobody answers the last request of a call that repeats
     ASSERT_EQ(2U, sent_.size());
+    ASSERT_THROW(future.get(), exception::operation_timeout);
 
     // Another call of the thread is repeated as before
     time_out_ = false;
@@ -770,6 +785,25 @@ TEST_F(count_down_call_test, does_not_repeat_what_times_out_while_it_is_sent)
     ASSERT_EQ(5U, sent_.size());
     sent_[4].result->set_value(response(0), false);
     ASSERT_NO_THROW(next.get());
+}
+
+TEST_F(count_down_call_test, a_second_delivery_does_not_send_again)
+{
+    // With a continuation the failure is delivered again by a user thread,
+    // which is not the thread that sends
+    auto failed = start().then(boost::launch::sync, [](boost::future<void> f) {
+        return f.has_exception();
+    });
+    time_out_ = true;
+    ASSERT_TRUE(sent_[0].result->set_value(response(7), false));
+    ASSERT_EQ(2U, sent_.size());
+    ASSERT_FALSE(failed.is_ready());
+
+    ASSERT_TRUE(sent_[1].result->set_exception(
+      failure<exception::operation_timeout>(), true));
+    ASSERT_EQ(2U, sent_.size());
+    ASSERT_TRUE(failed.is_ready());
+    ASSERT_TRUE(failed.get());
 }
 
 TEST_F(count_down_call_test, passes_its_invocation_on_to_the_future)

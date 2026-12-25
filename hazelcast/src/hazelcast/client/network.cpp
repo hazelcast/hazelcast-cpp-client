@@ -2179,6 +2179,14 @@ SocketFactory::create(const address& address,
 
 #ifdef HZ_BUILD_WITH_SSL
 
+#if defined(__SANITIZE_THREAD__)
+#define HZ_THREAD_SANITIZER
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define HZ_THREAD_SANITIZER
+#endif
+#endif
+
 constexpr std::size_t tls_stream::RECORD_SIZE;
 constexpr std::size_t tls_stream::INPUT_SIZE;
 constexpr std::size_t tls_stream::OUTPUT_SIZE;
@@ -2201,6 +2209,19 @@ struct tls_stream::transport
     }
 
 private:
+    // A thread sanitizer does not see into OpenSSL, so a call of it without
+    // the mutex of the stream would pass. In a build with one, every call of
+    // the transport counts in the stream, and so the sanitizer sees such a
+    // call from either direction.
+    static void show_to_thread_sanitizer(tls_stream& stream)
+    {
+#ifdef HZ_THREAD_SANITIZER
+        ++stream.transport_calls_;
+#else
+        (void)stream.transport_calls_;
+#endif
+    }
+
     static BIO_METHOD* create_method()
     {
         auto* method = BIO_meth_new(BIO_TYPE_SOURCE_SINK | BIO_get_new_index(),
@@ -2216,6 +2237,7 @@ private:
     static int read(BIO* bio, char* to, int size)
     {
         auto& stream = *static_cast<tls_stream*>(BIO_get_data(bio));
+        show_to_thread_sanitizer(stream);
         BIO_clear_retry_flags(bio);
         const auto left = stream.input_end_ - stream.input_begin_;
         if (left == 0) {
@@ -2230,8 +2252,9 @@ private:
 
     static int write(BIO* bio, const char* from, int size)
     {
-        auto& output =
-          static_cast<tls_stream*>(BIO_get_data(bio))->pending_output_;
+        auto& stream = *static_cast<tls_stream*>(BIO_get_data(bio));
+        show_to_thread_sanitizer(stream);
+        auto& output = stream.pending_output_;
         BIO_clear_retry_flags(bio);
         try {
             output.insert(output.end(), from, from + size);
@@ -2254,6 +2277,7 @@ tls_stream::tls_stream(boost::asio::io_context& io,
   , ssl_(SSL_new(context.native_handle()))
   , input_(INPUT_SIZE)
   , record_(RECORD_SIZE)
+  , reader_wait_(io)
 {
     BIO* bio = ssl_ ? transport::create(*this) : nullptr;
     if (!bio) {
@@ -2392,6 +2416,8 @@ tls_stream::encrypt(const boost::asio::const_buffer* first,
                 ec = error_of(result);
                 break;
             }
+            // A part only, if the context allows partial writes
+            size = static_cast<std::size_t>(result);
         }
         encrypted += size;
         offset += size;

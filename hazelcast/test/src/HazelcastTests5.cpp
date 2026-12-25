@@ -5250,6 +5250,9 @@ TEST(outbound_queue_test, loses_no_entry_and_has_one_writer_at_a_time)
 // A writer leaves plain memory to the next one, as a socket does with its
 // batch. Only ThreadSanitizer reports it if push or stop_writer has too weak a
 // memory order: the counters of this test must not order the threads either.
+// So only a run with ThreadSanitizer can fail for that: the assertions hold
+// with the race as well, and no job of the pull request workflow builds with
+// -fsanitize=thread.
 TEST(outbound_queue_test, a_writer_sees_what_the_one_before_it_left)
 {
     constexpr int threads = 4;
@@ -6536,9 +6539,6 @@ TEST(striped_counter_test, sums_what_every_thread_added)
 }
 
 /**
- * Completes a result the way the client does, without a member.
- */
-/**
  * Delivers an outcome again and again, as long as it is refused.
  * @return whether it was accepted: a thread waits for it or took it
  */
@@ -6554,6 +6554,73 @@ is_accepted_in_time(F deliver)
     }
     return false;
 }
+
+/**
+ * As is_accepted_in_time. An outcome that no thread took in that time is
+ * delivered as the user executor does it, so that a thread which waits for it
+ * ends: the test then fails, where it would wait for ever.
+ * @param deliver called with may_block
+ */
+template<typename F>
+bool
+is_accepted_or_delivered(F deliver)
+{
+    if (is_accepted_in_time([&] { return deliver(false); })) {
+        return true;
+    }
+    deliver(true);
+    return false;
+}
+
+/**
+ * Stands for the user executor that gets to an outcome late: it calls the
+ * function if the test thread still waits after the limit. A test whose thread
+ * should have taken the outcome itself then fails, where it would wait for
+ * ever.
+ */
+class late_delivery
+{
+public:
+    template<typename F>
+    explicit late_delivery(F deliver)
+      : thread_([this, deliver]() {
+          std::unique_lock<std::mutex> lock(mutex_);
+          if (!ended_.wait_for(lock, std::chrono::seconds(30), [this] {
+                  return has_ended_;
+              })) {
+              was_needed_ = true;
+              lock.unlock();
+              deliver();
+          }
+      })
+    {
+    }
+
+    ~late_delivery() { was_needed(); }
+
+    /// Ends the wait.
+    /// @return whether the function was called
+    bool was_needed()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            has_ended_ = true;
+        }
+        ended_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        return was_needed_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable ended_;
+    bool has_ended_{ false };
+    bool was_needed_{ false };
+    // The last member: the thread uses the others
+    std::thread thread_;
+};
 
 /// Leaves the continuation to a user thread: a get() alone would run it
 template<typename T>
@@ -6583,17 +6650,19 @@ public:
 
     void release()
     {
-        if (!is_released_) {
-            is_released_ = true;
+        if (!is_released_.exchange(true)) {
             go_->count_down();
         }
     }
 
 private:
     std::shared_ptr<boost::latch> go_ = std::make_shared<boost::latch>(1);
-    bool is_released_{ false };
+    std::atomic<bool> is_released_{ false };
 };
 
+/**
+ * Completes a result the way the client does, without a member.
+ */
 class decoded_invocation_result_test : public ::testing::Test
 {
 protected:
@@ -6661,6 +6730,28 @@ TEST_F(decoded_invocation_result_test,
 
     ASSERT_THROW(future.get(), exception::hazelcast_client_not_active);
     ASSERT_EQ(0, calls);
+}
+
+TEST(lifetime_guard_test, close_waits_for_a_thread_that_is_inside)
+{
+    util::lifetime_guard guard;
+    ASSERT_TRUE(guard.enter());
+    std::atomic<bool> has_returned{ false };
+    std::thread owner([&] {
+        guard.close();
+        has_returned = true;
+    });
+    // Nobody enters any more as soon as the owner has said that it closes
+    ASSERT_TRUE_EVENTUALLY(guard.is_closed());
+    ASSERT_FALSE(guard.enter());
+
+    // Time for a close that does not wait to return
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool returned_too_early = has_returned;
+    guard.leave();
+    owner.join();
+
+    ASSERT_FALSE(returned_too_early);
 }
 
 TEST_F(decoded_invocation_result_test, completes_a_future_without_continuation)
@@ -6822,6 +6913,93 @@ TEST_F(decoded_invocation_result_test,
 
     reader.join();
     ASSERT_EQ(7, value);
+}
+
+TEST_F(decoded_invocation_result_test, wakes_a_thread_in_wait_for_any)
+{
+    auto result =
+      make_result([](protocol::ClientMessage&) { return 7; }, guard_);
+    auto future = spi::impl::future_of(result);
+    boost::promise<int> never;
+    auto other = never.get_future();
+    // The index of the future that it found ready
+    std::atomic<int> found{ -1 };
+    std::thread waiter(
+      [&] { found = static_cast<int>(boost::wait_for_any(future, other)); });
+    // Boost waits on a condition variable of its own, which it gives to each
+    // of the futures
+    bool is_waiting = false;
+    for (int i = 0; i < 30 * 1000 && !is_waiting; ++i) {
+        {
+            boost::lock_guard<boost::mutex> lock(result->mutex);
+            is_waiting = !result->external_waiters.empty();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_TRUE(result->set_value(response_, false));
+    for (int i = 0; i < 30 * 1000 && found < 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const int found_by_itself = found;
+    // Wakes it in any case
+    never.set_value(0);
+    waiter.join();
+
+    ASSERT_TRUE(is_waiting);
+    ASSERT_EQ(0, found_by_itself);
+}
+
+TEST_F(decoded_invocation_result_test,
+       keeps_the_outcome_if_abandoned_while_a_thread_decodes)
+{
+    // The invocation goes away when it has delivered, and abandons the result
+    boost::shared_ptr<spi::impl::invocation_result> result;
+    auto decode = [&result](protocol::ClientMessage&) {
+        result->abandon();
+        return 7;
+    };
+    auto decoded = spi::impl::make_decoded_result<int>(
+      spi::impl::caller_changer<decltype(decode)>{ decode }, guard_);
+    result = decoded;
+    auto future = spi::impl::future_of(std::move(decoded));
+
+    ASSERT_TRUE(result->set_value(response_, true));
+
+    ASSERT_EQ(7, future.get());
+}
+
+TEST_F(decoded_invocation_result_test,
+       keeps_the_outcome_if_abandoned_before_the_reader_wakes_up)
+{
+    for (int round = 0; round < 100; ++round) {
+        auto fill = [](protocol::ClientMessage&) { return 7; };
+        auto decoded = spi::impl::make_decoded_result<int>(
+          spi::impl::caller_changer<decltype(fill)>{ fill }, guard_);
+        boost::shared_ptr<spi::impl::invocation_result> result = decoded;
+        auto future = spi::impl::future_of(std::move(decoded));
+        // 7, or 0 for a broken promise
+        std::atomic<int> value{ -1 };
+        std::thread reader([&] {
+            try {
+                value = future.get();
+            } catch (boost::broken_promise&) {
+                value = 0;
+            }
+        });
+
+        // Lets the reader fall asleep in most rounds: then the outcome is
+        // promised to it, and it has not woken up when the result is abandoned
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool accepted = is_accepted_or_delivered([&](bool may_block) {
+            return result->set_value(response_, may_block);
+        });
+        result->abandon();
+        reader.join();
+
+        ASSERT_TRUE(accepted);
+        ASSERT_EQ(7, value);
+    }
 }
 
 TEST_F(decoded_invocation_result_test, passes_on_an_exception_of_the_decoder)
@@ -7456,8 +7634,9 @@ TEST_F(default_policy_test, the_thread_that_reads_the_continuation_runs_it)
         return this_thread();
     });
     std::thread responder([&] {
-        EXPECT_TRUE(is_accepted_in_time(
-          [&] { return result->set_value(new_response(), false); }));
+        EXPECT_TRUE(is_accepted_or_delivered([&](bool may_block) {
+            return result->set_value(new_response(), may_block);
+        }));
     });
 
     auto ran_on = future.get();
@@ -7489,6 +7668,8 @@ TEST_F(default_policy_test, a_reader_takes_the_continuation_from_a_busy_pool)
         return this_thread();
     };
     busy_pool busy(pool());
+    // The pool runs them in the end, if this thread does not
+    late_delivery by_pool([&busy] { busy.release(); });
 
     // The result is there when then() is called
     auto late = make_ready().then(decltype(count)(count));
@@ -7502,6 +7683,7 @@ TEST_F(default_policy_test, a_reader_takes_the_continuation_from_a_busy_pool)
     ASSERT_EQ(this_thread(), late.get());
     ASSERT_EQ(this_thread(), early.get());
     ASSERT_EQ(2, calls);
+    ASSERT_FALSE(by_pool.was_needed());
 
     // The pool has nothing left to run
     busy.release();
@@ -7559,7 +7741,9 @@ TEST_F(default_policy_test, then_can_come_while_the_outcome_arrives)
 {
     // The invocation becomes the owner right before it delivers, if the result
     // is needed without the future. ThreadSanitizer reports it if then() looks
-    // at the owner before the outcome is there.
+    // at the owner before the outcome is there. Only a run with ThreadSanitizer
+    // can fail for that: the assertions hold with the race as well, and no job
+    // of the pull request workflow builds with -fsanitize=thread.
     constexpr int ROUNDS = 20000;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     std::atomic<int> calls{ 0 };
@@ -7894,8 +8078,9 @@ TEST_F(caller_changer_test, fills_the_container_for_a_thread_which_only_waits)
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    EXPECT_TRUE(is_accepted_in_time(
-      [this] { return result_->set_value(response_, false); }));
+    EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+        return result_->set_value(response_, may_block);
+    }));
 
     waiter.join();
     ASSERT_EQ(1U, size);
@@ -7934,8 +8119,9 @@ TEST_F(caller_changer_test, a_shared_future_is_ready_after_the_decoding)
     // Lets them fall asleep
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    EXPECT_TRUE(is_accepted_in_time(
-      [this] { return result_->set_value(response_, false); }));
+    EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+        return result_->set_value(response_, may_block);
+    }));
 
     for (auto& each : threads) {
         each.join();
@@ -7952,8 +8138,9 @@ TEST_F(caller_changer_test, leaves_the_decoding_to_a_thread_in_get)
         size = future_.get();
         done = true;
     });
-    EXPECT_TRUE(is_accepted_in_time(
-      [this] { return result_->set_value(response_, false); }));
+    EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+        return result_->set_value(response_, may_block);
+    }));
 
     reader.join();
     ASSERT_TRUE(done);
@@ -7966,8 +8153,10 @@ TEST_F(caller_changer_test, a_thread_that_comes_later_takes_the_decoding)
     // The user executor is asked, but it can be busy for long
     ASSERT_FALSE(result_->set_value(response_, false));
     ASSERT_FALSE(future_.is_ready());
+    late_delivery by_pool([this] { result_->set_value(response_, true); });
 
     ASSERT_EQ(1U, future_.get());
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(1U, filled_.size());
 
     // Now it gets to the outcome
@@ -7978,9 +8167,11 @@ TEST_F(caller_changer_test, a_thread_that_comes_later_takes_the_decoding)
 TEST_F(caller_changer_test, a_wait_that_comes_later_takes_the_decoding)
 {
     ASSERT_FALSE(result_->set_value(response_, false));
+    late_delivery by_pool([this] { result_->set_value(response_, true); });
 
     auto shared = future_.share();
     shared.wait();
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(1U, filled_.size());
 
     ASSERT_TRUE(result_->set_value(response_, true));
@@ -8324,13 +8515,15 @@ TEST_F(near_cache_clear_test, clears_on_the_thread_that_reads)
 {
     // So the call needs no user thread: this one may be the only one
     std::thread responder([this]() {
-        EXPECT_TRUE(is_accepted_in_time(
-          [this] { return result_->set_value(response_, false); }));
+        EXPECT_TRUE(is_accepted_or_delivered([this](bool may_block) {
+            return result_->set_value(response_, may_block);
+        }));
     });
 
-    ASSERT_EQ(0, future_.get());
+    const int left = future_.get();
 
     responder.join();
+    ASSERT_EQ(0, left);
     ASSERT_EQ(0U, plain_->entries_.size());
 }
 
@@ -8341,6 +8534,23 @@ TEST_F(near_cache_clear_test, clears_where_a_failure_arrives)
 
     ASSERT_EQ(0U, plain_->entries_.size());
     ASSERT_THROW(future_.get(), std::runtime_error);
+}
+
+TEST_F(near_cache_clear_test, clears_once_if_a_failure_is_delivered_again)
+{
+    auto next = future_.then(boost::launch::sync, [](boost::future<int> f) {
+        return f.has_exception();
+    });
+    auto failure = boost::copy_exception(std::runtime_error("failed"));
+
+    ASSERT_FALSE(result_->set_exception(failure, false));
+    ASSERT_EQ(0U, plain_->entries_.size());
+
+    // The call is repeated by another thread. What was read since then is new.
+    cache(1);
+    ASSERT_TRUE(result_->set_exception(failure, true));
+    ASSERT_EQ(1U, plain_->entries_.size());
+    ASSERT_TRUE(next.get());
 }
 
 TEST_F(near_cache_clear_test, clears_when_no_outcome_comes)
@@ -9276,8 +9486,9 @@ TEST_F(handled_invocation_result_test, leaves_an_exception_to_a_sleeping_reader)
     bool fail = false;
     auto deliver_to_sleeper =
       [this](const boost::shared_ptr<spi::impl::invocation_result>& result) {
-          EXPECT_TRUE(is_accepted_in_time(
-            [&] { return result->set_exception(exception_, false); }));
+          EXPECT_TRUE(is_accepted_or_delivered([&](bool may_block) {
+              return result->set_exception(exception_, may_block);
+          }));
       };
     auto on_exception = [&](const boost::exception_ptr&) {
         handled_on = std::this_thread::get_id();
@@ -9309,7 +9520,9 @@ TEST_F(handled_invocation_result_test,
     });
 
     ASSERT_FALSE(result->set_exception(exception_, false));
+    late_delivery by_pool([&] { result->set_exception(exception_, true); });
     ASSERT_EQ(2, future_.get());
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(std::this_thread::get_id(), handled_on);
 
     // Now the user executor gets to it
@@ -9328,7 +9541,9 @@ TEST_F(handled_invocation_result_test,
     });
 
     ASSERT_FALSE(result->set_exception(exception_, false));
+    late_delivery by_pool([&] { result->set_exception(exception_, true); });
     ASSERT_EQ(3, next.get());
+    ASSERT_FALSE(by_pool.was_needed());
     ASSERT_EQ(std::this_thread::get_id(), ran_on);
 
     ASSERT_TRUE(result->set_exception(exception_, true));
@@ -9391,8 +9606,9 @@ TEST_F(handled_invocation_result_test,
         // Lets the reader fall asleep
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         // It enters the guard for the reader, which may not have woken up yet
-        EXPECT_TRUE(is_accepted_in_time(
-          [&] { return result->set_exception(exception_, false); }));
+        EXPECT_TRUE(is_accepted_or_delivered([&](bool may_block) {
+            return result->set_exception(exception_, may_block);
+        }));
         owner->guard_.close();
         is_closed = true;
     });
@@ -9622,6 +9838,21 @@ TEST_F(response_collector_test, the_future_alone_keeps_the_parts)
     ASSERT_TRUE(of_an_invocation.expired());
 }
 
+TEST_F(response_collector_test, ignores_the_outcome_if_the_future_is_gone)
+{
+    // The calls of the parts are in flight when the caller drops the future
+    collect(2);
+    ASSERT_TRUE(parts_[0]->set_value(response(0), false));
+    ASSERT_TRUE(parts_[1]->set_value(response(1), false));
+
+    collect(2);
+    ASSERT_TRUE(parts_[2]->set_value(response(0), false));
+    ASSERT_TRUE(parts_[3]->set_exception(
+      boost::copy_exception(std::runtime_error("failed")), false));
+
+    ASSERT_EQ(0, merges_);
+}
+
 TEST_F(response_collector_test, completes_once_when_threads_deliver_together)
 {
     const int rounds = 2000;
@@ -9640,11 +9871,13 @@ TEST_F(response_collector_test, completes_once_when_threads_deliver_together)
             });
         }
         go = true;
-        auto ids = future.get();
+        const bool completed = future.wait_for(boost::chrono::seconds(60)) ==
+                               boost::future_status::ready;
         for (auto& thread : threads) {
             thread.join();
         }
-        ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2, 3 }), ids);
+        ASSERT_TRUE(completed);
+        ASSERT_EQ((std::vector<int64_t>{ 0, 1, 2, 3 }), future.get());
     }
     ASSERT_EQ(rounds, merges_);
 }
@@ -9882,9 +10115,24 @@ protected:
 
         std::size_t by_reader = 0;
         for (auto& thread : threads) {
-            by_reader += thread.get() == reader_id;
+            by_reader += thread_in_time(std::move(thread)) == reader_id;
+            if (HasFailure()) {
+                break;
+            }
         }
         return by_reader;
+    }
+
+    /// A response that nobody delivers fails the test and does not hold it up
+    /// @return the id of no thread if none came
+    static std::thread::id thread_in_time(boost::future<std::thread::id> thread)
+    {
+        if (thread.wait_for(boost::chrono::seconds(60)) !=
+            boost::future_status::ready) {
+            ADD_FAILURE() << "A response was not delivered";
+            return {};
+        }
+        return thread.get();
     }
 
     /**
@@ -10167,9 +10415,10 @@ TEST_P(map_response_processing_test, a_costly_result_keeps_no_other_waiting)
 {
     detect_for_long();
     auto reader = run_on_reader([]() { return std::this_thread::get_id(); });
-    ASSERT_EQ(!has_threads(), reader == thread_of_response(true).get());
+    ASSERT_EQ(!has_threads(),
+              reader == thread_in_time(thread_of_response(true)));
     if (is_dynamic()) {
-        ASSERT_EQ(reader, thread_of_response(false).get());
+        ASSERT_EQ(reader, thread_in_time(thread_of_response(false)));
     }
 }
 
@@ -10232,6 +10481,7 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
 {
     std::atomic<int> sent{ 0 };
     std::atomic<int> not_ended{ 0 };
+    std::atomic<int> wrong_end{ 0 };
     std::vector<std::thread> threads;
     for (int t = 0; t < 8; ++t) {
         threads.emplace_back([&]() {
@@ -10252,13 +10502,27 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
                         call.get();
                     }
                 }
-            } catch (std::exception&) {
+            } catch (exception::hazelcast_client_not_active&) {
                 // The client is shut down
+            } catch (...) {
+                ++wrong_end;
             }
+            // The calls behind the one that failed first, and those that this
+            // thread had sent before
             for (auto& call : calls) {
-                if (call.valid() && call.wait_for(boost::chrono::seconds(30)) !=
-                                      boost::future_status::ready) {
+                if (!call.valid()) {
+                    continue;
+                }
+                if (call.wait_for(boost::chrono::seconds(30)) !=
+                    boost::future_status::ready) {
                     ++not_ended;
+                    continue;
+                }
+                try {
+                    call.get();
+                } catch (exception::hazelcast_client_not_active&) {
+                } catch (...) {
+                    ++wrong_end;
                 }
             }
         });
@@ -10273,6 +10537,8 @@ TEST_P(map_response_processing_test, every_call_ends_when_the_client_shuts_down)
     }
     ASSERT_TRUE(are_busy);
     ASSERT_EQ(0, not_ended);
+    // A call that the shutdown ends says so: not a broken promise, for one
+    ASSERT_EQ(0, wrong_end);
 }
 
 TEST_P(map_response_processing_test, a_caller_that_is_alone_writes_its_request)
@@ -10384,6 +10650,95 @@ TEST_F(ClientTest, a_negative_response_thread_spin_is_rejected)
                  exception::illegal_argument);
 }
 
+TEST_F(ClientTest, the_client_is_not_destroyed_while_a_thread_reads_a_value)
+{
+    HazelcastServer member{ default_server_factory() };
+    const int rounds = 6;
+    const std::size_t readers_of_round = 4;
+    std::unordered_set<int> keys;
+    std::unordered_map<int, user_deserialized> values;
+    for (int key = 0; key < 40; ++key) {
+        keys.insert(key);
+        values.emplace(key, user_deserialized{});
+    }
+    // Set when the destructor of the client has returned
+    std::atomic<bool> is_destroyed{ false };
+    std::atomic<int> reads{ 0 };
+    std::atomic<int> reads_without_client{ 0 };
+    // A value takes so long that the client is destroyed in the middle of the
+    // values of a call. The value is read with the serialization service of
+    // the client: without the wait of the destructor this is a use of freed
+    // memory, which AddressSanitizer reports.
+    user_deserialized::on_read = [&]() {
+        ++reads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (is_destroyed) {
+            ++reads_without_client;
+        }
+    };
+    std::shared_ptr<void> reset_at_exit(
+      nullptr, [](void*) { user_deserialized::on_read = nullptr; });
+    std::atomic<int> complete{ 0 };
+    std::atomic<int> refused{ 0 };
+    std::atomic<int> wrong{ 0 };
+
+    for (int round = 0; round < rounds; ++round) {
+        is_destroyed = false;
+        reads = 0;
+        std::unique_ptr<hazelcast_client> client(
+          new hazelcast_client(new_client(get_config()).get()));
+        auto map = client->get_map(get_test_name()).get();
+        map->put_all(values).get();
+        std::vector<boost::future<std::unordered_map<int, user_deserialized>>>
+          calls;
+        bool arrived = true;
+        for (std::size_t i = 0; i < readers_of_round; ++i) {
+            calls.push_back(map->get_all<int, user_deserialized>(keys));
+        }
+        for (auto& call : calls) {
+            arrived = arrived && call.wait_for(boost::chrono::seconds(60)) ==
+                                   boost::future_status::ready;
+        }
+        ASSERT_TRUE(arrived);
+        map.reset();
+        if (round % 2 == 0) {
+            // The destructor has nothing left to do but to wait for the readers
+            client->shutdown().get();
+        }
+
+        std::vector<std::thread> readers;
+        for (auto& call : calls) {
+            readers.emplace_back([&]() {
+                try {
+                    ++(call.get().size() == keys.size() ? complete : wrong);
+                } catch (exception::hazelcast_client_not_active&) {
+                    // It came after the client had begun to go
+                    ++refused;
+                } catch (...) {
+                    ++wrong;
+                }
+            });
+        }
+        // Until a reader is in the middle of its values
+        for (int i = 0; i < 60 * 1000 && reads == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool was_reading = reads > 0;
+        client.reset();
+        is_destroyed = true;
+        for (auto& reader : readers) {
+            reader.join();
+        }
+        ASSERT_TRUE(was_reading);
+    }
+
+    ASSERT_EQ(0, reads_without_client);
+    ASSERT_EQ(0, wrong);
+    // The readers which the destructor had to wait for
+    ASSERT_LT(0, complete);
+    ASSERT_EQ(rounds * static_cast<int>(readers_of_round), complete + refused);
+}
+
 class partition_owner_test : public ClientTest
 {
 protected:
@@ -10424,6 +10779,48 @@ TEST_F(partition_owner_test, the_owner_follows_each_new_partition_table)
 
     partitions.reset();
     ASSERT_TRUE(partitions.get_partition_owner(0).is_nil());
+}
+
+TEST_F(partition_owner_test, a_thread_reads_the_table_of_each_of_two_clients)
+{
+    // A thread keeps the table that it read last, with the number of the table.
+    // The numbers are counted for the process: counted per client, two clients
+    // get to the same number with different tables, and the thread takes the
+    // table of the one for the table of the other.
+    auto other_client = new_client(get_config()).get();
+    auto& first = spi::ClientContext(*client_).get_partition_service();
+    auto& second = spi::ClientContext(other_client).get_partition_service();
+    client_->get_map(get_test_name()).get()->put<int, int>(1, 1).get();
+
+    // No member has it, so no table of the second client names it
+    auto other_owner = boost::uuids::nil_uuid();
+    *other_owner.begin() = 1;
+    std::vector<int> ids(first.get_partition_count());
+    std::iota(ids.begin(), ids.end(), 0);
+    int32_t version = 0;
+    int wrong = 0;
+    auto read_both = [&]() {
+        first.get_partition_owner(0);
+        wrong += second.get_partition_owner(0) == other_owner;
+    };
+    // A connection id no real connection has, so that the table is applied
+    first.handle_event(-1, ++version, { { other_owner, ids } });
+    read_both();
+    // Whatever the numbers of the two tables are now, one of these steps would
+    // make them equal
+    for (int i = 0; i < 16; ++i) {
+        second.reset();
+        read_both();
+    }
+    for (int i = 0; i < 48; ++i) {
+        first.handle_event(-1, ++version, { { other_owner, ids } });
+        read_both();
+    }
+    other_client.shutdown().get();
+    // As the test before leaves the client of the fixture
+    first.reset();
+
+    ASSERT_EQ(0, wrong);
 }
 
 } // namespace test

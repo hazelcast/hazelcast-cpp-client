@@ -209,6 +209,11 @@ class HAZELCAST_API ClientMessage
 public:
     static constexpr size_t EXPECTED_DATA_BLOCK_SIZE = 1024;
 
+    /// clear() keeps the buffer of a message for the next one up to this
+    /// length
+    static constexpr size_t LARGEST_REUSED_LENGTH =
+      8 * EXPECTED_DATA_BLOCK_SIZE;
+
     enum type_sizes
     {
         INT8_SIZE = 1,

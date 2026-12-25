@@ -106,7 +106,7 @@ if (WITH_OPENSSL)
         set(OPENSSL_ROOT_DIR /usr/local/opt/openssl)
     endif ()
 
-    find_package(OpenSSL REQUIRED)
+    find_package(OpenSSL 1.1.0 REQUIRED)
 
     message(STATUS "OpenSSL version: ${OpenSSL_VERSION}")
     message(STATUS "OpenSSL include directory: ${OPENSSL_INCLUDE_DIR}")

@@ -76,6 +76,17 @@ public:
     static std::chrono::microseconds find_spin(int configured_micros,
                                                int core_count);
 
+    /**
+     * @param elapsed the time in which a response thread took its responses
+     * @param taken how many it took
+     * @param spin how long a response thread waits awake
+     * @return whether they came, on average, less than a tenth of the wait
+     * apart: only then the thread waits awake for the next ones
+     */
+    static bool come_close_together(std::chrono::nanoseconds elapsed,
+                                    int64_t taken,
+                                    std::chrono::microseconds spin);
+
     void start();
 
     void shutdown();

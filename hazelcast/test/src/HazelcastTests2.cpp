@@ -38,6 +38,7 @@
 #include <hazelcast/client/lifecycle_event.h>
 #include <hazelcast/client/client_config.h>
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
+#include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
 #include <hazelcast/client/spi/impl/ClientResponseHandler.h>
 #include <hazelcast/client/exception/protocol_exceptions.h>
 #include <hazelcast/client/hazelcast_client.h>
@@ -423,6 +424,41 @@ TEST(ResponseThreadSpinTest, is_chosen_unless_it_is_configured)
     ASSERT_EQ(us(100), spin(-1, 5));
     // The number of cores is not known
     ASSERT_EQ(us(100), spin(-1, 0));
+}
+
+TEST(ResponseThreadSpinTest, is_used_if_the_responses_come_close_together)
+{
+    using us = std::chrono::microseconds;
+    using ns = std::chrono::nanoseconds;
+    auto close = &spi::impl::ClientResponseHandler::come_close_together;
+    const ns window = std::chrono::milliseconds(4);
+
+    // 10 us and 8 us apart, with a wait of 100 us
+    ASSERT_FALSE(close(window, 400, us(100)));
+    ASSERT_TRUE(close(window, 500, us(100)));
+    // Never without a wait
+    ASSERT_FALSE(close(window, 1000 * 1000, us(0)));
+    // A wait of less than ten microseconds is a wait as well: 80 ns apart
+    for (int micros = 1; micros < 10; ++micros) {
+        ASSERT_TRUE(close(window, 50 * 1000, us(micros))) << micros;
+    }
+    // 800 ns apart, with a tenth of the wait at 500 ns
+    ASSERT_FALSE(close(window, 5000, us(5)));
+}
+
+TEST(UserExecutorSizeTest, is_two_for_each_core_and_at_least_eight)
+{
+    auto size = &spi::impl::ClientExecutionServiceImpl::find_user_pool_size;
+    ASSERT_EQ(8, size(0, 1));
+    ASSERT_EQ(8, size(0, 3));
+    ASSERT_EQ(8, size(0, 4));
+    ASSERT_EQ(10, size(0, 5));
+    ASSERT_EQ(80, size(-1, 40));
+    // The number of cores is not known
+    ASSERT_EQ(8, size(0, 0));
+    // What the application sets is taken as it is
+    ASSERT_EQ(1, size(1, 40));
+    ASSERT_EQ(100, size(100, 1));
 }
 
 TEST(ClientUtilTest, testStringUtilTimeToString)
@@ -1053,15 +1089,21 @@ TEST(pipelining_test, waits_until_one_of_the_calls_completes)
         added = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    ASSERT_FALSE(added);
+    const bool added_too_early = added;
 
     // Not the oldest one
     promises[1].set_value(1);
+    for (int i = 0; i < 60 * 1000 && !added; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool added_in_time = added;
+    // An add() that waits for the oldest call ends now, and the test fails
+    promises[0].set_value(0);
     caller.join();
-    ASSERT_TRUE(added);
+    ASSERT_FALSE(added_too_early);
+    ASSERT_TRUE(added_in_time);
 
     promises[2].set_value(2);
-    promises[0].set_value(0);
     ASSERT_EQ((std::vector<boost::optional<int>>{ 0, 1, 2 }), calls->results());
 }
 

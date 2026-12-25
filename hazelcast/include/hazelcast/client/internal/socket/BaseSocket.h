@@ -362,6 +362,27 @@ protected:
         return s.all_sent();
     }
 
+    // Whether a write that would block waits for the reader and not for the
+    // socket
+    static bool waits_for_reader(const tcp_socket&) { return false; }
+
+    template<typename S>
+    static bool waits_for_reader(const S& s)
+    {
+        return s.all_sent();
+    }
+
+    template<typename F>
+    static void wait_for_reader(tcp_socket&, F)
+    {
+    }
+
+    template<typename S, typename F>
+    static void wait_for_reader(S& s, F try_again)
+    {
+        s.async_wait_for_reader(std::move(try_again));
+    }
+
     static bool has_output(tcp_socket&) { return false; }
 
     template<typename S>
@@ -609,9 +630,9 @@ protected:
                 written = send_now(socket_, unsent(), ec);
                 done = consume(written) && all_sent(socket_);
             } while (!done && !ec);
-            if (done || ec == boost::asio::error::would_block) {
-                if (!done) {
-                    // Under the lock, so that a close does not run meanwhile
+            if (!done && ec == boost::asio::error::would_block) {
+                // Under the lock, so that a close does not run meanwhile
+                if (!waits_for_reader(socket_)) {
                     socket_.lowest_layer().async_wait(
                       boost::asio::socket_base::wait_write,
                       boost::asio::bind_executor(
@@ -625,6 +646,18 @@ protected:
                         }));
                     return;
                 }
+                if (socket_.lowest_layer().is_open()) {
+                    wait_for_reader(
+                      socket_,
+                      boost::asio::bind_executor(
+                        write_strand_,
+                        [this, connection](const boost::system::error_code&) {
+                            write_now(connection);
+                        }));
+                    return;
+                }
+                // Closed: no reader will come
+                ec = boost::asio::error::operation_aborted;
             }
         }
         if (!done) {

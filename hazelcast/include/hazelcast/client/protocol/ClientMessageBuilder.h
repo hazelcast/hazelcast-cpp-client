@@ -78,9 +78,13 @@ public:
                     // MESSAGE IS COMPLETE HERE
                     std::shared_ptr<ClientMessage> message;
                     message.swap(message_);
-                    handed_out_.push_back(message);
-                    if (handed_out_.size() > MAX_HANDED_OUT) {
-                        handed_out_.pop_front();
+                    auto& kept =
+                      message->size() > ClientMessage::LARGEST_REUSED_LENGTH
+                        ? long_handed_out_
+                        : handed_out_;
+                    kept.push_back(message);
+                    if (kept.size() > MAX_HANDED_OUT) {
+                        kept.pop_front();
                     }
                     message_handler_.handle_client_message(message);
                 } else {
@@ -116,8 +120,32 @@ private:
     // usually has in flight. A message past the bound is freed as usual.
     static constexpr size_t MAX_HANDED_OUT = 1024;
 
+    // A long message is not read into again, and a message keeps its bytes
+    // until then: a list of long ones would hold all of them long after
+    // their futures are gone. They are freed here instead, by the thread
+    // that allocated them, when it reads the next message. A message that is
+    // still held is looked at again after the others, and a few of those end
+    // the search, so that many held ones cost each read little.
+    static constexpr size_t MAX_HELD_LONG_CHECKED = 4;
+
+    void free_long_messages()
+    {
+        size_t held = 0;
+        while (held < MAX_HELD_LONG_CHECKED && held < long_handed_out_.size()) {
+            auto oldest = std::move(long_handed_out_.front());
+            long_handed_out_.pop_front();
+            if (oldest.use_count() != 1) {
+                long_handed_out_.push_back(std::move(oldest));
+                ++held;
+            }
+            // Dropping the last reference synchronizes with the holder that
+            // dropped its own before
+        }
+    }
+
     std::shared_ptr<ClientMessage> next_message()
     {
+        free_long_messages();
         if (!handed_out_.empty()) {
             auto oldest = std::move(handed_out_.front());
             handed_out_.pop_front();
@@ -185,6 +213,7 @@ private:
 
     std::shared_ptr<ClientMessage> message_;
     std::deque<std::shared_ptr<ClientMessage>> handed_out_;
+    std::deque<std::shared_ptr<ClientMessage>> long_handed_out_;
     MessageHandler& message_handler_;
 
     bool is_final_frame_;

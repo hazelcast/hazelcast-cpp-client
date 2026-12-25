@@ -1215,6 +1215,15 @@ TEST_F(ClientMapNearCacheTest, testThenRunsOnTheUserExecutorForEveryFuture)
         check(name + " get_all again", map->get_all<int, int>({ 1 }));
         check(name + " get_all of nothing", map->get_all<int, int>({}));
         check(name + " remove", map->remove<int, int>(1));
+        check(name + " remove_all",
+              map->remove_all(query::equal_predicate(
+                client, query::query_constants::KEY_ATTRIBUTE_NAME, 1)));
+        // An int is no entry processor, but nothing is sent without a key
+        check(name + " execute_on_keys of nothing",
+              map->execute_on_keys<int, int>(std::unordered_set<int>{}, 5));
+        check(name + " lock", map->lock(1));
+        check(name + " unlock", map->unlock(1));
+        check(name + " force_unlock", map->force_unlock(1));
         check(name + " evict_all", map->evict_all());
         check(name + " flush", map->flush());
         check(name + " clear", map->clear());
@@ -1252,8 +1261,35 @@ TEST_F(ClientMapNearCacheTest, testThenRunsOnTheUserExecutorForEveryFuture)
     check("new_id that fetches", ids->new_id());
     check("new_id", ids->new_id());
     check("pn_counter reset", client.get_pn_counter("counter").get()->reset());
+    auto transaction = client.new_transaction_context();
+    check("begin_transaction", transaction.begin_transaction());
+    check("rollback_transaction", transaction.rollback_transaction());
+
+    // After the shutdown there is no user executor: a new thread runs it
+    auto near_cached = client.get_map(get_test_name()).get();
+    near_cached->put(1, 1).get();
+    near_cached->get<int, int>(1).get();
+    auto hit = near_cached->get<int, int>(1);
+    auto call = client.get_map("plain").get()->put(1, 2);
+    call.wait();
     check("destroy", client.get_map("plain").get()->destroy());
+    near_cached.reset();
     client.shutdown().get();
+    auto thread_after_shutdown = [](const std::string& what, auto future) {
+        auto ran_on = future.then(
+          [](decltype(future)) { return std::this_thread::get_id(); });
+        if (ran_on.wait_for(boost::chrono::seconds(60)) !=
+            boost::future_status::ready) {
+            ADD_FAILURE() << what << ": the continuation did not run";
+            return std::this_thread::get_id();
+        }
+        return ran_on.get();
+    };
+    for (auto id :
+         { thread_after_shutdown("a hit of the near cache", std::move(hit)),
+           thread_after_shutdown("a call", std::move(call)) }) {
+        EXPECT_NE(std::this_thread::get_id(), id);
+    }
 }
 
 TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnWriteIsNoHit)
@@ -3646,10 +3682,20 @@ struct last_copy
 
     void drop()
     {
-        // What the test thread still holds must not outlive the client
-        released.wait();
+        // What the test thread still holds must not outlive the client. With a
+        // limit: the test thread itself gets here if the client did not leave
+        // the call to one of its threads, and then nobody would open the latch.
+        released.wait_for(boost::chrono::seconds(60));
         waited_for = client->get_lifecycle_service().running_in_this_thread();
-        client.reset();
+        if (waited_for) {
+            client.reset();
+        } else {
+            // The test fails. If this is a thread of the client all the same,
+            // the shutdown would wait for it, so another thread drops the copy.
+            std::thread([](std::unique_ptr<hazelcast_client>) {},
+                        std::move(client))
+              .detach();
+        }
         dropped.count_down();
     }
 
@@ -3660,6 +3706,8 @@ struct last_copy
     boost::latch dropped{ 1 };
     // if the shutdown of the client waits for the thread that called drop()
     std::atomic<bool> waited_for{ false };
+    // if drop() was called by a thread that delivers responses
+    std::atomic<bool> on_response_thread{ false };
 };
 
 static void
@@ -3709,27 +3757,40 @@ TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
               boost::asio::post(connection->get_socket().get_executor(),
                                 [copy]() { copy->drop(); });
           } },
+        // A response handler runs on the thread that delivers the response. A
+        // continuation would not do: it runs on the user executor.
         { "response thread",
           [](copy_ptr copy) {
               spi::ClientContext context(*copy->client);
-              auto connection =
-                context.get_connection_manager().get_active_connections().at(0);
               auto request = protocol::codec::client_ping_encode();
-              spi::impl::ClientInvocation::create(
-                context, request, "", connection)
-                ->invoke_urgent()
-                .then(boost::launch::sync,
-                      [copy](boost::future<protocol::ClientMessage>) {
-                          copy->drop();
-                      });
+              spi::impl::ClientInvocation::invoke(
+                spi::impl::ClientInvocation::create(context, request, ""),
+                spi::impl::make_handled_result<void>(
+                  [copy](protocol::ClientMessage&) {
+                      copy->on_response_thread =
+                        spi::ClientContext(*copy->client)
+                          .get_invocation_service()
+                          .running_in_this_thread();
+                      copy->drop();
+                  },
+                  [](const boost::exception_ptr&) {}));
           } }
     };
 
     for (auto& thread : threads) {
         SCOPED_TRACE(thread.first);
-        auto copy = std::make_shared<last_copy>(client_config());
+        const bool is_for_response_thread = thread.first == "response thread";
+        client_config config;
+        if (is_for_response_thread) {
+            // Otherwise the thread that reads the connection delivers the
+            // response of a client that nothing else uses
+            config.set_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                                "false");
+        }
+        auto copy = std::make_shared<last_copy>(std::move(config));
         thread.second(copy);
         ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
+        ASSERT_EQ(is_for_response_thread, copy->on_response_thread);
     }
 }
 
@@ -4345,13 +4406,19 @@ struct BufferedMessageHandler
 class ClientMessageBuilderTest : public ::testing::Test
 {
 protected:
-    /// Reads a whole message with this correlation id through the builder
-    std::shared_ptr<protocol::ClientMessage> read(int64_t correlation_id)
+    /// Longer than a message whose buffer is kept for the next one
+    static constexpr size_t LONG_MESSAGE = 16 * 1024;
+
+    /// Reads a whole message with this correlation id through the builder,
+    /// with this many bytes after its header
+    std::shared_ptr<protocol::ClientMessage> read(int64_t correlation_id,
+                                                  size_t more_bytes = 0)
     {
         protocol::ClientMessage message(
-          protocol::ClientMessage::REQUEST_HEADER_LEN, true);
+          protocol::ClientMessage::REQUEST_HEADER_LEN + more_bytes, true);
         message.set_correlation_id(correlation_id);
         auto bytes = message.get_buffer()[0];
+        bytes.resize(bytes.size() + more_bytes);
         util::ByteBuffer buffer(reinterpret_cast<char*>(bytes.data()),
                                 bytes.size());
         handler_.msg.reset();
@@ -4389,6 +4456,60 @@ TEST_F(ClientMessageBuilderTest, a_held_message_is_not_read_into)
     ASSERT_NE(first.get(), second.get());
     ASSERT_EQ(1, first->get_correlation_id());
     ASSERT_EQ(2, second->get_correlation_id());
+}
+
+// A message keeps its bytes until another one is read into it. A long one is
+// not read into again, so it must go when its last holder lets go of it.
+TEST_F(ClientMessageBuilderTest, released_long_messages_are_freed_at_a_read)
+{
+    ASSERT_GT(LONG_MESSAGE + 0,
+              protocol::ClientMessage::LARGEST_REUSED_LENGTH + 0);
+    std::vector<std::shared_ptr<protocol::ClientMessage>> held;
+    std::vector<std::weak_ptr<protocol::ClientMessage>> released;
+    for (int i = 0; i < 100; ++i) {
+        held.push_back(read(i, LONG_MESSAGE));
+        released.emplace_back(held.back());
+    }
+    held.clear();
+
+    read(100);
+
+    for (const auto& message : released) {
+        ASSERT_TRUE(message.expired());
+    }
+}
+
+TEST_F(ClientMessageBuilderTest, a_held_long_message_stays_and_keeps_no_other)
+{
+    auto held = read(1, LONG_MESSAGE);
+    auto other = read(2, LONG_MESSAGE);
+    std::weak_ptr<protocol::ClientMessage> released = other;
+    other.reset();
+
+    read(3);
+
+    ASSERT_TRUE(released.expired());
+    ASSERT_EQ(1, held->get_correlation_id());
+    ASSERT_EQ(protocol::ClientMessage::REQUEST_HEADER_LEN + LONG_MESSAGE,
+              held->size());
+}
+
+// Each read looks at a few held messages only, and at other ones each time
+TEST_F(ClientMessageBuilderTest, many_held_long_messages_delay_a_free_briefly)
+{
+    std::vector<std::shared_ptr<protocol::ClientMessage>> held;
+    for (int i = 0; i < 6; ++i) {
+        held.push_back(read(i, LONG_MESSAGE));
+    }
+    std::weak_ptr<protocol::ClientMessage> released = read(6, LONG_MESSAGE);
+
+    read(7);
+    read(8);
+
+    ASSERT_TRUE(released.expired());
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_EQ(i, held[i]->get_correlation_id());
+    }
 }
 
 TEST(ClientMessageTest, testOperationNameGetSet)
@@ -4762,6 +4883,11 @@ TEST(ClientMessageTest, test_decode_sql_page_with_null)
     ASSERT_EQ(boost::none, page->rows()[1].get_object<std::string>(0));
 }
 
+// The race for the index is not forced. If two threads build it at the same
+// time they corrupt memory. AddressSanitizer, which the Debug jobs have,
+// reports that in every run (50 rounds: 30 of 30 on 4 cores). Without it a run
+// crashes in one of some hundred rounds (50 rounds: 7 of 40 runs, 2000 rounds:
+// 40 of 40).
 TEST(SqlRowMetadataTest, columns_are_found_by_name_by_many_threads)
 {
     std::vector<sql::sql_column_metadata> columns;
@@ -4770,7 +4896,12 @@ TEST(SqlRowMetadataTest, columns_are_found_by_name_by_many_threads)
                             sql::sql_column_type::integer,
                             true });
     }
-    for (int round = 0; round < 50; ++round) {
+    // Fewer rounds on a slow machine, where the threads take long to start
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (int round = 0;
+         round < 2000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
         // The first search makes the index
         const sql::sql_row_metadata metadata(columns);
         std::vector<std::thread> threads;
