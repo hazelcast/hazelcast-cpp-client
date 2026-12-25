@@ -40,6 +40,9 @@
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
+#include <hazelcast/client/spi/impl/ClientExecutionServiceImpl.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
+#include <hazelcast/client/spi/impl/sequence/CallIdSequence.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -1639,6 +1642,88 @@ TEST_F(ClientReplicatedMapNearCacheTest, testGetAllPopulatesNearCache)
     }
 
     assert_that_owned_entry_count_equals(*map, size);
+}
+
+TEST_F(ClientReplicatedMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
+{
+    auto near_cache = new_no_invalidation_near_cache_config();
+    near_cache.set_name(DEFAULT_NEAR_CACHE_NAME);
+    client_config_ = new_client_config();
+    client_config_->add_near_cache_config(near_cache);
+    // One thread handles the answers of the member, in their order
+    client_config_->set_executor_pool_size(1);
+    client_ = std::unique_ptr<hazelcast_client>(
+      new hazelcast_client(new_client(std::move(*client_config_)).get()));
+    map_ = client_->get_replicated_map(DEFAULT_NEAR_CACHE_NAME).get();
+    auto stats = get_near_cache_stats(*map_);
+    spi::ClientContext context(*client_);
+    auto last_call = [&]() {
+        return context.get_call_id_sequence()->get_last_call_id();
+    };
+
+    struct write
+    {
+        std::string name;
+        std::function<void(const std::function<void()>&)> run;
+    };
+    // Each sends its request, and waits for its end after sent()
+    std::vector<write> writes{
+        { "put",
+          [&](const std::function<void()>& sent) {
+              auto done = map_->put(1, 2);
+              sent();
+              done.get();
+          } },
+        { "remove",
+          [&](const std::function<void()>& sent) {
+              auto done = map_->remove<int, int>(1);
+              sent();
+              done.get();
+          } },
+        { "put_all",
+          [&](const std::function<void()>& sent) {
+              auto done =
+                map_->put_all(std::unordered_map<int, int>{ { 1, 2 } });
+              sent();
+              done.get();
+          } },
+        { "clear",
+          [&](const std::function<void()>& sent) {
+              auto done = map_->clear();
+              sent();
+              done.get();
+          } },
+        { "put that fails",
+          [&](const std::function<void()>& sent) {
+              auto done = map_->put(1, 2, std::chrono::milliseconds(-1));
+              sent();
+              EXPECT_THROW(done.get(), exception::iexception);
+          } },
+    };
+
+    for (auto& w : writes) {
+        map_->put(1, 1).get();
+
+        auto sent = std::make_shared<boost::latch>(1);
+        boost::asio::post(
+          context.get_client_execution_service()
+            .get_user_executor()
+            .get_executor(),
+          [sent]() { sent->wait_for(boost::chrono::seconds(60)); });
+        auto call = last_call();
+        auto value = map_->get<int, int>(1);
+        // A call which is not registered any more has its answer. So the read
+        // is handled before the write, and after the write was sent.
+        while (++call <= last_call()) {
+            ASSERT_TRUE_EVENTUALLY(
+              !context.get_invocation_service().get_invocation(call));
+        }
+
+        w.run([&]() { sent->count_down(); });
+
+        EXPECT_EQ(boost::make_optional(1), value.get()) << w.name;
+        EXPECT_EQ(0, stats->get_owned_entry_count()) << w.name;
+    }
 }
 
 TEST_F(ClientReplicatedMapNearCacheTest, testRemoveAllNearCache)
