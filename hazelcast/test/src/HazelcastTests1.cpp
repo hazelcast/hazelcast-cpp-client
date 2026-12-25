@@ -1550,6 +1550,25 @@ TEST_F(HeartbeatTest, testPing)
 
     hz.shutdown().get();
 }
+
+// The heartbeat timer and the timer that connects to the other members are
+// armed again by their own handlers on the client's thread pools, while
+// shutdown() cancels them from the caller's thread. Under ThreadSanitizer this
+// reported a data race on the timers before they were guarded.
+TEST_F(HeartbeatTest, shutdown_while_the_timers_fire)
+{
+    HazelcastServerFactory f("hazelcast/test/resources/short-heartbeat.xml");
+    HazelcastServer instance(f);
+    client_config config = get_config();
+    config.set_cluster_name("short-heartbeat-cluster")
+      .set_property("hazelcast_client_heartbeat_interval", "1");
+    hazelcast_client hz{ hazelcast::new_client(std::move(config)).get() };
+
+    // the timer that connects to the members fires every second
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    hz.shutdown().get();
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
