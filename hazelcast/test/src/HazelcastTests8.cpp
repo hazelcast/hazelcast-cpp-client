@@ -1865,7 +1865,7 @@ IssueTest::IssueTest()
           } else {
               // The received event should be the addition of key value: 2, 20
               ASSERT_EQ(20, event.get_value().get<int>().value());
-              this->latch2_.count_down();
+              this->latch2_.try_count_down();
           }
       })
       .on_updated([this](entry_event&& event) {
@@ -1928,11 +1928,17 @@ TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
     ASSERT_TRUE(server.shutdown());
     HazelcastServer server2(default_server_factory());
 
-    // Put a 2nd entry to the map
-    (void)map->put(2, 20).get();
-
-    // Verify that the 2nd entry is received by the listener
-    ASSERT_OPEN_EVENTUALLY(latch2_);
+    // Verify that the listener receives a 2nd entry. The client registers it
+    // again after it has connected, and an entry that is put earlier sends no
+    // event, so put it until the event comes. Only a new key sends an added
+    // event, so delete it first.
+    auto received = boost::cv_status::timeout;
+    for (int i = 0; i < 1200 && received == boost::cv_status::timeout; ++i) {
+        map->delete_entry(2).get();
+        map->put(2, 20).get();
+        received = latch2_.wait_for(boost::chrono::milliseconds(100));
+    }
+    ASSERT_EQ(boost::cv_status::no_timeout, received);
 
     // Shut down the server
     ASSERT_TRUE(server2.shutdown());
@@ -2033,6 +2039,26 @@ TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
     ASSERT_FALSE(hz.get_lifecycle_service().is_running());
 }
 
+TEST_F(IssueTest, shutdown_should_keep_a_proxy_until_its_calls_have_failed)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    // The application keeps no handle of the queue
+    std::weak_ptr<iqueue> queue = client.get_queue("never-offered-to").get();
+    auto proxy_was_alive = queue.lock()->take<int>().then(
+      boost::launch::sync, [queue](boost::future<boost::optional<int>> f) {
+          EXPECT_THROW(f.get(), exception::hazelcast_client_not_active);
+          return !queue.expired();
+      });
+    ASSERT_FALSE(proxy_was_alive.is_ready());
+
+    client.shutdown().get();
+
+    ASSERT_TRUE(proxy_was_alive.is_ready());
+    ASSERT_TRUE(proxy_was_alive.get());
+    ASSERT_TRUE(queue.expired());
+}
+
 TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
 {
     HazelcastServer server(default_server_factory());
@@ -2051,6 +2077,92 @@ TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
 
     ASSERT_NO_THROW(shutdown_future.get());
     ASSERT_TRUE(client_alive.expired());
+}
+
+TEST_F(IssueTest, add_listener_after_shutdown_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto id = map->add_entry_listener(entry_listener(), false);
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, add_listener_while_shutting_down_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    boost::future<boost::uuids::uuid> id;
+    hz.add_lifecycle_listener(lifecycle_listener().on_shutting_down(
+      [&]() { id = map->add_entry_listener(entry_listener(), false); }));
+
+    hz.shutdown().get();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, remove_unknown_listener_after_shutdown_returns_false)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto removed =
+      map->remove_entry_listener(boost::uuids::random_generator()());
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_FALSE(removed.get());
+}
+
+TEST_F(IssueTest, remove_listener_after_shutdown_returns_true)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    auto id = map->add_entry_listener(entry_listener(), false).get();
+    hz.shutdown().get();
+
+    auto removed = map->remove_entry_listener(id);
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(removed.get());
+}
+
+TEST_F(IssueTest, execute_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().execute(
+      [&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().schedule(
+      [&ran]() { ran = true; }, std::chrono::milliseconds(1));
+
+    ASSERT_TRUE(ran);
 }
 
 TEST_F(IssueTest, testIssue753)

@@ -1900,9 +1900,12 @@ SSLSocket::get_ciphers()
 }
 
 void
-SSLSocket::post_connect()
+SSLSocket::post_connect(
+  std::function<void(const boost::system::error_code&)> done)
 {
-    socket_.handshake(boost::asio::ssl::stream_base::client);
+    socket_.async_handshake(
+      boost::asio::ssl::stream_base::client,
+      boost::asio::bind_executor(socket_strand_, std::move(done)));
 }
 
 std::ostream&
