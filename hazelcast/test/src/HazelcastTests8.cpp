@@ -1865,7 +1865,7 @@ IssueTest::IssueTest()
           } else {
               // The received event should be the addition of key value: 2, 20
               ASSERT_EQ(20, event.get_value().get<int>().value());
-              this->latch2_.count_down();
+              this->latch2_.try_count_down();
           }
       })
       .on_updated([this](entry_event&& event) {
@@ -1928,11 +1928,17 @@ TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
     ASSERT_TRUE(server.shutdown());
     HazelcastServer server2(default_server_factory());
 
-    // Put a 2nd entry to the map
-    (void)map->put(2, 20).get();
-
-    // Verify that the 2nd entry is received by the listener
-    ASSERT_OPEN_EVENTUALLY(latch2_);
+    // Verify that the listener receives a 2nd entry. The client registers it
+    // again after it has connected, and an entry that is put earlier sends no
+    // event, so put it until the event comes. Only a new key sends an added
+    // event, so delete it first.
+    auto received = boost::cv_status::timeout;
+    for (int i = 0; i < 1200 && received == boost::cv_status::timeout; ++i) {
+        map->delete_entry(2).get();
+        map->put(2, 20).get();
+        received = latch2_.wait_for(boost::chrono::milliseconds(100));
+    }
+    ASSERT_EQ(boost::cv_status::no_timeout, received);
 
     // Shut down the server
     ASSERT_TRUE(server2.shutdown());
@@ -2017,6 +2023,40 @@ TEST_F(IssueTest,
 
     t.join();
     hz.shutdown().get();
+}
+
+TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
+{
+    HazelcastServer server(default_server_factory());
+    // keeps the client alive after the copy below is destroyed
+    auto hz = new_client().get();
+    std::unique_ptr<hazelcast_client> hz_copy(new hazelcast_client(hz));
+
+    auto shutdown_future = hz_copy->shutdown();
+    hz_copy.reset();
+
+    ASSERT_NO_THROW(shutdown_future.get());
+    ASSERT_FALSE(hz.get_lifecycle_service().is_running());
+}
+
+TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
+{
+    HazelcastServer server(default_server_factory());
+    std::unique_ptr<hazelcast_client> hz(
+      new hazelcast_client(new_client().get()));
+    // the client keeps the listener, and so this object, until it is destroyed
+    auto held_by_client = std::make_shared<int>(0);
+    std::weak_ptr<int> client_alive = held_by_client;
+    hz->add_lifecycle_listener(
+      lifecycle_listener().on_shutdown([held_by_client]() {}));
+    held_by_client.reset();
+    ASSERT_FALSE(client_alive.expired());
+
+    auto shutdown_future = hz->shutdown();
+    hz.reset();
+
+    ASSERT_NO_THROW(shutdown_future.get());
+    ASSERT_TRUE(client_alive.expired());
 }
 
 TEST_F(IssueTest, testIssue753)

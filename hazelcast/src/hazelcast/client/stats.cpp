@@ -96,7 +96,7 @@ void
 Statistics::shutdown()
 {
     if (send_task_timer_) {
-        send_task_timer_->cancel();
+        client_context_.get_client_execution_service().cancel(send_task_timer_);
     }
 }
 
