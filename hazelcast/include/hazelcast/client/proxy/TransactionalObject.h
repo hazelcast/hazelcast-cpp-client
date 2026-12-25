@@ -47,41 +47,14 @@ protected:
 
     std::chrono::milliseconds get_timeout() const;
 
-    /**
-     * Sends the request to the member on which the transaction was started.
-     * The other members do not know the transaction. Hides the function of the
-     * base class, which lets the load balancer choose the member.
-     */
+    /// Sends the request to the member on which the transaction was started.
+    /// The other members do not know the transaction.
     boost::future<protocol::ClientMessage> invoke(
-      protocol::ClientMessage& request);
-
-    /// Like invoke, and decodes the response
-    template<typename T>
-    boost::future<T> invoke_and_get_future(protocol::ClientMessage& request)
-    {
-        return decode_response(invoke(request), static_cast<T*>(nullptr));
-    }
+      protocol::ClientMessage& request) override;
 
     const std::string service_name_;
     const std::string name_;
     txn::TransactionProxy& context_;
-
-private:
-    template<typename T>
-    static boost::future<T> decode_response(
-      boost::future<protocol::ClientMessage> response,
-      T*)
-    {
-        return decode<T>(std::move(response));
-    }
-
-    template<typename T>
-    static boost::future<boost::optional<T>> decode_response(
-      boost::future<protocol::ClientMessage> response,
-      boost::optional<T>*)
-    {
-        return decode_optional_var_sized<T>(std::move(response));
-    }
 };
 } // namespace proxy
 } // namespace client
