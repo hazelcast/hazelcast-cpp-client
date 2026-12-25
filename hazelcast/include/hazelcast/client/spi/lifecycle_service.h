@@ -68,7 +68,7 @@ private:
     ClientContext& client_context_;
     class listener_thread;
     std::unique_ptr<listener_thread> listener_thread_;
-    std::mutex listener_lock_;
+    std::mutex uuid_generator_lock_;
     std::atomic<bool> active_{ false };
     boost::latch shutdown_completed_latch_;
     std::mt19937 random_generator_{ std::random_device{}() };

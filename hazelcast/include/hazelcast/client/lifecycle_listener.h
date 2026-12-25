@@ -33,11 +33,18 @@ class lifecycle_service;
  *
  * The client calls the listeners on a thread that it keeps for them, one
  * event after the other in the order in which they happened. A listener may
- * call the client.
+ * call the client. A call in a listener of SHUTTING_DOWN or SHUTDOWN can fail
+ * because the client is shutting down.
  *
  * \warning
  * While a listener runs, the other listeners and the events that follow wait
- * for it, and so does the shutdown of the client.
+ * for it, and so does the shutdown of the client. hazelcast::new_client()
+ * returns when the listeners of the events of the start have returned.
+ *
+ * \warning
+ * No listener is called once the client is destroyed. So if a listener
+ * destroys the last copy of the client, the events that follow may not be
+ * delivered, SHUTTING_DOWN and SHUTDOWN included.
  *
  * \see LifecycleEvent
  * \see hazelcast_client::addlifecycle_listener

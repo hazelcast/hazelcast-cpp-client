@@ -332,8 +332,9 @@ public:
      * The lifecycle listeners have been called for SHUTTING_DOWN and SHUTDOWN
      * when the future is ready. If a lifecycle listener calls this function,
      * the shutdown runs on the calling thread, and the listeners are called
-     * for these two events after that listener has returned. If the client is
-     * being shut down already, the function returns at once in a listener.
+     * for these two events after that listener has returned, when the client
+     * is shut down already. If the client is being shut down already, the
+     * function returns at once in a listener.
      *
      * @return a future that becomes ready when the shutdown is complete.
      */

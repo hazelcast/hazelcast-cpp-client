@@ -368,10 +368,14 @@ public:
         finish();
         if (thread_.joinable()) {
             // A listener destroys the client, so the thread cannot be waited
-            // for. It calls the listeners for what is queued and ends then.
-            // It uses nothing but the state from now on.
+            // for. No listener is called after this one: it could use the
+            // client. The thread uses nothing but the state from now on.
+            std::deque<event> events;
+            decltype(state::listeners) listeners;
             {
                 std::lock_guard<std::mutex> lock(state_->mutex);
+                events.swap(state_->events);
+                listeners.swap(state_->listeners);
                 state_->log = nullptr;
             }
             thread_.detach();
@@ -410,25 +414,33 @@ public:
      */
     void post(listener_call call, logger& lg)
     {
-        std::lock_guard<std::mutex> lock(state_->mutex);
+        std::unique_lock<std::mutex> lock(state_->mutex);
         if (state_->listeners.empty() || state_->stopped) {
             return;
+        }
+        if (!thread_.joinable()) {
+            try {
+                thread_ = std::thread(run, state_);
+            } catch (const std::exception& e) {
+                // To fire an event must not fail what the client is doing,
+                // such as to start, to connect again or to shut down
+                lock.unlock();
+                HZ_LOG(lg,
+                       severe,
+                       (boost::format("The thread that calls the lifecycle "
+                                      "listeners could not be started, they "
+                                      "are not called for an event: %1%") %
+                        e.what())
+                         .str());
+                return;
+            }
+            state_->thread_id = thread_.get_id();
         }
         state_->events.push_back(
           { std::move(call),
             std::vector<registration>(state_->listeners.begin(),
                                       state_->listeners.end()) });
         state_->log = &lg;
-        if (!thread_.joinable()) {
-            try {
-                thread_ = std::thread(run, state_);
-            } catch (...) {
-                // nothing would take the event from the queue
-                state_->events.pop_back();
-                throw;
-            }
-            state_->thread_id = thread_.get_id();
-        }
         state_->changed.notify_all();
     }
 
@@ -527,7 +539,7 @@ private:
             s->busy = true;
             for (auto& item : e.listeners) {
                 if (s->listeners.find(item.first) == s->listeners.end()) {
-                    // removed since the event was fired
+                    // removed since the event was fired, or the client is gone
                     continue;
                 }
                 s->calling = item.second.get();
@@ -555,12 +567,13 @@ private:
                               lifecycle_listener& listener,
                               state& s)
     {
-        std::string failure;
+        std::string failure = "A lifecycle listener threw an exception";
         try {
             call(listener);
             return;
         } catch (const std::exception& e) {
-            failure = e.what();
+            failure += ": ";
+            failure += e.what();
         } catch (...) {
         }
 
@@ -573,12 +586,7 @@ private:
         // away either after this thread has ended or in a listener that this
         // thread calls.
         if (lg) {
-            HZ_LOG(*lg,
-                   warning,
-                   (boost::format("A lifecycle listener threw an exception: "
-                                  "%1%") %
-                    failure)
-                     .str());
+            HZ_LOG(*lg, warning, failure);
         }
     }
 
@@ -670,8 +678,9 @@ lifecycle_service::shutdown()
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
         // As before, the listeners have returned for every event when the
-        // executors are closed and the shutdown is complete
-        listener_thread_->flush();
+        // executors are closed and the shutdown is complete, unless a
+        // listener runs the shutdown
+        listener_thread_->finish();
         client_context_.get_client_execution_service().shutdown();
         client_context_.get_serialization_service().dispose();
         shutdown_completed_latch_.count_down();
@@ -685,13 +694,12 @@ lifecycle_service::shutdown()
             e.what()));
         shutdown_completed_latch_.count_down();
     }
-    listener_thread_->finish();
 }
 
 boost::uuids::uuid
 lifecycle_service::add_listener(lifecycle_listener&& lifecycle_listener)
 {
-    std::lock_guard<std::mutex> lg(listener_lock_);
+    std::lock_guard<std::mutex> lg(uuid_generator_lock_);
     const auto id = uuid_generator_();
     listener_thread_->add(id, std::move(lifecycle_listener));
     return id;
