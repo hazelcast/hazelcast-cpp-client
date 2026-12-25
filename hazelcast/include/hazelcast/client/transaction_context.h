@@ -41,6 +41,9 @@ public:
 
 namespace hazelcast {
 namespace client {
+namespace impl {
+class hazelcast_client_instance_impl;
+} // namespace impl
 namespace spi {
 namespace impl {
 class ClientTransactionManagerServiceImpl;
@@ -194,6 +197,12 @@ public:
     }
 
 private:
+    /**
+     * Keeps the client until the application has dropped this context too.
+     * The first member: it is released after the connection, which refers to
+     * the client.
+     */
+    std::shared_ptr<impl::hazelcast_client_instance_impl> client_;
     transaction_options options_;
     std::shared_ptr<connection::Connection> txn_connection_;
     txn::TransactionProxy transaction_;

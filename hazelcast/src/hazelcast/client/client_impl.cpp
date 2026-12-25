@@ -533,6 +533,12 @@ hazelcast_client_instance_impl::get_cp_subsystem()
     return cp_subsystem_;
 }
 
+void
+hazelcast_client_instance_impl::release_cp_locks()
+{
+    cp_subsystem_.proxy_factory_.release_locks();
+}
+
 sql::sql_service&
 hazelcast_client_instance_impl::get_sql()
 {

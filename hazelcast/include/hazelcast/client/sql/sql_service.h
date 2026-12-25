@@ -16,6 +16,7 @@
 #pragma once
 
 #include "hazelcast/util/export.h"
+#include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/sql/sql_result.h"
 #include "hazelcast/client/sql/sql_statement.h"
 #include "hazelcast/client/sql/hazelcast_sql_exception.h"
@@ -129,6 +130,9 @@ public:
 private:
     friend client::impl::hazelcast_client_instance_impl;
     friend sql_result;
+
+    /// A copy of the service of the client holds the client
+    client::spi::client_holder client_holder_;
 
     client::spi::ClientContext& client_context_;
 

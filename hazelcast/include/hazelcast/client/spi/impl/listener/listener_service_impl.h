@@ -63,6 +63,13 @@ public:
 
     void shutdown();
 
+    /**
+     * Releases the listeners at the end of the shutdown, when no thread is
+     * left that could call one. A listener can hold an object of the client,
+     * and with it the client. The registrations stay known.
+     */
+    void release_listeners();
+
     boost::future<boost::uuids::uuid> register_listener(
       std::shared_ptr<ListenerMessageCodec> listener_message_codec,
       std::shared_ptr<client::impl::BaseEventHandler> handler);
