@@ -17,17 +17,17 @@
 #pragma once
 
 #include <mutex>
+#include <string>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/post.hpp>
 
+#include "hazelcast/logger.h"
 #include "hazelcast/client/spi/lifecycle_service.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
 #include "hazelcast/util/hz_thread_pool.h"
 
 namespace hazelcast {
-class logger;
-
 namespace client {
 class client_properties;
 
@@ -40,7 +40,8 @@ public:
     ClientExecutionServiceImpl(const std::string& name,
                                const client_properties& properties,
                                int32_t user_pool_size,
-                               spi::lifecycle_service& service);
+                               spi::lifecycle_service& service,
+                               logger& lg);
 
     void start();
 
@@ -93,6 +94,7 @@ private:
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;
     int32_t user_pool_size_;
+    logger& logger_;
     // guards arming a repeating timer again against cancel()
     std::mutex timers_mutex_;
 
@@ -117,8 +119,12 @@ private:
 
             try {
                 token();
-            } catch (std::exception&) {
-                assert(false);
+            } catch (std::exception& e) {
+                // A repeated task runs again after its period, also when one
+                // of its runs has thrown.
+                HZ_LOG(logger_,
+                       warning,
+                       std::string("A scheduled task has thrown. ") + e.what());
             }
 
             if (period.count()) {

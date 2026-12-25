@@ -13,10 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <thread>
@@ -2163,6 +2166,44 @@ TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
       [&ran]() { ran = true; }, std::chrono::milliseconds(1));
 
     ASSERT_TRUE(ran);
+}
+
+TEST_F(IssueTest, repeated_task_runs_again_after_it_threw)
+{
+    HazelcastServer server(default_server_factory());
+    // shared, because the client may still log after an assert below failed
+    auto log =
+      std::make_shared<std::pair<std::mutex, std::vector<std::string>>>();
+    auto config = get_config();
+    config.get_logger_config().handler([log](const std::string&,
+                                             const std::string&,
+                                             logger::level,
+                                             const std::string& msg) {
+        std::lock_guard<std::mutex> g{ log->first };
+        log->second.push_back(msg);
+    });
+    auto hz = new_client(std::move(config)).get();
+    auto& execution_service =
+      spi::ClientContext(hz).get_client_execution_service();
+
+    auto runs = std::make_shared<std::atomic<int>>(0);
+    auto timer = execution_service.schedule_with_repetition(
+      [runs]() {
+          if (++*runs == 1) {
+              throw std::runtime_error("expected");
+          }
+      },
+      std::chrono::milliseconds(10),
+      std::chrono::milliseconds(10));
+
+    ASSERT_TRUE_EVENTUALLY(runs->load() >= 2);
+    execution_service.cancel(timer);
+    // the run that threw is in the log, once
+    std::lock_guard<std::mutex> g{ log->first };
+    ASSERT_EQ(1,
+              std::count(log->second.begin(),
+                         log->second.end(),
+                         "A scheduled task has thrown. expected"));
 }
 
 TEST_F(IssueTest, testIssue753)

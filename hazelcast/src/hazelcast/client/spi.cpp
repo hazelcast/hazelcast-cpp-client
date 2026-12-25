@@ -1614,10 +1614,12 @@ ClientExecutionServiceImpl::ClientExecutionServiceImpl(
   const std::string& name,
   const client_properties& properties,
   int32_t user_pool_size,
-  spi::lifecycle_service& service)
+  spi::lifecycle_service& service,
+  logger& lg)
   : lifecycle_service_(service)
   , client_properties_(properties)
   , user_pool_size_(user_pool_size)
+  , logger_(lg)
 {
     (void)name;
 }
