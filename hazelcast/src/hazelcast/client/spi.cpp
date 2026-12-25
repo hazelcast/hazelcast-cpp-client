@@ -120,7 +120,17 @@ ProxyManager::destroy()
                          se.what()));
         }
     }
-    proxies_.clear();
+    shut_down_proxies_.swap(proxies_);
+}
+
+void
+ProxyManager::release_proxies()
+{
+    proxy_map released;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        released.swap(shut_down_proxies_);
+    }
 }
 
 boost::future<void>
@@ -412,6 +422,8 @@ lifecycle_service::shutdown()
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
         client_context_.get_client_execution_service().shutdown();
+        // The threads which run what follows a call have ended
+        client_context_.get_proxy_manager().release_proxies();
         client_context_.get_serialization_service().dispose();
         shutdown_completed_latch_.count_down();
     } catch (std::exception& e) {
