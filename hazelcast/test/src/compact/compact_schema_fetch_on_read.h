@@ -112,6 +112,71 @@ TEST_F(CompactSchemaFetchOnRead, imap_get)
     EXPECT_EQ(a_t->nested.y, 101);
 }
 
+TEST_F(CompactSchemaFetchOnRead, needs_no_second_user_thread)
+{
+    put_record_with_rc();
+    auto reader = connect(1);
+    auto map = reader.get_map(map_name_).get();
+    // The response waits for the only user thread, which then reads the value
+    auto busy = keep_user_thread_busy(reader);
+
+    auto value = map->get<std::string, sample_compact_type>(key_);
+    busy.reset();
+
+    if (value.wait_for(boost::chrono::seconds(60)) !=
+        boost::future_status::ready) {
+        // The shutdown would wait for the blocked thread for ever, so this
+        // client is never shut down
+        new hazelcast_client(reader);
+        FAIL() << "the fetch of the schema waits for a second user thread";
+    }
+    ASSERT_EQ(100, value.get()->x);
+    reader.shutdown().get();
+}
+
+TEST_F(CompactSchemaFetchOnRead, waits_for_the_next_connection)
+{
+    put_record_with_rc();
+    auto reader = connect(1);
+    auto map = reader.get_map(map_name_).get();
+    auto busy = keep_user_thread_busy(reader);
+    auto value = map->get<std::string, sample_compact_type>(key_);
+    ASSERT_NO_FATAL_FAILURE(wait_for_response_of_last_call(reader));
+
+    // The user thread asks for the schema when there is no member. The client
+    // has to connect while the thread waits.
+    member_->shutdown();
+    busy.reset();
+    HazelcastServer another_member{ *factory_ };
+
+    if (value.wait_for(boost::chrono::seconds(60)) !=
+        boost::future_status::ready) {
+        // As above
+        new hazelcast_client(reader);
+        FAIL() << "the user thread still waits for the schema";
+    }
+    // The new member does not know it
+    ASSERT_THROW(value.get(), exception::hazelcast_serialization);
+    reader.shutdown().get();
+}
+
+TEST_F(CompactSchemaFetchOnRead, gives_the_call_ids_back)
+{
+    put_record_with_rc();
+    // One call at a time. An id that is not given back blocks the next call.
+    auto cfg = config();
+    cfg.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    cfg.set_property("hazelcast.client.invocation.backoff.timeout.millis",
+                     "10000");
+    auto reader = new_client(std::move(cfg)).get();
+    auto map = reader.get_map(map_name_).get();
+
+    // Fetches the schemas of the value
+    ASSERT_EQ(100, (map->get<std::string, sample_compact_type>(key_).get()->x));
+    ASSERT_EQ(1, map->size().get());
+    reader.shutdown().get();
+}
+
 TEST_F(CompactSchemaFetchOnRead, ensure_schema_is_cached)
 {
     put_record_with_rc();

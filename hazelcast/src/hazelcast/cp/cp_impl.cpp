@@ -99,7 +99,7 @@ proxy_session_manager::request_new_session(const raft_group_id& group_id)
       group_id, client_.get_name());
     auto response = client::spi::impl::ClientInvocation::create(
                       client_, request, "sessionManager")
-                      ->invoke()
+                      ->invoke_for_client()
                       .get();
     auto session_id = response.get_first_fixed_sized_field<int64_t>();
     auto ttl_millis = response.get<int64_t>();
@@ -287,7 +287,7 @@ proxy_session_manager::generate_thread_id(const raft_group_id& group_id)
       client::protocol::codec::cpsession_generatethreadid_encode(group_id);
     return client::spi::impl::ClientInvocation::create(
              client_, request, "sessionManager")
-      ->invoke()
+      ->invoke_for_client()
       .get()
       .get_first_fixed_sized_field<int64_t>();
 }

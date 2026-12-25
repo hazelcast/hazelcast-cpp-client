@@ -1262,6 +1262,23 @@ TEST_F(ReliableTopicTest, testBasics)
     ASSERT_OPEN_EVENTUALLY(state->latch_for_cancel);
 }
 
+TEST_F(ReliableTopicTest, destroy_with_one_user_thread)
+{
+    auto one_thread_client = connect_with_one_user_thread(get_config());
+    auto topic = one_thread_client.get_reliable_topic(get_test_name()).get();
+    topic->publish(1).get();
+    auto buffer = client->get_ringbuffer("_hz_rb_" + get_test_name()).get();
+    ASSERT_EQ(1, buffer->size().get());
+
+    // The ringbuffer of the topic goes first
+    ASSERT_TRUE(ends_on_the_only_user_thread(
+      one_thread_client, [topic]() { return topic->destroy(); }));
+
+    ASSERT_EQ(0, buffer->size().get());
+    buffer->destroy().get();
+    one_thread_client.shutdown().get();
+}
+
 TEST_F(ReliableTopicTest, testListenerSequence)
 {
     ASSERT_NO_THROW(topic_ =

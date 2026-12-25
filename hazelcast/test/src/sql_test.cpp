@@ -1051,6 +1051,27 @@ TEST_F(SqlTest, rows_can_be_used_even_after_the_result_is_destroyed)
     EXPECT_EQ("hello", rows[1].get_object<std::string>(1).value());
 }
 
+TEST_F(SqlTest, open_result_dropped_on_the_only_user_thread)
+{
+    // `generate_series` is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    auto one_thread_client = connect_with_one_user_thread(get_config());
+    auto result = std::make_shared<std::shared_ptr<sql::sql_result>>(
+      one_thread_client.get_sql()
+        .execute("SELECT v FROM TABLE(generate_series(1, 100000))")
+        .get());
+
+    ASSERT_TRUE(ends_on_the_only_user_thread(one_thread_client, [result]() {
+        // Its destructor closes the query on the member
+        result->reset();
+        return boost::make_ready_future();
+    }));
+
+    one_thread_client.shutdown().get();
+}
+
 TEST_F(SqlTest, sql_result_public_apis_should_throw_after_close)
 {
     // `TABLE` clause is not supported before 5.0.0

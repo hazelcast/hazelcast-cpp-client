@@ -24,7 +24,13 @@
 
 #include <gtest/gtest.h>
 
+#include "hazelcast/client/hazelcast_client.h"
 #include "hazelcast/client/spi/ClientContext.h"
+#include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
+#include "hazelcast/client/spi/impl/ClientInvocation.h"
+#include "hazelcast/client/spi/impl/ClientInvocationServiceImpl.h"
+#include "hazelcast/client/spi/impl/sequence/CallIdSequence.h"
+#include "hazelcast/util/hz_thread_pool.h"
 
 inline std::string
 random_string()
@@ -37,6 +43,68 @@ random_string()
     boost::replace_all(text, "-", "");
 
     return "random" + text;
+}
+
+/// Occupies one user thread until the result is reset or destroyed. The client
+/// must live longer, since its end waits for the thread.
+inline std::shared_ptr<void>
+keep_user_thread_busy(const hazelcast::client::hazelcast_client& client)
+{
+    auto until = std::make_shared<boost::latch>(1);
+    hazelcast::client::spi::ClientContext(client)
+      .get_client_execution_service()
+      .get_user_executor()
+      .submit([until]() { until->wait(); });
+    return std::shared_ptr<void>(nullptr,
+                                 [until](void*) { until->count_down(); });
+}
+
+/// Waits until the response of the last call that the client sent is on its way
+/// to the user executor.
+inline void
+wait_for_response_of_last_call(
+  const hazelcast::client::hazelcast_client& client)
+{
+    hazelcast::client::spi::ClientContext context(client);
+    auto id = context.get_call_id_sequence()->get_last_call_id();
+    for (int i = 0; i < 6000; ++i) {
+        // Deregistered after its future is completed
+        if (!context.get_invocation_service().get_invocation(id)) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    FAIL() << "no response came";
+}
+
+/// Makes the call on the only user thread of a client. If the call does not
+/// end, it blocks that thread, and this returns false.
+template<typename F>
+bool
+ends_on_the_only_user_thread(hazelcast::client::hazelcast_client& client,
+                             F call)
+{
+    auto result = boost::async(hazelcast::client::spi::ClientContext(client)
+                                 .get_client_execution_service()
+                                 .get_user_executor(),
+                               std::move(call))
+                    .unwrap();
+    if (result.wait_for(boost::chrono::seconds(60)) !=
+        boost::future_status::ready) {
+        // Its shutdown would wait for the thread for ever, so this client is
+        // never shut down
+        new hazelcast::client::hazelcast_client(client);
+        return false;
+    }
+    result.get();
+    return true;
+}
+
+inline hazelcast::client::hazelcast_client
+connect_with_one_user_thread(hazelcast::client::client_config config)
+{
+    config.set_executor_pool_size(1);
+    return hazelcast::new_client(std::move(config)).get();
 }
 
 #define ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT_MSG(                                 \

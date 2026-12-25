@@ -100,7 +100,10 @@ void
 reliable_topic::post_destroy()
 {
     // destroy the underlying ringbuffer
-    ringbuffer_.get()->destroy().get();
+    get_context()
+      .get_proxy_manager()
+      .destroy_proxy(*ringbuffer_.get(), true)
+      .get();
 }
 
 namespace topic {
@@ -593,16 +596,15 @@ PNCounterImpl::get_crdt_operation_target(
         return replicaAddress;
     }
 
-    {
-        std::lock_guard<std::mutex> guard(target_selection_mutex_);
-        replicaAddress = current_target_replica_address_.load();
-        if (!replicaAddress || excluded_addresses.find(*replicaAddress) !=
-                                 excluded_addresses.end()) {
-            current_target_replica_address_ =
-              choose_target_replica(excluded_addresses);
-        }
+    std::lock_guard<std::mutex> guard(target_selection_mutex_);
+    replicaAddress = current_target_replica_address_.load();
+    if (!replicaAddress ||
+        excluded_addresses.find(*replicaAddress) != excluded_addresses.end()) {
+        replicaAddress = choose_target_replica(excluded_addresses);
+        current_target_replica_address_ = replicaAddress;
     }
-    return current_target_replica_address_;
+    // Not what another call has chosen meanwhile, that can be excluded here
+    return replicaAddress;
 }
 
 boost::shared_ptr<member>
@@ -650,14 +652,14 @@ PNCounterImpl::get_max_configured_replica_count()
           protocol::codec::pncounter_getconfiguredreplicacount_encode(
             get_name());
         max_configured_replica_count_ =
-          invoke_and_get_future<int32_t>(request).get();
+          decode<int32_t>(invoke_for_client(request)).get();
     }
     return max_configured_replica_count_;
 }
 
 boost::shared_ptr<member>
 PNCounterImpl::try_choose_a_new_target(
-  std::shared_ptr<std::unordered_set<member>> excluded_addresses,
+  std::shared_ptr<std::unordered_set<member>>& excluded_addresses,
   boost::shared_ptr<member> last_target,
   const exception::hazelcast_& last_exception)
 {
@@ -669,8 +671,6 @@ PNCounterImpl::try_choose_a_new_target(
                    "choosing different target. Cause: %2%") %
                  last_target % last_exception));
     if (excluded_addresses == EMPTY_ADDRESS_LIST) {
-        // TODO: Make sure that this only affects the local variable of the
-        // method
         excluded_addresses = std::make_shared<std::unordered_set<member>>();
     }
     excluded_addresses->insert(*last_target);
@@ -698,23 +698,25 @@ PNCounterImpl::invoke_get_internal(
         auto request = protocol::codec::pncounter_get_encode(
           get_name(), timestamps, target->get_uuid());
         return invoke_on_member(request, target->get_uuid())
-          .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-                try {
-                    return get_and_update_timestamps(std::move(f));
-                } catch (exception::hazelcast_& e) {
-                    return invoke_get_internal(excluded_addresses,
-                                               std::current_exception(),
-                                               try_choose_a_new_target(
-                                                 excluded_addresses, target, e))
-                      .get();
-                }
-            });
+          .then(boost::launch::sync,
+                [=](boost::future<protocol::ClientMessage> f) {
+                    try {
+                        return boost::make_ready_future(
+                          get_and_update_timestamps(std::move(f)));
+                    } catch (exception::hazelcast_& e) {
+                        // Do not wait for it: this can be the last user thread
+                        auto excluded = excluded_addresses;
+                        auto next =
+                          try_choose_a_new_target(excluded, target, e);
+                        return invoke_get_internal(
+                          excluded, std::current_exception(), next);
+                    }
+                })
+          .unwrap();
     } catch (exception::hazelcast_& e) {
+        auto next = try_choose_a_new_target(excluded_addresses, target, e);
         return invoke_get_internal(
-          excluded_addresses,
-          std::current_exception(),
-          try_choose_a_new_target(excluded_addresses, target, e));
+          excluded_addresses, std::current_exception(), next);
     }
 }
 
@@ -745,27 +747,31 @@ PNCounterImpl::invoke_add_internal(
           observed_clock_.get()->entry_set(),
           target->get_uuid());
         return invoke_on_member(request, target->get_uuid())
-          .then(
-            boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-                try {
-                    return get_and_update_timestamps(std::move(f));
-                } catch (exception::hazelcast_& e) {
-                    return invoke_add_internal(delta,
-                                               getBeforeUpdate,
-                                               excluded_addresses,
-                                               std::current_exception(),
-                                               try_choose_a_new_target(
-                                                 excluded_addresses, target, e))
-                      .get();
-                }
-            });
+          .then(boost::launch::sync,
+                [=](boost::future<protocol::ClientMessage> f) {
+                    try {
+                        return boost::make_ready_future(
+                          get_and_update_timestamps(std::move(f)));
+                    } catch (exception::hazelcast_& e) {
+                        // Do not wait for it: this can be the last user thread
+                        auto excluded = excluded_addresses;
+                        auto next =
+                          try_choose_a_new_target(excluded, target, e);
+                        return invoke_add_internal(delta,
+                                                   getBeforeUpdate,
+                                                   excluded,
+                                                   std::current_exception(),
+                                                   next);
+                    }
+                })
+          .unwrap();
     } catch (exception::hazelcast_& e) {
-        return invoke_add_internal(
-          delta,
-          getBeforeUpdate,
-          excluded_addresses,
-          std::current_exception(),
-          try_choose_a_new_target(excluded_addresses, target, e));
+        auto next = try_choose_a_new_target(excluded_addresses, target, e);
+        return invoke_add_internal(delta,
+                                   getBeforeUpdate,
+                                   excluded_addresses,
+                                   std::current_exception(),
+                                   next);
     }
 }
 
@@ -1523,6 +1529,18 @@ SerializingProxy::SerializingProxy(spi::ClientContext& context,
   , object_name_(object_name)
   , client_context_(context)
 {
+}
+
+boost::future<protocol::ClientMessage>
+SerializingProxy::invoke_for_client(protocol::ClientMessage& request,
+                                    int partition_id)
+{
+    return spi::impl::ClientInvocation::create(
+             client_context_,
+             std::make_shared<protocol::ClientMessage>(std::move(request)),
+             object_name_,
+             partition_id)
+      ->invoke_for_client();
 }
 
 int

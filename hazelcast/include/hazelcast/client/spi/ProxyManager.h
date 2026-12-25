@@ -90,8 +90,11 @@ public:
      * there is any, is a subject to a cluster-wide destruction.
      *
      * @param proxy the proxy to destroy.
+     * @param for_client a thread of the client waits for the result, @see
+     * ClientInvocation::invoke_for_client
      */
-    boost::future<void> destroy_proxy(ClientProxy& proxy);
+    boost::future<void> destroy_proxy(ClientProxy& proxy,
+                                      bool for_client = false);
 
     void init();
 

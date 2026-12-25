@@ -221,13 +221,13 @@ public:
     /**
      * Number of threads which replicate compact schemas to the cluster.
      * <p/>
-     * Every task on this pool blocks: replicate_schema_in_cluster() waits on
-     * invoke().get(), and on the retry path it sleeps for the invocation retry
-     * pause between attempts. A schema is replicated at most once per client,
-     * so this pool is idle in steady state and only a handful of threads are
-     * needed; sizing it any larger simply reserves threads that never run.
-     * Because the tasks block, a value of 1 makes concurrent writes of
-     * distinct unseen schemas serialize behind one another.
+     * Every task on this pool blocks: replicate_schema_in_cluster() waits for
+     * the response of the cluster, and on the retry path it sleeps for the
+     * invocation retry pause between attempts. A schema is replicated at most
+     * once per client, so this pool is idle in steady state and only a handful
+     * of threads are needed; sizing it any larger simply reserves threads that
+     * never run. Because the tasks block, a value of 1 makes concurrent writes
+     * of distinct unseen schemas serialize behind one another.
      */
     static const std::string SCHEMA_REPLICATION_POOL_SIZE;
     static const std::string SCHEMA_REPLICATION_POOL_SIZE_DEFAULT;

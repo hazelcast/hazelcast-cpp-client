@@ -81,6 +81,27 @@ TEST_F(CompactSchemaReplicationOnClusterRestart, on_cluster_restart)
                            check_schema_on_backend(schema_child));
 }
 
+TEST_F(CompactSchemaReplicationOnClusterRestart, needs_no_user_thread)
+{
+    auto writer = connect(1);
+    auto map = writer.get_map(random_string()).get();
+    map->put(random_string(), nested_type{}).get();
+    auto connected = std::make_shared<boost::latch>(1);
+    writer.add_lifecycle_listener(lifecycle_listener().on_connected(
+      [connected]() { connected->try_count_down(); }));
+    auto busy = keep_user_thread_busy(writer);
+
+    member_->shutdown();
+    HazelcastServer another_member{ *factory_ };
+    // Sent when the client is authenticated and has sent its schemas
+    auto status = connected->wait_for(boost::chrono::seconds(60));
+    busy.reset();
+
+    ASSERT_EQ(boost::cv_status::no_timeout, status);
+    ASSERT_TRUE(check_schema_on_backend(get_schema<nested_type>()));
+    writer.shutdown().get();
+}
+
 TEST_F(CompactSchemaReplicationOnClusterRestart,
        dont_replicate_if_there_are_no_schema_on_cluster_restart)
 {

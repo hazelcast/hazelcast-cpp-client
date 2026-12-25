@@ -138,7 +138,7 @@ ProxyManager::initialize(const std::shared_ptr<ClientProxy>& client_proxy)
 }
 
 boost::future<void>
-ProxyManager::destroy_proxy(ClientProxy& proxy)
+ProxyManager::destroy_proxy(ClientProxy& proxy, bool for_client)
 {
     DefaultObjectNamespace objectNamespace(proxy.get_service_name(),
                                            proxy.get_name());
@@ -156,9 +156,9 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
         if (registeredProxy) {
             try {
                 proxy.destroy_locally();
-                return proxy.destroy_remotely();
+                return proxy.destroy_remotely(for_client);
             } catch (exception::iexception&) {
-                proxy.destroy_remotely();
+                proxy.destroy_remotely(for_client);
                 throw;
             }
         }
@@ -657,16 +657,15 @@ ClientProxy::get_serialization_service()
 }
 
 boost::future<void>
-ClientProxy::destroy_remotely()
+ClientProxy::destroy_remotely(bool for_client)
 {
     auto clientMessage = protocol::codec::client_destroyproxy_encode(
       get_name(), get_service_name());
-    return spi::impl::ClientInvocation::create(
-             get_context(),
-             std::make_shared<protocol::ClientMessage>(
-               std::move(clientMessage)),
-             get_name())
-      ->invoke()
+    auto invocation = spi::impl::ClientInvocation::create(
+      get_context(),
+      std::make_shared<protocol::ClientMessage>(std::move(clientMessage)),
+      get_name());
+    return (for_client ? invocation->invoke_for_client() : invocation->invoke())
       .then(boost::launch::sync,
             [](boost::future<protocol::ClientMessage> f) { f.get(); });
 }
@@ -1738,6 +1737,26 @@ ClientInvocation::invoke()
     }
 
     return actual_work();
+}
+
+boost::future<protocol::ClientMessage>
+ClientInvocation::invoke_for_client(bool urgent)
+{
+    auto message = *client_message_.load();
+    assert(message->schemas_will_be_replicated().empty());
+    urgent_ = urgent;
+
+    auto id_seq = call_id_sequence_;
+    message->set_correlation_id(urgent ? id_seq->force_next() : id_seq->next());
+    invoke_on_selection();
+
+    auto self = shared_from_this();
+    return invocation_promise_.get_future().then(
+      boost::launch::sync,
+      [self, id_seq](boost::future<protocol::ClientMessage> f) {
+          id_seq->complete();
+          return f.get();
+      });
 }
 
 boost::future<protocol::ClientMessage>
