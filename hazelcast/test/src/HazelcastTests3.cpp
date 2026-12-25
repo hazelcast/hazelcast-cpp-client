@@ -1587,6 +1587,79 @@ protected:
                   get_near_cache_stats(client_map)->get_owned_entry_count());
     }
 
+    /// Without invalidation by the member, and with one user thread, which
+    /// handles the answers of the member in their order
+    void start_client_with_one_user_thread()
+    {
+        auto near_cache = new_no_invalidation_near_cache_config();
+        near_cache.set_name(DEFAULT_NEAR_CACHE_NAME);
+        client_config_ = new_client_config();
+        client_config_->add_near_cache_config(near_cache);
+        client_config_->set_executor_pool_size(1);
+        client_ = std::unique_ptr<hazelcast_client>(
+          new hazelcast_client(new_client(std::move(*client_config_)).get()));
+        map_ = client_->get_replicated_map(DEFAULT_NEAR_CACHE_NAME).get();
+    }
+
+    /// Keeps the only user thread, so that no call completes, until the latch
+    /// is counted down
+    std::shared_ptr<boost::latch> keep_user_thread()
+    {
+        auto release = std::make_shared<boost::latch>(1);
+        spi::ClientContext context(*client_);
+        boost::asio::post(
+          context.get_client_execution_service()
+            .get_user_executor()
+            .get_executor(),
+          [release]() { release->wait_for(boost::chrono::seconds(60)); });
+        return release;
+    }
+
+    struct own_write
+    {
+        std::string name;
+        std::function<void(const std::function<void()>&)> run;
+    };
+
+    /// The calls of the map that make a value of key 1 old. Each sends its
+    /// request, and waits for its end after sent()
+    std::vector<own_write> own_writes()
+    {
+        return {
+            { "put",
+              [this](const std::function<void()>& sent) {
+                  auto done = map_->put(1, 2);
+                  sent();
+                  done.get();
+              } },
+            { "remove",
+              [this](const std::function<void()>& sent) {
+                  auto done = map_->remove<int, int>(1);
+                  sent();
+                  done.get();
+              } },
+            { "put_all",
+              [this](const std::function<void()>& sent) {
+                  auto done =
+                    map_->put_all(std::unordered_map<int, int>{ { 1, 2 } });
+                  sent();
+                  done.get();
+              } },
+            { "clear",
+              [this](const std::function<void()>& sent) {
+                  auto done = map_->clear();
+                  sent();
+                  done.get();
+              } },
+            { "put that fails",
+              [this](const std::function<void()>& sent) {
+                  auto done = map_->put(1, 2, std::chrono::milliseconds(-1));
+                  sent();
+                  EXPECT_THROW(done.get(), exception::iexception);
+              } },
+        };
+    }
+
     std::unique_ptr<client_config> client_config_;
     config::near_cache_config near_cache_config_;
     std::unique_ptr<hazelcast_client> client_;
@@ -1646,70 +1719,17 @@ TEST_F(ClientReplicatedMapNearCacheTest, testGetAllPopulatesNearCache)
 
 TEST_F(ClientReplicatedMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
 {
-    auto near_cache = new_no_invalidation_near_cache_config();
-    near_cache.set_name(DEFAULT_NEAR_CACHE_NAME);
-    client_config_ = new_client_config();
-    client_config_->add_near_cache_config(near_cache);
-    // One thread handles the answers of the member, in their order
-    client_config_->set_executor_pool_size(1);
-    client_ = std::unique_ptr<hazelcast_client>(
-      new hazelcast_client(new_client(std::move(*client_config_)).get()));
-    map_ = client_->get_replicated_map(DEFAULT_NEAR_CACHE_NAME).get();
+    start_client_with_one_user_thread();
     auto stats = get_near_cache_stats(*map_);
     spi::ClientContext context(*client_);
     auto last_call = [&]() {
         return context.get_call_id_sequence()->get_last_call_id();
     };
 
-    struct write
-    {
-        std::string name;
-        std::function<void(const std::function<void()>&)> run;
-    };
-    // Each sends its request, and waits for its end after sent()
-    std::vector<write> writes{
-        { "put",
-          [&](const std::function<void()>& sent) {
-              auto done = map_->put(1, 2);
-              sent();
-              done.get();
-          } },
-        { "remove",
-          [&](const std::function<void()>& sent) {
-              auto done = map_->remove<int, int>(1);
-              sent();
-              done.get();
-          } },
-        { "put_all",
-          [&](const std::function<void()>& sent) {
-              auto done =
-                map_->put_all(std::unordered_map<int, int>{ { 1, 2 } });
-              sent();
-              done.get();
-          } },
-        { "clear",
-          [&](const std::function<void()>& sent) {
-              auto done = map_->clear();
-              sent();
-              done.get();
-          } },
-        { "put that fails",
-          [&](const std::function<void()>& sent) {
-              auto done = map_->put(1, 2, std::chrono::milliseconds(-1));
-              sent();
-              EXPECT_THROW(done.get(), exception::iexception);
-          } },
-    };
-
-    for (auto& w : writes) {
+    for (auto& w : own_writes()) {
         map_->put(1, 1).get();
 
-        auto sent = std::make_shared<boost::latch>(1);
-        boost::asio::post(
-          context.get_client_execution_service()
-            .get_user_executor()
-            .get_executor(),
-          [sent]() { sent->wait_for(boost::chrono::seconds(60)); });
+        auto sent = keep_user_thread();
         auto call = last_call();
         auto value = map_->get<int, int>(1);
         // A call which is not registered any more has its answer. So the read
@@ -1726,16 +1746,39 @@ TEST_F(ClientReplicatedMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
     }
 }
 
+TEST_F(ClientReplicatedMapNearCacheTest,
+       testOwnWriteRemovesWhatWasCachedAfterItWasSent)
+{
+    start_client_with_one_user_thread();
+    auto stats = get_near_cache_stats(*map_);
+    spi::ClientContext context(*client_);
+    auto near_cache =
+      context.get_near_cache_manager()
+        .get_near_cache<serialization::pimpl::data,
+                        serialization::pimpl::data,
+                        serialization::pimpl::data>(DEFAULT_NEAR_CACHE_NAME);
+    auto one = std::make_shared<serialization::pimpl::data>(
+      context.get_serialization_service().to_data<int>(1));
+
+    for (auto& w : own_writes()) {
+        map_->put(1, 1).get();
+
+        // The write cannot complete while the only user thread waits
+        auto sent = keep_user_thread();
+        w.run([&]() {
+            // What a read puts that started after the request was sent, and
+            // that a member answered with the old value
+            near_cache->put(one, one);
+            sent->count_down();
+        });
+
+        EXPECT_EQ(0, stats->get_owned_entry_count()) << w.name;
+    }
+}
+
 TEST_F(ClientReplicatedMapNearCacheTest, testReadOvertakenByWriteIsNotKept)
 {
-    auto near_cache = new_no_invalidation_near_cache_config();
-    near_cache.set_name(DEFAULT_NEAR_CACHE_NAME);
-    client_config_ = new_client_config();
-    client_config_->add_near_cache_config(near_cache);
-    client_config_->set_executor_pool_size(1);
-    client_ = std::unique_ptr<hazelcast_client>(
-      new hazelcast_client(new_client(std::move(*client_config_)).get()));
-    map_ = client_->get_replicated_map(DEFAULT_NEAR_CACHE_NAME).get();
+    start_client_with_one_user_thread();
     map_->put(1, 1).get();
 
     // Each task of the only user thread waits until it is released

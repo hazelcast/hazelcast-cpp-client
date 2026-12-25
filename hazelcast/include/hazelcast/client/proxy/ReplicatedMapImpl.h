@@ -205,8 +205,8 @@ protected:
         using value_type = boost::optional<serialization::pimpl::data>;
         if (!near_cache_ ||
             !near_cache_->get_key_state_marker()->try_mark(*sharedKey)) {
-            // Another read of the partition is under way and fills the near
-            // cache
+            // No near cache, or another read of the partition is under way:
+            // this read does not fill it
             return invoke_and_get_future<value_type>(request, key);
         }
         // Frees the mark
@@ -235,7 +235,8 @@ protected:
                             return response;
                         } catch (...) {
                             near_cache->invalidate(sharedKey);
-                            end_read();
+                            near_cache->get_key_state_marker()->force_unmark(
+                              *sharedKey);
                             throw;
                         }
                     });
