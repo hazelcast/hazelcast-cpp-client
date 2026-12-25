@@ -1174,14 +1174,19 @@ TEST_F(LifecycleListenerThreadTest,
     // when the client is
     auto held_by_logger = std::make_shared<int>(0);
     std::weak_ptr<int> client_alive = held_by_logger;
-    auto config = get_config();
-    config.get_logger_config().handler([held_by_logger](const std::string&,
-                                                        const std::string&,
-                                                        logger::level,
-                                                        const std::string&) {});
+    auto holder = std::make_shared<std::unique_ptr<hazelcast_client>>();
+    {
+        // Destroyed before the test waits: with libc++ a handler as small as
+        // this one is still in the configuration after the move
+        auto config = get_config();
+        config.get_logger_config().handler(
+          [held_by_logger](const std::string&,
+                           const std::string&,
+                           logger::level,
+                           const std::string&) {});
+        *holder = new_client_on_heap(std::move(config));
+    }
     held_by_logger.reset();
-    auto holder = std::make_shared<std::unique_ptr<hazelcast_client>>(
-      new_client_on_heap(std::move(config)));
     ASSERT_FALSE(client_alive.expired());
 
     // The client keeps the listener, and so this object, until it is
