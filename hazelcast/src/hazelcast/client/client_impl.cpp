@@ -346,7 +346,8 @@ hazelcast_client_instance_impl::init_execution_service()
       instance_name_,
       client_properties_,
       client_config_.get_executor_pool_size(),
-      lifecycle_service_);
+      lifecycle_service_,
+      *logger_);
 }
 
 void
