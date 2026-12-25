@@ -66,10 +66,21 @@ public:
 
     std::size_t size() const { return size_; }
 
+    /// Whether this object has all bytes of the key itself
+    bool is_short() const { return size_ <= sizeof(first_); }
+
     const byte* begin() const
     {
-        return size_ <= sizeof(first_) ? reinterpret_cast<const byte*>(first_)
-                                       : bytes_;
+        return is_short() ? reinterpret_cast<const byte*>(first_) : bytes_;
+    }
+
+    /// The same bytes somewhere else. A short key refers to nothing.
+    void refer_to(const byte* bytes) { bytes_ = bytes; }
+
+    std::shared_ptr<data> to_data() const
+    {
+        return std::make_shared<data>(
+          std::vector<byte>(begin(), begin() + size_));
     }
 
     bool operator==(const key_bytes& rhs) const
@@ -117,28 +128,42 @@ public:
     /// @return what the data has as the hash of its partition
     int partition_hash() const { return hash_; }
 
-    std::shared_ptr<data> to_data() const
-    {
-        return std::make_shared<data>(
-          std::vector<byte>(bytes_.begin(), bytes_.begin() + bytes_.size()));
-    }
+    std::shared_ptr<data> to_data() const { return bytes_.to_data(); }
 
 private:
     key_bytes bytes_;
     int hash_;
 };
 
-/// How a sharded_map keeps a serialized key
+/**
+ * How a sharded_map keeps a serialized key: its bytes, and those of a short key
+ * in the entry itself. A data would be a block for the data and one for its
+ * bytes with each entry, and hardly anything asks an entry for its key.
+ */
 class stored_key
 {
 public:
     explicit stored_key(const std::shared_ptr<data>& key)
-      : bytes_(key->to_byte_array().data(), key->total_size())
-      , key_(key)
+      : stored_key(key_bytes(key->to_byte_array().data(), key->total_size()))
     {
     }
 
-    const std::shared_ptr<data>& get() const { return key_; }
+    stored_key(const stored_key& rhs)
+      : stored_key(rhs.bytes_)
+    {
+    }
+
+    stored_key& operator=(const stored_key&) = delete;
+
+    ~stored_key()
+    {
+        if (!bytes_.is_short()) {
+            delete[] bytes_.begin();
+        }
+    }
+
+    /// @return a new data each time
+    std::shared_ptr<data> get() const { return bytes_.to_data(); }
 
     bool equals(const std::shared_ptr<data>& key) const
     {
@@ -149,8 +174,19 @@ public:
     bool equals(const key_bytes& key) const { return bytes_ == key; }
 
 private:
+    explicit stored_key(const key_bytes& bytes)
+      : bytes_(bytes)
+    {
+        byte* own = nullptr;
+        if (!bytes_.is_short()) {
+            own = new byte[bytes_.size()];
+            std::memcpy(own, bytes.begin(), bytes_.size());
+        }
+        bytes_.refer_to(own);
+    }
+
+    /// Refers to bytes which this object owns
     key_bytes bytes_;
-    std::shared_ptr<data> key_;
 };
 
 } // namespace pimpl

@@ -46,7 +46,8 @@ class SampleableConcurrentHashMap
 public:
     /// The key and the value of an entry, in the map
     using sample_type =
-      std::pair<const std::shared_ptr<KS>*, const std::shared_ptr<VS>*>;
+      std::pair<const client::serialization::pimpl::stored_key*,
+                const std::shared_ptr<VS>*>;
 
     explicit SampleableConcurrentHashMap(int32_t /* initial_capacity */) {}
 
@@ -72,12 +73,13 @@ public:
         std::vector<sample_type> samples;
         samples.reserve(count);
         if (count > 0) {
-            this->visit_from(random(),
-                             [&](const std::shared_ptr<KS>& key,
-                                 const std::shared_ptr<VS>& value) {
-                                 samples.emplace_back(&key, &value);
-                                 return samples.size() < count;
-                             });
+            this->visit_from(
+              random(),
+              [&](const client::serialization::pimpl::stored_key& key,
+                  const std::shared_ptr<VS>& value) {
+                  samples.emplace_back(&key, &value);
+                  return samples.size() < count;
+              });
         }
         if (!samples.empty()) {
             // An entry which follows many empty places is more often the first

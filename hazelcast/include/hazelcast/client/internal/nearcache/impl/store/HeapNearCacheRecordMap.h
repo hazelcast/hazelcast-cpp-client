@@ -67,13 +67,17 @@ public:
 
         void keep() override
         {
-            kept_key_ = *key_;
+            kept_key_ = get_accessor();
             kept_value_ = *value_;
-            key_ = &kept_key_;
+            key_ = nullptr;
             value_ = &kept_value_;
         }
 
-        std::shared_ptr<KS> get_accessor() const override { return *key_; }
+        /// A new key each time, unless the entry is kept
+        std::shared_ptr<KS> get_accessor() const override
+        {
+            return key_ ? key_->get() : kept_key_;
+        }
 
         const std::shared_ptr<R>& get_evictable() const override
         {
@@ -82,7 +86,7 @@ public:
 
         std::shared_ptr<K> get_key() const override
         {
-            return serialization_service_.to_shared_object<K>(*key_);
+            return serialization_service_.to_shared_object<K>(get_accessor());
         }
 
         std::shared_ptr<V> get_value() const override
@@ -109,8 +113,9 @@ public:
 
     private:
         /// In the map until keep is called: a copy of each candidate would
-        /// write to memory that the threads share
-        const std::shared_ptr<KS>* key_;
+        /// write to memory that the threads share, and the map has no key
+        /// that could be shared. Null when the entry is kept.
+        const serialization::pimpl::stored_key* key_;
         const std::shared_ptr<R>* value_;
         std::shared_ptr<KS> kept_key_;
         std::shared_ptr<R> kept_value_;
@@ -130,12 +135,12 @@ public:
              ++it) {
             const std::shared_ptr<C>& evictionCandidate = *it;
             // The key may have got another record since it was chosen
-            auto removed = this->remove(evictionCandidate->get_accessor());
+            auto key = evictionCandidate->get_accessor();
+            auto removed = this->remove(key);
             if (removed) {
                 actualEvictedCount++;
                 if (eviction_listener != NULL) {
-                    eviction_listener->on_evict(
-                      evictionCandidate->get_accessor(), removed, false);
+                    eviction_listener->on_evict(key, removed, false);
                 }
             }
         }

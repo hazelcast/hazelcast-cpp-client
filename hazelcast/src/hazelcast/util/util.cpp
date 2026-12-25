@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <climits>
@@ -28,6 +29,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <random>
 #include <shared_mutex>
 #include <sstream>
@@ -35,6 +37,17 @@
 #ifdef __linux__
 #include <sched.h>
 #include <sys/resource.h>
+#endif
+
+#if defined(__SANITIZE_ADDRESS__)
+#define HZ_BLOCKS_WITH_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HZ_BLOCKS_WITH_ASAN 1
+#endif
+#endif
+#ifdef HZ_BLOCKS_WITH_ASAN
+#include <sanitizer/asan_interface.h>
 #endif
 
 #include <boost/concept_check.hpp>
@@ -52,6 +65,7 @@
 #endif // HZ_BUILD_WITH_SSL
 
 #include "hazelcast/util/read_section.h"
+#include "hazelcast/util/thread_blocks.h"
 #include "hazelcast/util/striped_counter.h"
 #include "hazelcast/util/IOUtil.h"
 #include "hazelcast/util/AddressUtil.h"
@@ -576,6 +590,7 @@ read_section::~read_section()
 
 removed_objects::~removed_objects()
 {
+    free_all(handed_over_.load(std::memory_order_relaxed));
     free_all(added_);
     free_all(waiting_);
     free_all(unused_);
@@ -584,13 +599,39 @@ removed_objects::~removed_objects()
 void
 removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
 {
+    // Handed over without the mutex. Threads that remove at the same time
+    // would sleep for it and be woken up, which takes far longer than what is
+    // done with it.
+    auto* handed_over = removed.release();
+    handed_over->next_removed_ = handed_over_.load(std::memory_order_relaxed);
+    while (!handed_over_.compare_exchange_weak(
+      handed_over->next_removed_, handed_over, std::memory_order_seq_cst)) {
+    }
+
     object* freed = nullptr;
     {
-        std::lock_guard<std::mutex> guard(mutex_);
-        removed->next_removed_ = added_;
-        added_ = removed.release();
+        std::unique_lock<std::mutex> guard(mutex_, std::defer_lock);
+        if (has_many_objects) {
+            guard.lock();
+        } else if (!guard.try_lock()) {
+            // The thread which has the mutex has taken the object, or the next
+            // call takes it
+            return;
+        }
+        // All of them were removed before this point, which is what the
+        // search for open sections needs
+        std::size_t handed_over_count = 0;
+        for (auto* each =
+               handed_over_.exchange(nullptr, std::memory_order_seq_cst);
+             each;) {
+            auto* next = each->next_removed_;
+            each->next_removed_ = added_;
+            added_ = each;
+            each = next;
+            ++handed_over_count;
+        }
+        unchecked_ += handed_over_count;
 
-        ++unchecked_;
         if (has_many_objects) {
             find_unused();
             std::swap(freed, unused_);
@@ -598,7 +639,11 @@ removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
             if (!unused_ && unchecked_ * READERS_PER_REMOVAL >= readers_) {
                 find_unused();
             }
-            for (int i = 0; i < FREED_PER_REMOVAL && unused_; ++i) {
+            // Also for the calls which left their object to this one. It may
+            // have none: the call before took it.
+            std::size_t most =
+              FREED_PER_REMOVAL * (std::max<std::size_t>)(handed_over_count, 1);
+            for (std::size_t i = 0; i < most && unused_; ++i) {
                 auto* taken = unused_;
                 unused_ = taken->next_removed_;
                 taken->next_removed_ = freed;
@@ -681,6 +726,334 @@ removed_objects::free_all(object* first)
         std::unique_ptr<object> each(first);
         first = each->next_removed_;
     }
+}
+
+namespace {
+/// With the address sanitizer, a read or a write of these bytes is reported
+inline void
+forbid_use(void* memory, std::size_t size)
+{
+#ifdef HZ_BLOCKS_WITH_ASAN
+    ASAN_POISON_MEMORY_REGION(memory, size);
+#else
+    (void)memory;
+    (void)size;
+#endif
+}
+
+inline void
+allow_use(void* memory, std::size_t size)
+{
+#ifdef HZ_BLOCKS_WITH_ASAN
+    ASAN_UNPOISON_MEMORY_REGION(memory, size);
+#else
+    (void)memory;
+    (void)size;
+#endif
+}
+
+/// What a thread has of the blocks of thread_blocks
+struct block_home
+{
+    struct free_block
+    {
+        free_block* next;
+    };
+
+    /// Before each block
+    struct alignas(std::max_align_t) header
+    {
+        /// Null for a block which no thread keeps
+        block_home* home;
+        /// The size with the header, in units of GRAIN
+        std::size_t size_class;
+    };
+
+    static constexpr std::size_t GRAIN = 64;
+    static constexpr std::size_t CLASSES =
+      (thread_blocks::MAX_SIZE + sizeof(header) + GRAIN - 1) / GRAIN;
+
+    /// In `returned` of a home without a thread: no block is handed back
+    static free_block* closed()
+    {
+        static free_block mark{ nullptr };
+        return &mark;
+    }
+
+    static header* header_of(free_block* block)
+    {
+        return reinterpret_cast<header*>(block) - 1;
+    }
+
+    /// The bytes of a block behind its header
+    static std::size_t room_of(const header* start)
+    {
+        return start->size_class * GRAIN - sizeof(header);
+    }
+
+    /// A free block: all but its pointer must not be used
+    static free_block* as_free(void* memory)
+    {
+        // The block may have been shorter than the pointer
+        allow_use(memory, sizeof(free_block));
+        auto* block = new (memory) free_block;
+        forbid_use(block + 1, room_of(header_of(block)) - sizeof(free_block));
+        return block;
+    }
+
+    static void free_to_allocator(free_block* block)
+    {
+        auto* start = header_of(block);
+        allow_use(block, room_of(start));
+        ::operator delete(start);
+    }
+
+    /// Only for the thread of the home. At the limit, the size of which it
+    /// has most gives a block away, so that blocks of a size which the thread
+    /// no longer uses do not keep the others out.
+    void keep_or_free(free_block* block)
+    {
+        const auto index = header_of(block)->size_class - 1;
+        if (kept_count >= thread_blocks::MAX_KEPT) {
+            const auto most = static_cast<std::size_t>(
+              std::max_element(kept_of_size.begin(), kept_of_size.end()) -
+              kept_of_size.begin());
+            if (kept_of_size[most] <= kept_of_size[index] + 1U) {
+                free_to_allocator(block);
+                return;
+            }
+            free_to_allocator(take_kept(most));
+        }
+        block->next = kept[index];
+        kept[index] = block;
+        ++kept_of_size[index];
+        ++kept_count;
+    }
+
+    /// Only for the thread of the home
+    free_block* take_kept(std::size_t index)
+    {
+        auto* block = kept[index];
+        kept[index] = block->next;
+        --kept_of_size[index];
+        --kept_count;
+        return block;
+    }
+
+    /// Only for the thread of the home
+    void take_returned()
+    {
+        std::int64_t taken = 0;
+        auto* block = returned.exchange(nullptr, std::memory_order_acquire);
+        while (block) {
+            auto* next = block->next;
+            keep_or_free(block);
+            ++taken;
+            block = next;
+        }
+        returned_count.fetch_sub(taken, std::memory_order_relaxed);
+    }
+
+    /// By the thread of the home, when it ends
+    void close()
+    {
+        std::int64_t freed = 0;
+        auto* block = returned.exchange(closed(), std::memory_order_acquire);
+        while (block) {
+            auto* next = block->next;
+            free_to_allocator(block);
+            ++freed;
+            block = next;
+        }
+        returned_count.fetch_sub(freed, std::memory_order_relaxed);
+        for (std::size_t index = 0; index < CLASSES; ++index) {
+            while (kept[index]) {
+                free_to_allocator(take_kept(index));
+            }
+        }
+        has_thread.store(false, std::memory_order_release);
+    }
+
+    /// The blocks which other threads handed back, the last one first
+    std::atomic<free_block*> returned{ nullptr };
+    /// The length of `returned`, but a thread counts a block after it handed
+    /// it back
+    std::atomic<std::int64_t> returned_count{ 0 };
+    std::atomic<bool> has_thread{ true };
+    block_home* next{ nullptr };
+    /// What the thread of the home writes is on no cache line which those
+    /// write that hand blocks back to this home, or to one beside it
+    char padding[64];
+    /// Free blocks by size class
+    std::array<free_block*, CLASSES> kept{};
+    std::array<std::uint16_t, CLASSES> kept_of_size{};
+    std::size_t kept_count{ 0 };
+    char end_padding[64];
+};
+
+constexpr std::size_t block_home::GRAIN;
+constexpr std::size_t block_home::CLASSES;
+
+/// All homes. They are never freed, since a block may be freed after every
+/// other object of the library; a new thread takes the one of a thread which
+/// has ended.
+std::atomic<block_home*> first_home{ nullptr };
+
+block_home*
+take_home()
+{
+    for (auto* each = first_home.load(std::memory_order_acquire); each;
+         each = each->next) {
+        bool taken = false;
+        if (!each->has_thread.load(std::memory_order_relaxed) &&
+            each->has_thread.compare_exchange_strong(
+              taken, true, std::memory_order_acquire)) {
+            each->returned.store(nullptr, std::memory_order_relaxed);
+            return each;
+        }
+    }
+    auto* added = new block_home;
+    added->next = first_home.load(std::memory_order_relaxed);
+    while (!first_home.compare_exchange_weak(
+      added->next, added, std::memory_order_release)) {
+    }
+    return added;
+}
+
+thread_local block_home* home_of_this_thread = nullptr;
+/// The thread is ending: another object of it may still allocate
+thread_local bool home_returned = false;
+
+struct home_return
+{
+    ~home_return()
+    {
+        home_returned = true;
+        if (auto* home = home_of_this_thread) {
+            home_of_this_thread = nullptr;
+            home->close();
+        }
+    }
+};
+
+BOOST_NOINLINE block_home*
+new_home_of_this_thread()
+{
+    if (home_returned) {
+        return nullptr;
+    }
+    static thread_local home_return at_thread_exit;
+    (void)at_thread_exit;
+    home_of_this_thread = take_home();
+    return home_of_this_thread;
+}
+} // namespace
+
+constexpr std::size_t thread_blocks::MAX_SIZE;
+constexpr std::size_t thread_blocks::MAX_KEPT;
+constexpr std::size_t thread_blocks::MAX_RETURNED;
+
+void*
+thread_blocks::allocate(std::size_t size)
+{
+    using header = block_home::header;
+    block_home* home = nullptr;
+    std::size_t size_class = 0;
+    if (size <= MAX_SIZE) {
+        size_class =
+          (size + sizeof(header) + block_home::GRAIN - 1) / block_home::GRAIN;
+        home =
+          home_of_this_thread ? home_of_this_thread : new_home_of_this_thread();
+    }
+    if (!home) {
+        if (size > (std::numeric_limits<std::size_t>::max)() - sizeof(header)) {
+            throw std::bad_alloc();
+        }
+        auto* plain =
+          static_cast<header*>(::operator new(size + sizeof(header)));
+        plain->home = nullptr;
+        return plain + 1;
+    }
+    const auto index = size_class - 1;
+    if (!home->kept[index] && home->returned.load(std::memory_order_relaxed)) {
+        home->take_returned();
+    }
+    const auto room = size_class * block_home::GRAIN - sizeof(header);
+    void* memory;
+    if (home->kept[index]) {
+        memory = home->take_kept(index);
+    } else {
+        auto* added =
+          static_cast<header*>(::operator new(size_class * block_home::GRAIN));
+        added->home = home;
+        added->size_class = size_class;
+        memory = added + 1;
+    }
+    // The bytes which a block has beyond the size are not for the caller
+    allow_use(memory, size);
+    forbid_use(static_cast<char*>(memory) + size, room - size);
+    return memory;
+}
+
+void
+thread_blocks::release(void* memory) noexcept
+{
+    auto* start = static_cast<block_home::header*>(memory) - 1;
+    auto* home = start->home;
+    if (!home) {
+        ::operator delete(start);
+        return;
+    }
+    auto* block = block_home::as_free(memory);
+    if (home == home_of_this_thread) {
+        home->keep_or_free(block);
+        return;
+    }
+    const bool has_room = home->returned_count.load(std::memory_order_relaxed) <
+                          static_cast<std::int64_t>(MAX_RETURNED);
+    block->next = home->returned.load(std::memory_order_relaxed);
+    do {
+        if (!has_room || block->next == block_home::closed()) {
+            block_home::free_to_allocator(block);
+            return;
+        }
+    } while (!home->returned.compare_exchange_weak(block->next,
+                                                   block,
+                                                   std::memory_order_release,
+                                                   std::memory_order_relaxed));
+    home->returned_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::size_t
+thread_blocks::kept_by_this_thread() noexcept
+{
+    return home_of_this_thread ? home_of_this_thread->kept_count : 0;
+}
+
+std::size_t
+thread_blocks::returned_to_this_thread() noexcept
+{
+    std::size_t count = 0;
+    if (auto* home = home_of_this_thread) {
+        // Only this thread takes blocks out
+        for (auto* block = home->returned.load(std::memory_order_acquire);
+             block;
+             block = block->next) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::size_t
+thread_blocks::most_threads() noexcept
+{
+    std::size_t count = 0;
+    for (auto* each = first_home.load(std::memory_order_acquire); each;
+         each = each->next) {
+        ++count;
+    }
+    return count;
 }
 
 int64_t

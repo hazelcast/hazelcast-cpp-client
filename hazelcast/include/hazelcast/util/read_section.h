@@ -60,6 +60,8 @@ private:
  * every section has ended which was open when the object was removed. A call
  * looks at the sections of all threads, which is expensive if other cores have
  * just written to them, so with many threads only every nth call does that.
+ * A call that finds another one at work leaves its object to that one, or to
+ * the next, and does not wait.
  * Without another removal the last objects stay until the structure is
  * destroyed.
  *
@@ -101,10 +103,10 @@ private:
     static constexpr std::size_t READERS_PER_REMOVAL = 4;
 
     /**
-     * A call of add frees this many objects. If one call freed all that the
-     * other threads have removed, these would remove even more until it is
-     * done. And a call within a section keeps everything else from being freed
-     * for as long as it takes.
+     * A call of add frees this many objects for each one that it takes. If one
+     * call freed all that the other threads have removed, these would remove
+     * even more until it is done. And a call within a section keeps everything
+     * else from being freed for as long as it takes.
      */
     static constexpr int FREED_PER_REMOVAL = 8;
 
@@ -118,6 +120,9 @@ private:
 
     static void free_all(object* first);
 
+    /// What add was given and no call has taken yet. Not guarded by the mutex,
+    /// which guards all that follows.
+    std::atomic<object*> handed_over_{ nullptr };
     std::mutex mutex_;
     /// Removed after the sections below were looked up
     object* added_{ nullptr };

@@ -31,6 +31,7 @@
 #include "hazelcast/util/export.h"
 #include "hazelcast/util/hz_thread_pool.h"
 #include "hazelcast/util/lifetime_guard.h"
+#include "hazelcast/util/thread_blocks.h"
 
 namespace hazelcast {
 namespace client {
@@ -939,13 +940,31 @@ private:
     bool notified_{ false };
 };
 
+/// In a block of the calling thread
+template<typename Result, typename... Args>
+boost::shared_ptr<Result>
+make_result(std::true_type, Args&&... args)
+{
+    return boost::allocate_shared<Result>(
+      util::thread_block_allocator<Result>(), std::forward<Args>(args)...);
+}
+
+/// For a value with an alignment which a block does not have
+template<typename Result, typename... Args>
+boost::shared_ptr<Result>
+make_result(std::false_type, Args&&... args)
+{
+    return boost::make_shared<Result>(std::forward<Args>(args)...);
+}
+
 template<typename T, typename Decoder>
 boost::shared_ptr<decoded_invocation_result<T, Decoder>>
 make_decoded_result(Decoder decoder,
                     std::shared_ptr<util::lifetime_guard> guard)
 {
-    return boost::make_shared<decoded_invocation_result<T, Decoder>>(
-      std::move(decoder), std::move(guard));
+    using result = decoded_invocation_result<T, Decoder>;
+    return make_result<result>(
+      util::fits_thread_block<result>(), std::move(decoder), std::move(guard));
 }
 
 /// For a caller which reads the response itself

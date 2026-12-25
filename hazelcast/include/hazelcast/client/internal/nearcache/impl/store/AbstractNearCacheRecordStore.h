@@ -256,11 +256,11 @@ protected:
                get_record_storage_memory_cost(record);
     }
 
-    virtual std::unique_ptr<R> value_to_record(
+    virtual std::shared_ptr<R> value_to_record(
       const std::shared_ptr<V>& /* value */)
     {
         assert(0);
-        return std::unique_ptr<R>();
+        return std::shared_ptr<R>();
     }
 
     /*

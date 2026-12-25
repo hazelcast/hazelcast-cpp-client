@@ -15,6 +15,9 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <memory>
@@ -23,6 +26,7 @@
 #include <ostream>
 #include <regex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -73,6 +77,7 @@
 #include "hazelcast/util/read_section.h"
 #include "hazelcast/util/sharded_map.h"
 #include "hazelcast/util/striped_counter.h"
+#include "hazelcast/util/thread_blocks.h"
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
@@ -5823,6 +5828,72 @@ TEST(removed_objects_test, are_freed_by_many_calls_after_a_long_section)
     ASSERT_LE(2 * count, freed);
 }
 
+TEST(removed_objects_test, takes_the_objects_of_many_threads_at_once)
+{
+    struct slot : public util::removed_objects::object
+    {
+        explicit slot(std::atomic<int>& freed)
+          : freed_(freed)
+        {
+        }
+        ~slot() override
+        {
+            is_alive_ = false;
+            ++freed_;
+        }
+        std::atomic<bool> is_alive_{ true };
+        std::atomic<int>& freed_;
+    };
+    const int threads = 8;
+    const int count = 20000;
+    std::atomic<int> freed{ 0 };
+    std::atomic<int> dead_read{ 0 };
+    std::atomic<bool> stop{ false };
+    int freed_meanwhile = 0;
+    {
+        // Each thread replaces its slot; the reader goes over them all
+        std::array<std::atomic<slot*>, threads> slots;
+        for (auto& each : slots) {
+            each = new slot(freed);
+        }
+        util::removed_objects removed;
+        std::thread reader([&]() {
+            while (!stop) {
+                util::read_section section;
+                for (auto& each : slots) {
+                    if (!each.load()->is_alive_) {
+                        ++dead_read;
+                    }
+                }
+            }
+        });
+        std::vector<std::thread> removers;
+        for (int t = 0; t < threads; ++t) {
+            removers.emplace_back([&, t]() {
+                for (int i = 0; i < count; ++i) {
+                    auto* next = new slot(freed);
+                    removed.add(std::unique_ptr<util::removed_objects::object>(
+                      slots[t].exchange(next)));
+                }
+            });
+        }
+        for (auto& remover : removers) {
+            remover.join();
+        }
+        stop = true;
+        reader.join();
+        freed_meanwhile = freed;
+        for (auto& each : slots) {
+            delete each.load();
+        }
+    }
+
+    ASSERT_EQ(0, dead_read);
+    // The calls which found another one at work left their objects to it
+    ASSERT_LT(threads * count / 2, freed_meanwhile);
+    ASSERT_EQ(threads * (count + 1), freed);
+}
+
 /**
  * A serialization service, which needs a client. That one never connects.
  */
@@ -5918,6 +5989,31 @@ TEST_P(lookup_key_test, compares_every_byte)
     }
 }
 
+TEST_P(lookup_key_test, a_stored_key_has_bytes_of_its_own)
+{
+    using serialization::pimpl::data;
+    using serialization::pimpl::stored_key;
+    // Around the length of the bytes which the key has in itself
+    for (size_t length : { 1, 11, 12, 13, 100 }) {
+        auto key =
+          std::make_shared<data>(service_.to_data(std::string(length, 'a')));
+        auto same = *key;
+        auto other = service_.to_data(std::string(length, 'b'));
+
+        std::unique_ptr<stored_key> stored(new stored_key(key));
+        ASSERT_EQ(1, key.use_count());
+        std::unique_ptr<stored_key> copy(new stored_key(*stored));
+        key.reset();
+        stored.reset();
+
+        EXPECT_TRUE(copy->equals(key_of(same).bytes()));
+        EXPECT_TRUE(copy->equals(std::make_shared<data>(same)));
+        EXPECT_FALSE(copy->equals(key_of(other).bytes()));
+        EXPECT_EQ(same, *copy->get());
+        EXPECT_EQ(same.hash(), copy->get()->hash());
+    }
+}
+
 class near_cache_store_test
   : public offline_serialization
   , public ::testing::WithParamInterface<config::in_memory_format>
@@ -6003,6 +6099,95 @@ TEST_F(offline_serialization, near_cache_counts_the_hits_of_a_record_for_lfu)
             ASSERT_FALSE(store.get(shared(2)));
         }
     }
+}
+
+/**
+ * A store keeps the bytes of a key, short and long ones in different ways. An
+ * eviction and an expiration make a key of them again.
+ */
+class near_cache_stored_key_test : public offline_serialization
+{
+protected:
+    using data = serialization::pimpl::data;
+    using store_type = internal::nearcache::impl::store::
+      NearCacheDataRecordStore<data, data, data>;
+
+    std::shared_ptr<data> shared(int number)
+    {
+        return std::make_shared<data>(service_.to_data(
+          std::string(number % 2 ? 40 : 1, 'k') + std::to_string(number)));
+    }
+
+    std::unique_ptr<store_type> store_with(int ttl_seconds)
+    {
+        near_cache_config_.set_time_to_live_seconds(ttl_seconds);
+        near_cache_config_.set_eviction_config(
+          config::eviction_config().set_size(SIZE).set_eviction_policy(
+            config::eviction_policy::LRU));
+        std::unique_ptr<store_type> store(
+          new store_type("near-cache", near_cache_config_, service_));
+        store->initialize();
+        return store;
+    }
+
+    static constexpr int SIZE = 100;
+
+    config::near_cache_config near_cache_config_{ "near-cache",
+                                                  config::BINARY };
+};
+
+constexpr int near_cache_stored_key_test::SIZE;
+
+TEST_F(near_cache_stored_key_test, evicts_the_entry_of_the_key)
+{
+    auto store = store_with(0);
+    auto stats = store->get_near_cache_stats();
+
+    for (int i = 0; i < 3 * SIZE; ++i) {
+        store->do_eviction_if_required();
+        store->put(shared(i), shared(-i));
+    }
+
+    ASSERT_EQ(+SIZE, store->size());
+    ASSERT_EQ(2 * SIZE, stats->get_evictions());
+    ASSERT_EQ(+SIZE, stats->get_owned_entry_count());
+    int found = 0;
+    for (int i = 0; i < 3 * SIZE; ++i) {
+        auto value = store->get(shared(i));
+        if (value) {
+            ++found;
+            ASSERT_EQ(*shared(-i), *value);
+        }
+    }
+    ASSERT_EQ(+SIZE, found);
+
+    // Nothing expires
+    store->do_expiration();
+    ASSERT_EQ(+SIZE, store->size());
+    ASSERT_EQ(0, stats->get_expirations());
+
+    for (int i = 0; i < 3 * SIZE; ++i) {
+        store->invalidate(shared(i));
+    }
+    // What was added for each key and its record was taken off again
+    ASSERT_EQ(0, stats->get_owned_entry_memory_cost());
+}
+
+TEST_F(near_cache_stored_key_test, expires_the_entry_of_the_key)
+{
+    auto store = store_with(1);
+    auto stats = store->get_near_cache_stats();
+    for (int i = 0; i < SIZE; ++i) {
+        store->put(shared(i), shared(-i));
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    store->do_expiration();
+
+    ASSERT_EQ(0, store->size());
+    ASSERT_EQ(+SIZE, stats->get_expirations());
+    ASSERT_EQ(0, stats->get_owned_entry_count());
+    ASSERT_EQ(0, stats->get_owned_entry_memory_cost());
 }
 
 TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
@@ -6142,6 +6327,38 @@ TEST(sharded_map_test, iterates_over_every_shard)
     ASSERT_TRUE(map.entry_set().empty());
 }
 
+TEST(sharded_map_test, returns_the_entries_with_a_value_that_is_looked_for)
+{
+    util::sharded_map<int, int> map;
+    std::vector<std::shared_ptr<int>> values;
+    for (int i = 0; i < 1000; ++i) {
+        values.push_back(std::make_shared<int>(i % 10));
+        map.put(i, values.back());
+    }
+
+    // A shard that has grown may still have its smaller table
+    auto wanted_before = values[3].use_count();
+    auto other_before = values[4].use_count();
+
+    auto entries = map.entries_with(
+      [](const std::shared_ptr<int>& value) { return *value == 3; });
+
+    ASSERT_EQ(100U, entries.size());
+    std::set<int> keys;
+    for (const auto& entry : entries) {
+        ASSERT_EQ(3, entry.first % 10);
+        ASSERT_EQ(3, *entry.second);
+        keys.insert(entry.first);
+    }
+    ASSERT_EQ(100U, keys.size());
+    // The others were not copied
+    ASSERT_EQ(wanted_before + 1, values[3].use_count());
+    ASSERT_EQ(other_before, values[4].use_count());
+    ASSERT_TRUE(
+      map.entries_with([](const std::shared_ptr<int>&) { return false; })
+        .empty());
+}
+
 TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
 {
     const int threads = 8;
@@ -6166,6 +6383,489 @@ TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
 
     ASSERT_EQ(static_cast<size_t>(threads * keys_per_thread / 2), map.size());
     ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+namespace {
+/// Runs the body on a thread of its own: that has no block when it begins
+template<typename Body>
+void
+on_new_thread(Body body)
+{
+    std::thread(std::move(body)).join();
+}
+
+/// Constructed before its thread has a block, it is destroyed after the thread
+/// gave its blocks away
+struct allocating_at_thread_end
+{
+    ~allocating_at_thread_end()
+    {
+        util::thread_blocks::release(early);
+        void* late = util::thread_blocks::allocate(300);
+        std::memset(late, 1, 300);
+        util::thread_blocks::release(late);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+    }
+
+    void* early{ nullptr };
+};
+
+/// What a new thread finds of the blocks of the threads which ended before it
+std::size_t
+blocks_left_for_a_new_thread()
+{
+    std::size_t left = 0;
+    on_new_thread([&left] {
+        // Makes the thread take what the ended threads had
+        void* block = util::thread_blocks::allocate(900);
+        left = util::thread_blocks::kept_by_this_thread() +
+               util::thread_blocks::returned_to_this_thread();
+        util::thread_blocks::release(block);
+    });
+    return left;
+}
+} // namespace
+
+TEST(thread_blocks_test, a_thread_gets_its_freed_block_again)
+{
+    on_new_thread([] {
+        void* first = util::thread_blocks::allocate(100);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(first);
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+
+        void* second = util::thread_blocks::allocate(100);
+
+        EXPECT_EQ(first, second);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(second);
+    });
+}
+
+TEST(thread_blocks_test, a_block_is_not_given_to_a_larger_size)
+{
+    on_new_thread([] {
+        void* small = util::thread_blocks::allocate(100);
+        util::thread_blocks::release(small);
+
+        void* large = util::thread_blocks::allocate(100 + 64);
+
+        EXPECT_NE(small, large);
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(large);
+    });
+}
+
+TEST(thread_blocks_test, a_block_has_room_for_its_size)
+{
+    on_new_thread([] {
+        const std::size_t largest = util::thread_blocks::MAX_SIZE;
+        for (std::size_t size = 1; size <= largest + 70; ++size) {
+            // The address sanitizer finds a block which is too short; without
+            // it, the bytes of a second block may show that
+            auto* first =
+              static_cast<unsigned char*>(util::thread_blocks::allocate(size));
+            auto* second =
+              static_cast<unsigned char*>(util::thread_blocks::allocate(size));
+            std::memset(first, 0x5a, size);
+            std::memset(second, 0xa5, size);
+            EXPECT_EQ(0x5a, first[0]) << size;
+            EXPECT_EQ(0x5a, first[size - 1]) << size;
+            EXPECT_EQ(0U,
+                      reinterpret_cast<std::uintptr_t>(first) %
+                        alignof(std::max_align_t))
+              << size;
+            util::thread_blocks::release(first);
+            util::thread_blocks::release(second);
+        }
+    });
+}
+
+TEST(thread_blocks_test, another_thread_hands_a_block_back)
+{
+    on_new_thread([] {
+        void* block = util::thread_blocks::allocate(300);
+        on_new_thread([block] {
+            util::thread_blocks::release(block);
+            EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        });
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+
+        void* again = util::thread_blocks::allocate(300);
+
+        EXPECT_EQ(block, again);
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        util::thread_blocks::release(again);
+    });
+}
+
+TEST(thread_blocks_test, blocks_of_several_sizes_come_back_together)
+{
+    on_new_thread([] {
+        void* small = util::thread_blocks::allocate(100);
+        void* medium = util::thread_blocks::allocate(300);
+        void* large = util::thread_blocks::allocate(700);
+        on_new_thread([=] {
+            util::thread_blocks::release(small);
+            util::thread_blocks::release(medium);
+            util::thread_blocks::release(large);
+        });
+        EXPECT_EQ(3U, util::thread_blocks::returned_to_this_thread());
+
+        EXPECT_EQ(medium, util::thread_blocks::allocate(300));
+
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        EXPECT_EQ(2U, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(large, util::thread_blocks::allocate(700));
+        EXPECT_EQ(small, util::thread_blocks::allocate(100));
+        util::thread_blocks::release(small);
+        util::thread_blocks::release(medium);
+        util::thread_blocks::release(large);
+    });
+}
+
+TEST(thread_blocks_test, a_thread_keeps_a_bounded_number_of_blocks)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> blocks;
+        for (std::size_t i = 0; i < limit + 10; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(200));
+        }
+
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            util::thread_blocks::release(blocks[i]);
+            EXPECT_EQ((std::min)(i + 1, limit),
+                      util::thread_blocks::kept_by_this_thread());
+        }
+    });
+}
+
+TEST(thread_blocks_test, other_threads_hand_a_bounded_number_of_blocks_back)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_RETURNED;
+        const std::size_t kept_limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> blocks;
+        for (std::size_t i = 0; i < limit + 10; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(200));
+        }
+        on_new_thread([&blocks] {
+            for (void* each : blocks) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(limit, util::thread_blocks::returned_to_this_thread());
+
+        // With what it took, the thread makes room for as many again
+        void* taken = util::thread_blocks::allocate(200);
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        EXPECT_EQ((std::min)(limit, kept_limit) - 1,
+                  util::thread_blocks::kept_by_this_thread());
+        blocks.clear();
+        blocks.push_back(taken);
+        for (std::size_t i = 0; i < limit + 10; ++i) {
+            // Of another size, so that the thread does not use what it keeps
+            blocks.push_back(util::thread_blocks::allocate(500));
+        }
+        on_new_thread([&blocks] {
+            for (void* each : blocks) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(limit, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, what_comes_back_does_not_add_to_what_a_thread_keeps)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> own;
+        std::vector<void*> handed_back;
+        for (std::size_t i = 0; i < limit; ++i) {
+            own.push_back(util::thread_blocks::allocate(200));
+        }
+        for (int i = 0; i < 20; ++i) {
+            handed_back.push_back(util::thread_blocks::allocate(500));
+        }
+        for (void* each : own) {
+            util::thread_blocks::release(each);
+        }
+        on_new_thread([&handed_back] {
+            for (void* each : handed_back) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(20U, util::thread_blocks::returned_to_this_thread());
+
+        void* block = util::thread_blocks::allocate(500);
+
+        // Each one took the place of a block of the other size
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+        EXPECT_EQ(limit - 1, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(block);
+        EXPECT_EQ(limit, util::thread_blocks::kept_by_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, a_block_above_the_largest_size_is_not_kept)
+{
+    on_new_thread([] {
+        const std::size_t largest = util::thread_blocks::MAX_SIZE;
+        void* kept = util::thread_blocks::allocate(largest);
+        void* too_large = util::thread_blocks::allocate(largest + 1);
+        std::memset(too_large, 1, largest + 1);
+
+        util::thread_blocks::release(too_large);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(kept);
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+
+        void* from_another_thread = util::thread_blocks::allocate(largest + 1);
+        on_new_thread([from_another_thread] {
+            util::thread_blocks::release(from_another_thread);
+        });
+        EXPECT_EQ(0U, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, a_block_outlives_the_thread_which_allocated_it)
+{
+    unsigned char* block = nullptr;
+    on_new_thread([&block] {
+        block = static_cast<unsigned char*>(util::thread_blocks::allocate(300));
+        std::memset(block, 7, 300);
+    });
+    ASSERT_EQ(7, block[0]);
+    ASSERT_EQ(7, block[299]);
+
+    // Nobody waits for it: it is freed and not handed back
+    on_new_thread([block] { util::thread_blocks::release(block); });
+
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+}
+
+TEST(thread_blocks_test, what_is_freed_late_takes_no_room_of_the_next_thread)
+{
+    std::vector<void*> blocks;
+    on_new_thread([&blocks] {
+        const std::size_t limit = util::thread_blocks::MAX_RETURNED;
+        for (std::size_t i = 0; i < limit; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(300));
+        }
+    });
+    on_new_thread([&blocks] {
+        for (void* each : blocks) {
+            util::thread_blocks::release(each);
+        }
+    });
+
+    // The next thread has the lists of the one which ended
+    on_new_thread([] {
+        void* block = util::thread_blocks::allocate(300);
+        EXPECT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+        on_new_thread([block] { util::thread_blocks::release(block); });
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test,
+     what_waits_for_an_ended_thread_takes_no_room_of_the_next)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_RETURNED;
+        std::vector<void*> blocks;
+        for (std::size_t i = 0; i < limit; ++i) {
+            blocks.push_back(util::thread_blocks::allocate(300));
+        }
+        on_new_thread([&blocks] {
+            for (void* each : blocks) {
+                util::thread_blocks::release(each);
+            }
+        });
+        EXPECT_EQ(limit, util::thread_blocks::returned_to_this_thread());
+    });
+
+    // That the thread freed them when it ended shows only where leaks are
+    // looked for; here, that it no longer counts them
+    on_new_thread([] {
+        void* block = util::thread_blocks::allocate(300);
+        on_new_thread([block] { util::thread_blocks::release(block); });
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+    });
+}
+
+TEST(thread_blocks_test, blocks_of_an_unused_size_make_room_for_the_others)
+{
+    on_new_thread([] {
+        const std::size_t limit = util::thread_blocks::MAX_KEPT;
+        std::vector<void*> unused;
+        for (std::size_t i = 0; i < limit; ++i) {
+            unused.push_back(util::thread_blocks::allocate(200));
+        }
+        for (void* each : unused) {
+            util::thread_blocks::release(each);
+        }
+        EXPECT_EQ(limit, util::thread_blocks::kept_by_this_thread());
+
+        // Each block of the other size takes the place of one
+        void* first = util::thread_blocks::allocate(500);
+        void* second = util::thread_blocks::allocate(500);
+        util::thread_blocks::release(first);
+        util::thread_blocks::release(second);
+
+        EXPECT_EQ(limit, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(second, util::thread_blocks::allocate(500));
+        EXPECT_EQ(first, util::thread_blocks::allocate(500));
+        EXPECT_EQ(limit - 2, util::thread_blocks::kept_by_this_thread());
+        util::thread_blocks::release(first);
+        util::thread_blocks::release(second);
+    });
+}
+
+TEST(thread_blocks_test, a_thread_which_ends_frees_the_blocks_it_has)
+{
+    on_new_thread([] {
+        void* kept = util::thread_blocks::allocate(100);
+        void* handed_back = util::thread_blocks::allocate(300);
+        util::thread_blocks::release(kept);
+        on_new_thread(
+          [handed_back] { util::thread_blocks::release(handed_back); });
+        EXPECT_EQ(1U, util::thread_blocks::kept_by_this_thread());
+        EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+    });
+
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+}
+
+TEST(thread_blocks_test, a_new_thread_takes_the_place_of_one_which_ended)
+{
+    auto have_a_block = [] {
+        util::thread_blocks::release(util::thread_blocks::allocate(100));
+    };
+    on_new_thread(have_a_block);
+    const auto before = util::thread_blocks::most_threads();
+
+    for (int i = 0; i < 20; ++i) {
+        on_new_thread(have_a_block);
+    }
+    ASSERT_EQ(before, util::thread_blocks::most_threads());
+}
+
+TEST(thread_blocks_test, an_object_of_an_ending_thread_allocates_and_frees)
+{
+    on_new_thread([] {
+        static thread_local allocating_at_thread_end at_end;
+        at_end.early = util::thread_blocks::allocate(300);
+    });
+
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+}
+
+TEST(thread_blocks_test, every_block_has_one_user_while_threads_exchange_them)
+{
+    struct in_use
+    {
+        unsigned char* block;
+        std::size_t size;
+        unsigned char mark;
+    };
+    const int owners = 4;
+    // An owner is a sequence of short threads, so that the lists of a thread
+    // which ended go to the next one while other threads still hand blocks
+    // back to them. A wrong order there shows as a block with two users only
+    // sometimes; the thread sanitizer reports it more often.
+    const int threads_per_owner = 300;
+    const int blocks_per_thread = 60;
+    std::mutex mutex;
+    std::vector<in_use> handed_over;
+    std::atomic<int> owners_left{ owners };
+    std::atomic<int> overwritten{ 0 };
+    auto check_and_free = [&overwritten](const in_use& used) {
+        for (std::size_t i = 0; i < used.size; ++i) {
+            if (used.block[i] != used.mark) {
+                ++overwritten;
+                break;
+            }
+        }
+        util::thread_blocks::release(used.block);
+    };
+    auto allocate_and_hand_over = [&](int owner) {
+        std::vector<in_use> own;
+        for (int i = 0; i < blocks_per_thread; ++i) {
+            const std::size_t size = 40 + 64 * ((i + owner) % 5);
+            in_use used{ static_cast<unsigned char*>(
+                           util::thread_blocks::allocate(size)),
+                         size,
+                         static_cast<unsigned char>(owner * 50 + i % 50) };
+            std::memset(used.block, used.mark, size);
+            if (i % 3 == 0) {
+                own.push_back(used);
+            } else {
+                std::lock_guard<std::mutex> lock(mutex);
+                handed_over.push_back(used);
+            }
+            if (own.size() == 8) {
+                for (const auto& each : own) {
+                    check_and_free(each);
+                }
+                own.clear();
+            }
+        }
+        for (const auto& each : own) {
+            check_and_free(each);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int owner = 0; owner < owners; ++owner) {
+        threads.emplace_back([&, owner] {
+            for (int i = 0; i < threads_per_owner; ++i) {
+                on_new_thread([&, owner] { allocate_and_hand_over(owner); });
+            }
+            --owners_left;
+        });
+    }
+    for (int i = 0; i < owners; ++i) {
+        threads.emplace_back([&] {
+            for (;;) {
+                std::vector<in_use> taken;
+                bool was_last;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    was_last = owners_left == 0;
+                    taken.swap(handed_over);
+                }
+                for (const auto& each : taken) {
+                    check_and_free(each);
+                }
+                if (was_last && taken.empty()) {
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& each : threads) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, overwritten.load());
+    ASSERT_EQ(0U, blocks_left_for_a_new_thread());
+    // The lists count again what other threads may hand back
+    on_new_thread([] {
+        for (int i = 0; i < 2 * owners; ++i) {
+            void* block = util::thread_blocks::allocate(300);
+            on_new_thread([block] { util::thread_blocks::release(block); });
+            EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());
+            EXPECT_EQ(block, util::thread_blocks::allocate(300));
+            util::thread_blocks::release(block);
+            EXPECT_EQ(block, util::thread_blocks::allocate(300));
+            on_new_thread([block] { util::thread_blocks::release(block); });
+            EXPECT_EQ(block, util::thread_blocks::allocate(300));
+            util::thread_blocks::release(block);
+        }
+    });
 }
 
 namespace {
@@ -6212,6 +6912,21 @@ TEST(near_cache_record_test, is_not_idle_before_its_time)
     ASSERT_TRUE(record->is_idle_at(max_idle, 12000));
 
     ASSERT_FALSE(record->is_idle_at(0, 100000));
+}
+
+/**
+ * A near cache has a record for each of its entries, so a field of the record
+ * is memory for every entry: the value, three times and the count of the hits
+ * are all that it has beside the pointer of its interface.
+ */
+TEST(near_cache_record_test, has_no_field_that_nothing_reads)
+{
+    using data = serialization::pimpl::data;
+    namespace record = internal::nearcache::impl::record;
+    const auto fields = sizeof(void*) + sizeof(std::shared_ptr<data>) +
+                        3 * sizeof(int64_t) + sizeof(int64_t);
+    ASSERT_LE(sizeof(record::NearCacheDataRecord), fields);
+    ASSERT_LE(sizeof(record::NearCacheObjectRecord<data>), fields);
 }
 
 /**
@@ -6494,7 +7209,7 @@ protected:
         util::read_section section;
         std::set<int> numbers;
         for (const auto& each : map_.get_random_samples(count)) {
-            EXPECT_EQ(*key_of(**each.second), **each.first);
+            EXPECT_EQ(*key_of(**each.second), *each.first->get());
             EXPECT_TRUE(numbers.insert(**each.second).second);
         }
         return numbers;
@@ -6550,6 +7265,41 @@ TEST_F(sampleable_map_test, new_threads_take_different_samples)
     ASSERT_LT(25U, seen.size());
 }
 
+TEST_F(sampleable_map_test, keeps_the_bytes_of_a_key_and_not_its_data)
+{
+    // Longer than the bytes which an entry has in itself
+    auto long_key_of = [](int number) {
+        std::vector<byte> bytes(60, static_cast<byte>(number % 7));
+        std::memcpy(&bytes[40], &number, sizeof(number));
+        return std::make_shared<data>(std::move(bytes));
+    };
+    const int count = 500;
+    for (int i = 0; i < count; ++i) {
+        auto key = i % 2 ? key_of(i) : long_key_of(i);
+        map_.put(key, std::make_shared<int>(i));
+        ASSERT_EQ(1, key.use_count());
+    }
+
+    // The shards have grown meanwhile, which copies the entries
+    for (int i = 0; i < count; ++i) {
+        auto found = map_.get(i % 2 ? key_of(i) : long_key_of(i));
+        ASSERT_TRUE(found);
+        ASSERT_EQ(i, *found);
+    }
+    ASSERT_FALSE(map_.get(long_key_of(1)));
+    auto entries = map_.entry_set();
+    ASSERT_EQ(static_cast<size_t>(count), entries.size());
+    for (const auto& entry : entries) {
+        auto number = *entry.second;
+        ASSERT_EQ(*(number % 2 ? key_of(number) : long_key_of(number)),
+                  *entry.first);
+    }
+    for (int i = 0; i < count; i += 2) {
+        ASSERT_EQ(i, *map_.remove(long_key_of(i)));
+    }
+    ASSERT_EQ(static_cast<size_t>(count / 2), map_.size());
+}
+
 TEST_F(sampleable_map_test, takes_only_what_is_left)
 {
     ASSERT_TRUE(sample(15).empty());
@@ -6577,7 +7327,7 @@ TEST_F(sampleable_map_test, is_sampled_while_entries_come_and_go)
             while (!stop) {
                 util::read_section section;
                 for (const auto& each : map_.get_random_samples(15)) {
-                    if (!(*key_of(**each.second) == **each.first)) {
+                    if (!(*key_of(**each.second) == *each.first->get())) {
                         ++wrong;
                     }
                 }

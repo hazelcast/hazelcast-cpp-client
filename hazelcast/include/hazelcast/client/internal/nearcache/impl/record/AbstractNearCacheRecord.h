@@ -21,7 +21,6 @@
 
 #include "hazelcast/util/export.h"
 #include "hazelcast/client/internal/nearcache/NearCacheRecord.h"
-#include <boost/uuid/uuid.hpp>
 
 namespace hazelcast {
 namespace client {
@@ -46,7 +45,6 @@ public:
                             int64_t expiry_time)
       : value_(v)
       , creation_time_(create_time)
-      , sequence_(0)
       , expiration_time_(expiry_time)
       , access_time_(NearCacheRecord<V>::TIME_NOT_SET)
       , access_hit_(0)
@@ -68,13 +66,6 @@ public:
     void set_creation_time(int64_t creation_time) override
     {
         AbstractNearCacheRecord::creation_time_ = creation_time;
-    }
-
-    boost::uuids::uuid get_uuid() const { return uuid_; }
-
-    void set_uuid(boost::uuids::uuid uuid) override
-    {
-        AbstractNearCacheRecord::uuid_ = uuid;
     }
 
     int64_t get_expiration_time() const override { return expiration_time_; }
@@ -137,29 +128,16 @@ public:
         }
     }
 
-    int64_t get_invalidation_sequence() const override { return sequence_; }
-
-    void set_invalidation_sequence(int64_t seq) override
-    {
-        this->sequence_ = seq;
-    }
-
-    bool has_same_uuid(boost::uuids::uuid that_uuid) const override
-    {
-        return uuid_ == that_uuid;
-    }
-
 protected:
     enum : int64_t
     {
         ACCESS_TIME_PRECISION_MILLIS = 1000
     };
 
+    // A near cache has a record for each of its entries: a field more is
+    // memory for every entry
     std::shared_ptr<V> value_;
     int64_t creation_time_;
-    int64_t sequence_;
-    boost::uuids::uuid uuid_;
-
     std::atomic<int64_t> expiration_time_;
     std::atomic<int64_t> access_time_;
     std::atomic<int32_t> access_hit_;

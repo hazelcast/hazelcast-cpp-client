@@ -59,8 +59,9 @@ private:
  * An operation on one key is atomic. The ones on the whole map go from shard to
  * shard, so they may miss a change which another thread makes meanwhile.
  *
- * @tparam StoredKey has the key, get(), and tells whether it equals() what a
- * lookup is for: another key, or whatever else the caller of find has
+ * @tparam StoredKey what an entry keeps of its key: made of the key, copied
+ * when a shard grows, returns the key with get(), and tells whether it equals()
+ * what a lookup is for: another key, or whatever else the caller of find has
  * @tparam SHARD_BITS the shards are 2 to the power of this, and each takes 120
  * bytes also when it is empty. They spread the writers; 0 is enough for a map
  * that hardly ever changes.
@@ -198,13 +199,23 @@ public:
     {
         std::vector<entry_type> result;
         result.reserve(size());
-        for (auto& shard : shards_) {
-            std::lock_guard<std::mutex> guard(shard.mutex);
-            for_each_node(shard, [&](const node& each) {
-                result.emplace_back(each.key.get(), each.value);
-                return true;
-            });
-        }
+        add_entries(result, [](const std::shared_ptr<V>&) { return true; });
+        return result;
+    }
+
+    /**
+     * The entries with a value that the caller looks for. The others are not
+     * copied, so their reference counts are not written to and no key is made
+     * for them.
+     *
+     * @param is_wanted called with the value of each entry while the mutex of
+     * its shard is held
+     */
+    template<typename Predicate>
+    std::vector<entry_type> entries_with(Predicate is_wanted) const
+    {
+        std::vector<entry_type> result;
+        add_entries(result, is_wanted);
         return result;
     }
 
@@ -230,8 +241,8 @@ public:
      * a read_section: what the visitor is given may be used until that ends.
      *
      * @param place where to begin, any number
-     * @param visitor called with the key and the value of an entry, which are
-     * both a const reference to a shared pointer; returns whether to go on
+     * @param visitor called with the stored key and the value of an entry, the
+     * value as a const reference to a shared pointer; returns whether to go on
      */
     template<typename Visitor>
     void visit_from(std::uint64_t place, Visitor visitor) const
@@ -243,7 +254,7 @@ public:
                 auto& bucket = entries->bucket_of(place + (j << SHARD_BITS));
                 for (auto* each = bucket.load(std::memory_order_seq_cst); each;
                      each = each->next.load(std::memory_order_seq_cst)) {
-                    if (!visitor(each->key.get(), each->value)) {
+                    if (!visitor(each->key, each->value)) {
                         return;
                     }
                 }
@@ -261,6 +272,15 @@ private:
           : mixed_hash(mixed)
           , key(k)
           , value(std::move(v))
+        {
+        }
+
+        /// For another table
+        node(const node& rhs)
+          : removed_objects::object()
+          , mixed_hash(rhs.mixed_hash)
+          , key(rhs.key)
+          , value(rhs.value)
         {
         }
 
@@ -361,8 +381,7 @@ private:
         // Copies, since a thread may be on its way through the old nodes
         for_each_node(shard, [&](const node& each) {
             auto& bucket = larger->bucket_of(each.mixed_hash);
-            std::unique_ptr<node> copy(
-              new node(each.mixed_hash, each.key.get(), each.value));
+            std::unique_ptr<node> copy(new node(each));
             copy->next.store(bucket.load(std::memory_order_relaxed),
                              std::memory_order_relaxed);
             bucket.store(copy.release(), std::memory_order_relaxed);
@@ -388,6 +407,20 @@ private:
                     return;
                 }
             }
+        }
+    }
+
+    template<typename Predicate>
+    void add_entries(std::vector<entry_type>& to, Predicate is_wanted) const
+    {
+        for (auto& shard : shards_) {
+            std::lock_guard<std::mutex> guard(shard.mutex);
+            for_each_node(shard, [&](const node& each) {
+                if (is_wanted(each.value)) {
+                    to.emplace_back(each.key.get(), each.value);
+                }
+                return true;
+            });
         }
     }
 

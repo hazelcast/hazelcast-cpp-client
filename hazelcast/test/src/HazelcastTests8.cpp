@@ -71,6 +71,7 @@
 #include <hazelcast/util/finally.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/read_section.h>
+#include <hazelcast/util/thread_blocks.h>
 #include <hazelcast/util/Util.h>
 
 #include "ClientTest.h"
@@ -810,6 +811,12 @@ struct constant_value
 {
     const int32_t number;
 };
+
+/// A value with an extended alignment
+struct alignas(32) wide_value
+{
+    int32_t number;
+};
 } // namespace test
 
 namespace serialization {
@@ -846,6 +853,24 @@ struct hz_serializer<test::constant_value> : identified_data_serializer
     static test::constant_value read_data(object_data_input& in)
     {
         return test::constant_value{ in.read<int32_t>() };
+    }
+};
+
+template<>
+struct hz_serializer<test::wide_value> : identified_data_serializer
+{
+    static int32_t get_factory_id() { return 666; }
+    static int32_t get_class_id() { return 103; }
+
+    static void write_data(const test::wide_value& value,
+                           object_data_output& out)
+    {
+        out.write<int32_t>(value.number);
+    }
+
+    static test::wide_value read_data(object_data_input& in)
+    {
+        return test::wide_value{ in.read<int32_t>() };
     }
 };
 } // namespace serialization
@@ -3438,7 +3463,8 @@ protected:
 
     void release_the_responses() { release_->count_down(); }
 
-    /// The destroy() can overtake the call at the member
+    /// The destroy() can overtake the call at the member. For a counter that is
+    /// gone the member then answers that its state is lost.
     template<typename T>
     static void expect_a_result(boost::future<T>& f)
     {
@@ -3447,6 +3473,7 @@ protected:
         try {
             f.get();
         } catch (const exception::distributed_object_destroyed&) {
+        } catch (const exception::consistency_lost&) {
         } catch (const std::exception& e) {
             ADD_FAILURE() << e.what();
         }
@@ -4731,6 +4758,101 @@ TEST_F(proxy_lookup_test, objects_of_one_name_are_told_apart_by_their_service)
     auto new_queue = client.get_queue(name).get();
     ASSERT_NE(queue.get(), new_queue.get());
     new_queue->destroy().get();
+    map->destroy().get();
+}
+
+class call_memory_test : public ClientTest
+{
+protected:
+    /// The blocks which the calling thread has again of those it allocated
+    static std::size_t blocks_of_this_thread()
+    {
+        return util::thread_blocks::kept_by_this_thread() +
+               util::thread_blocks::returned_to_this_thread();
+    }
+};
+
+TEST_F(call_memory_test, a_thread_gets_the_memory_of_its_call_again)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(random_map_name()).get();
+    map->put<int, int>(1, 1).get();
+
+    std::thread([&map] {
+        try {
+            map->get<int, int>(1).get();
+            // The invocation and the result, whichever thread freed them
+            ASSERT_EQ_EVENTUALLY(2U, blocks_of_this_thread());
+
+            // The next call uses them
+            map->get<int, int>(1).get();
+            ASSERT_EQ_EVENTUALLY(2U, blocks_of_this_thread());
+        } catch (...) {
+            ADD_FAILURE() << "the call failed";
+        }
+    }).join();
+    map->destroy().get();
+}
+
+TEST_F(call_memory_test, a_value_with_an_extended_alignment_has_no_block)
+{
+    static_assert(!util::fits_thread_block<wide_value>::value,
+                  "the value needs more than a block has");
+    static_assert(util::fits_thread_block<std::string>::value, "a string fits");
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(random_map_name()).get();
+    map->put<int, wide_value>(1, wide_value{ 7 }).get();
+
+    std::thread([&map] {
+        try {
+            auto value = map->get<int, wide_value>(1).get();
+            ASSERT_TRUE(value.has_value());
+            ASSERT_EQ(7, value->number);
+            ASSERT_EQ(0U, reinterpret_cast<std::uintptr_t>(&*value) % 32);
+            // The invocation; the result came from the allocator
+            ASSERT_EQ_EVENTUALLY(1U, blocks_of_this_thread());
+            ASSERT_TRUE_ALL_THE_TIME(1U == blocks_of_this_thread(), 1);
+        } catch (...) {
+            ADD_FAILURE() << "the call failed";
+        }
+    }).join();
+    map->destroy().get();
+}
+
+TEST_F(call_memory_test, a_thread_which_reads_the_call_of_another_hands_back)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto map = client.get_map(random_map_name()).get();
+    map->put<int, int>(1, 1).get();
+    std::promise<boost::future<boost::optional<int>>> called;
+    std::promise<void> read;
+
+    std::thread caller([&] {
+        try {
+            called.set_value(map->get<int, int>(1));
+        } catch (...) {
+            called.set_exception(std::current_exception());
+            return;
+        }
+        read.get_future().wait();
+        ASSERT_EQ_EVENTUALLY(2U,
+                             util::thread_blocks::returned_to_this_thread());
+        ASSERT_EQ(0U, util::thread_blocks::kept_by_this_thread());
+    });
+    int value = 0;
+    try {
+        // The future ends here, on a thread which did not make the call
+        value = called.get_future().get().get().value_or(0);
+    } catch (...) {
+        ADD_FAILURE() << "the call failed";
+    }
+    read.set_value();
+    caller.join();
+
+    ASSERT_EQ(1, value);
     map->destroy().get();
 }
 
