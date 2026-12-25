@@ -160,10 +160,8 @@ public:
     /**
      * Add listener to listen lifecycle events.
      *
-     * Warning 1: If listener should do a time consuming operation, off-load the
-     * operation to another thread. otherwise it will slow down the system.
-     *
-     * Warning 2: Do not make a call to hazelcast. It can cause deadlock.
+     * The listener is called on the thread that the client keeps for the
+     * lifecycle listeners, see lifecycle_listener.
      *
      * @param lifecycleListener Listener object
      */

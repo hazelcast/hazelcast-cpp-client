@@ -307,10 +307,8 @@ public:
     /**
      * Add listener to listen lifecycle events.
      *
-     * Warning 1: If listener should do a time consuming operation, off-load the
-     * operation to another thread. otherwise it will slow down the system.
-     *
-     * Warning 2: Do not make a call to hazelcast. It can cause deadlock.
+     * The listener is called on the thread that the client keeps for the
+     * lifecycle listeners, see lifecycle_listener.
      *
      * @param lifecycleListener Listener object
      */
@@ -330,6 +328,12 @@ public:
      * The shutdown runs on another thread. Wait for the returned future before
      * the application exits, otherwise the shutdown may still be running at
      * exit.
+     *
+     * The lifecycle listeners have been called for SHUTTING_DOWN and SHUTDOWN
+     * when the future is ready. If a lifecycle listener calls this function,
+     * the shutdown runs on the calling thread, and the listeners are called
+     * for these two events after that listener has returned. If the client is
+     * being shut down already, the function returns at once in a listener.
      *
      * @return a future that becomes ready when the shutdown is complete.
      */

@@ -124,6 +124,14 @@ hazelcast_client::shutdown()
     // The task must not use this object, the caller may destroy it before the
     // task runs.
     auto impl = client_impl_;
+    if (impl->get_lifecycle_service().calls_listeners_in_this_thread()) {
+        // A lifecycle listener may wait for the future, and a shutdown on
+        // another thread would wait for this one, which calls the listeners.
+        // So it runs here, and the listeners get its events when this one has
+        // returned.
+        impl->shutdown();
+        return boost::make_ready_future();
+    }
     return boost::async([impl]() mutable {
         impl->shutdown();
         // Boost keeps this lambda after the future becomes ready. Release the

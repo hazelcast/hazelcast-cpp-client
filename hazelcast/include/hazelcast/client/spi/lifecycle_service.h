@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <memory>
 #include <random>
 #include <unordered_map>
 #include <mutex>
@@ -33,6 +34,8 @@ namespace client {
 class lifecycle_event;
 
 class client_config;
+
+class hazelcast_client;
 
 class cluster;
 
@@ -63,10 +66,8 @@ public:
 
 private:
     ClientContext& client_context_;
-    std::unordered_map<boost::uuids::uuid,
-                       lifecycle_listener,
-                       boost::hash<boost::uuids::uuid>>
-      listeners_;
+    class listener_thread;
+    std::unique_ptr<listener_thread> listener_thread_;
     std::mutex listener_lock_;
     std::atomic<bool> active_{ false };
     boost::latch shutdown_completed_latch_;
@@ -76,6 +77,13 @@ private:
     };
 
     void wait_for_initial_membership_event() const;
+
+    /**
+     * If the calling thread is the one that calls the lifecycle listeners.
+     */
+    bool calls_listeners_in_this_thread() const;
+
+    friend class client::hazelcast_client;
 };
 } // namespace spi
 } // namespace client

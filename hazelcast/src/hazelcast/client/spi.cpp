@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <utility>
 
 #include <boost/uuid/uuid_hash.hpp>
@@ -339,11 +342,258 @@ ClientContext::get_schema_service()
     return hazelcast_client_.schema_service_;
 }
 
+/**
+ * Calls the lifecycle listeners on a thread of its own: the events in the
+ * order in which they were fired, one listener at a time, with no lock held.
+ * A thread that fires an event only queues it. Such a thread may be one that
+ * reads the connections, or may hold the state of the connection manager, and
+ * a listener that calls the client or blocks must not hold it up.
+ *
+ * The thread is not one of an executor of the client: a listener that waits
+ * for a call of the client would keep a thread that the call needs. It starts
+ * with the first event that a listener is registered for.
+ */
+class lifecycle_service::listener_thread
+{
+public:
+    using listener_call = std::function<void(lifecycle_listener&)>;
+
+    listener_thread()
+      : state_(std::make_shared<state>())
+    {
+    }
+
+    ~listener_thread()
+    {
+        finish();
+        if (thread_.joinable()) {
+            // A listener destroys the client, so the thread cannot be waited
+            // for. It calls the listeners for what is queued and ends then.
+            // It uses nothing but the state from now on.
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                state_->log = nullptr;
+            }
+            thread_.detach();
+        }
+    }
+
+    void add(boost::uuids::uuid id, lifecycle_listener&& listener)
+    {
+        auto added = std::make_shared<lifecycle_listener>(std::move(listener));
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->listeners.emplace(id, std::move(added));
+    }
+
+    bool remove(boost::uuids::uuid id)
+    {
+        // destroyed after the lock is released
+        std::shared_ptr<lifecycle_listener> removed;
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        auto found = state_->listeners.find(id);
+        if (found == state_->listeners.end()) {
+            return false;
+        }
+        removed = std::move(found->second);
+        state_->listeners.erase(found);
+        // As before, the listener does not run any more when this returns,
+        // unless a listener removes it.
+        if (state_->thread_id != std::this_thread::get_id()) {
+            state_->changed.wait(
+              lock, [&]() { return state_->calling != removed.get(); });
+        }
+        return true;
+    }
+
+    /**
+     * Queues an event for the listeners that are registered now.
+     */
+    void post(listener_call call, logger& lg)
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->listeners.empty() || state_->stopped) {
+            return;
+        }
+        state_->events.push_back(
+          { std::move(call),
+            std::vector<registration>(state_->listeners.begin(),
+                                      state_->listeners.end()) });
+        state_->log = &lg;
+        if (!thread_.joinable()) {
+            try {
+                thread_ = std::thread(run, state_);
+            } catch (...) {
+                // nothing would take the event from the queue
+                state_->events.pop_back();
+                throw;
+            }
+            state_->thread_id = thread_.get_id();
+        }
+        state_->changed.notify_all();
+    }
+
+    /**
+     * Waits until the listeners have been called for every event that was
+     * queued. Does not wait if a listener calls it.
+     */
+    void flush()
+    {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        wait_until_all_are_called(lock);
+    }
+
+    /**
+     * No event is queued after this. Waits as flush() does, and for the
+     * thread to end.
+     */
+    void finish()
+    {
+        {
+            std::unique_lock<std::mutex> lock(state_->mutex);
+            state_->stopped = true;
+            state_->changed.notify_all();
+            if (!wait_until_all_are_called(lock)) {
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(join_mutex_);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    bool running_in_this_thread() const
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        return state_->thread_id == std::this_thread::get_id();
+    }
+
+private:
+    using registration =
+      std::pair<boost::uuids::uuid, std::shared_ptr<lifecycle_listener>>;
+
+    struct event
+    {
+        listener_call call;
+        std::vector<registration> listeners;
+    };
+
+    /**
+     * All that the thread uses. It can outlive the client, see the destructor.
+     */
+    struct state
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::unordered_map<boost::uuids::uuid,
+                           std::shared_ptr<lifecycle_listener>,
+                           boost::hash<boost::uuids::uuid>>
+          listeners;
+        std::deque<event> events;
+        // the listener that is being called
+        const lifecycle_listener* calling{ nullptr };
+        // an event is taken from the queue, and not all its listeners have
+        // returned
+        bool busy{ false };
+        bool stopped{ false };
+        std::thread::id thread_id;
+        logger* log{ nullptr };
+    };
+
+    /**
+     * \return false, without waiting, on the thread that calls the listeners
+     */
+    bool wait_until_all_are_called(std::unique_lock<std::mutex>& lock)
+    {
+        if (state_->thread_id == std::this_thread::get_id()) {
+            return false;
+        }
+        state_->changed.wait(
+          lock, [&]() { return state_->events.empty() && !state_->busy; });
+        return true;
+    }
+
+    static void run(std::shared_ptr<state> s)
+    {
+        std::unique_lock<std::mutex> lock(s->mutex);
+        for (;;) {
+            s->changed.wait(lock,
+                            [&]() { return s->stopped || !s->events.empty(); });
+            if (s->events.empty()) {
+                break;
+            }
+            event e = std::move(s->events.front());
+            s->events.pop_front();
+            s->busy = true;
+            for (auto& item : e.listeners) {
+                if (s->listeners.find(item.first) == s->listeners.end()) {
+                    // removed since the event was fired
+                    continue;
+                }
+                s->calling = item.second.get();
+                lock.unlock();
+                call_listener(e.call, *item.second, *s);
+                lock.lock();
+                s->calling = nullptr;
+                s->changed.notify_all();
+            }
+            // A listener that was removed meanwhile is destroyed here, not
+            // with the lock held
+            lock.unlock();
+            e = event();
+            lock.lock();
+            s->busy = false;
+            s->changed.notify_all();
+        }
+        s->thread_id = std::thread::id();
+    }
+
+    /**
+     * What a listener throws must not end the thread.
+     */
+    static void call_listener(const listener_call& call,
+                              lifecycle_listener& listener,
+                              state& s)
+    {
+        std::string failure;
+        try {
+            call(listener);
+            return;
+        } catch (const std::exception& e) {
+            failure = e.what();
+        } catch (...) {
+        }
+
+        logger* lg;
+        {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            lg = s.log;
+        }
+        // The logger is there as long as the client is, and the client goes
+        // away either after this thread has ended or in a listener that this
+        // thread calls.
+        if (lg) {
+            HZ_LOG(*lg,
+                   warning,
+                   (boost::format("A lifecycle listener threw an exception: "
+                                  "%1%") %
+                    failure)
+                     .str());
+        }
+    }
+
+    std::shared_ptr<state> state_;
+    // set while state::mutex is held and before state::stopped is set, joined
+    // after that
+    std::thread thread_;
+    std::mutex join_mutex_;
+};
+
 lifecycle_service::lifecycle_service(
   ClientContext& client_context,
   const std::vector<lifecycle_listener>& listeners)
   : client_context_(client_context)
-  , listeners_()
+  , listener_thread_(new listener_thread)
   , shutdown_completed_latch_(1)
 {
     for (const auto& listener : listeners) {
@@ -389,6 +639,10 @@ lifecycle_service::start()
 
     client_context_.get_clientstatistics().start();
 
+    // As before, the listeners have returned for the events of the start when
+    // the client is handed out
+    listener_thread_->flush();
+
     return true;
 }
 
@@ -397,7 +651,11 @@ lifecycle_service::shutdown()
 {
     bool expected = true;
     if (!active_.compare_exchange_strong(expected, false)) {
-        shutdown_completed_latch_.wait();
+        // A listener cannot wait for the shutdown: the shutdown waits for it
+        if (!listener_thread_->running_in_this_thread()) {
+            shutdown_completed_latch_.wait();
+            listener_thread_->finish();
+        }
         return;
     }
     try {
@@ -411,6 +669,9 @@ lifecycle_service::shutdown()
         client_context_.get_client_listener_service().shutdown();
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
+        // As before, the listeners have returned for every event when the
+        // executors are closed and the shutdown is complete
+        listener_thread_->flush();
         client_context_.get_client_execution_service().shutdown();
         client_context_.get_serialization_service().dispose();
         shutdown_completed_latch_.count_down();
@@ -424,6 +685,7 @@ lifecycle_service::shutdown()
             e.what()));
         shutdown_completed_latch_.count_down();
     }
+    listener_thread_->finish();
 }
 
 boost::uuids::uuid
@@ -431,21 +693,19 @@ lifecycle_service::add_listener(lifecycle_listener&& lifecycle_listener)
 {
     std::lock_guard<std::mutex> lg(listener_lock_);
     const auto id = uuid_generator_();
-    listeners_.emplace(id, std::move(lifecycle_listener));
+    listener_thread_->add(id, std::move(lifecycle_listener));
     return id;
 }
 
 bool
 lifecycle_service::remove_listener(const boost::uuids::uuid& registration_id)
 {
-    std::lock_guard<std::mutex> guard(listener_lock_);
-    return listeners_.erase(registration_id) == 1;
+    return listener_thread_->remove(registration_id);
 }
 
 void
 lifecycle_service::fire_lifecycle_event(const lifecycle_event& lifecycle_event)
 {
-    std::lock_guard<std::mutex> guard(listener_lock_);
     logger& lg = client_context_.get_logger();
 
     std::function<void(lifecycle_listener&)> fire_one;
@@ -524,9 +784,7 @@ lifecycle_service::fire_lifecycle_event(const lifecycle_event& lifecycle_event)
         }
     }
 
-    for (auto& item : listeners_) {
-        fire_one(item.second);
-    }
+    listener_thread_->post(std::move(fire_one), lg);
 }
 
 bool
@@ -547,6 +805,12 @@ lifecycle_service::wait_for_initial_membership_event() const
 {
     client_context_.get_client_cluster_service()
       .wait_initial_member_list_fetched();
+}
+
+bool
+lifecycle_service::calls_listeners_in_this_thread() const
+{
+    return listener_thread_->running_in_this_thread();
 }
 
 DefaultObjectNamespace::DefaultObjectNamespace(const std::string& service,
