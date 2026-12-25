@@ -82,6 +82,23 @@ public:
     virtual ~hazelcast_client();
 
     /**
+     * A copy shares the client with the object that it was made from. The
+     * client is shut down when the last copy is destroyed.
+     */
+    hazelcast_client(const hazelcast_client& other);
+
+    hazelcast_client& operator=(const hazelcast_client& other);
+
+    /**
+     * Takes the client over from \p other. After that \p other may only be
+     * destroyed or assigned to. The future of new_client() gives its client
+     * away like this, and so it keeps no copy of it.
+     */
+    hazelcast_client(hazelcast_client&& other) noexcept;
+
+    hazelcast_client& operator=(hazelcast_client&& other) noexcept;
+
+    /**
      * Returns the name of this client instance.
      *
      * @return name of this client instance

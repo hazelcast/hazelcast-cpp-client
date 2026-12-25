@@ -2102,6 +2102,25 @@ TEST_F(IssueTest, dropping_the_last_copy_should_shut_down_with_reconnect_off)
     ASSERT_THROW(call_in_flight.get(), exception::hazelcast_client_not_active);
 }
 
+TEST_F(IssueTest, the_future_of_new_client_keeps_no_copy_of_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    // The shared state of the future lives as long as this object. Without it,
+    // the thread that new_client() started keeps the state until it ends,
+    // which is soon after the client is there, but not at a time that a test
+    // can choose.
+    auto created = new_client();
+    auto shut_down = std::make_shared<std::atomic<bool>>(false);
+    {
+        hazelcast_client hz(created.get());
+        hz.add_lifecycle_listener(lifecycle_listener().on_shutdown(
+          [shut_down]() { *shut_down = true; }));
+    }
+
+    // It was the only copy, so its destructor has shut the client down
+    ASSERT_TRUE(*shut_down);
+}
+
 TEST_F(IssueTest, dropping_the_last_copy_should_shut_down_while_reconnecting)
 {
     HazelcastServer server(default_server_factory());

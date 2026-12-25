@@ -184,6 +184,21 @@ hazelcast_client::get_local_endpoint() const
 
 hazelcast_client::~hazelcast_client() = default;
 
+hazelcast_client::hazelcast_client(const hazelcast_client& other) = default;
+
+hazelcast_client&
+hazelcast_client::operator=(const hazelcast_client& other) = default;
+
+// Without these a future of new_client() kept a copy of the client after
+// get(), for as long as its shared state lived. The thread that Boost started
+// for new_client() holds that state until it ends. An application that
+// destroyed its client before then did not shut it down: that thread did,
+// later.
+hazelcast_client::hazelcast_client(hazelcast_client&& other) noexcept = default;
+
+hazelcast_client&
+hazelcast_client::operator=(hazelcast_client&& other) noexcept = default;
+
 cp::cp_subsystem&
 hazelcast_client::get_cp_subsystem()
 {
