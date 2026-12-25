@@ -2757,6 +2757,75 @@ TEST_P(NearCacheRecordStoreTest, canCreateWithEntryCountMaxSizePolicy)
       GetParam(), config::eviction_config::ENTRY_COUNT, 1000);
 }
 
+namespace {
+struct sampled_value
+{
+    virtual ~sampled_value() = default;
+};
+
+using sampled_map =
+  hazelcast::util::SampleableConcurrentHashMap<int, int, int, sampled_value>;
+
+/// Has an entry, but looks empty when the sample is set up
+struct map_emptied_before_the_walk : public sampled_map
+{
+    map_emptied_before_the_walk()
+      : sampled_map(1)
+    {
+    }
+
+    size_t size() const override { return 0; }
+};
+} // namespace
+
+TEST(SampleableConcurrentHashMapTest, mapEmptiedBeforeTheWalk)
+{
+    map_emptied_before_the_walk map;
+    map.put(std::make_shared<int>(1), std::make_shared<sampled_value>());
+
+    ASSERT_TRUE(map.get_random_samples(15));
+}
+
+TEST(SampleableConcurrentHashMapTest, mapEmptiedDuringTheWalk)
+{
+    // If the walk does not end, its thread goes on after the test
+    auto map = std::make_shared<sampled_map>(1);
+    for (int i = 0; i < 100; ++i) {
+        map->put(std::make_shared<int>(i), std::make_shared<sampled_value>());
+    }
+    auto has_next = boost::async(boost::launch::async, [map]() {
+        // The walk starts at a random entry, and ends anyway at the first one
+        bool found = false;
+        for (int i = 0; i < 20; ++i) {
+            auto samples = map->get_random_samples(15);
+            map->clear();
+            found = samples->iterator()->has_next() || found;
+            map->put(std::make_shared<int>(i),
+                     std::make_shared<sampled_value>());
+            map->put(std::make_shared<int>(i + 1),
+                     std::make_shared<sampled_value>());
+        }
+        return found;
+    });
+
+    ASSERT_EQ(boost::future_status::ready,
+              has_next.wait_for(boost::chrono::seconds(60)));
+    ASSERT_FALSE(has_next.get());
+}
+
+// Another thread may empty the store between the check of the size and the
+// eviction
+TEST_P(NearCacheRecordStoreTest, evictsNothingFromAnEmptyStore)
+{
+    auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
+    auto store = create_near_cache_record_store(config, GetParam());
+
+    store->do_eviction();
+
+    ASSERT_EQ(0, store->size());
+    ASSERT_EQ(0, store->get_near_cache_stats()->get_evictions());
+}
+
 TEST_P(
   NearCacheRecordStoreTest,
   evictionTriggeredAndHandledSuccessfullyWithEntryCountMaxSizePolicyAndLRUEvictionPolicy)
