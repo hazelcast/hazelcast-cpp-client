@@ -914,10 +914,7 @@ public:
           config::index_config(type, std::forward<T>(attributes)...));
     }
 
-    boost::future<void> clear()
-    {
-        return to_void_future(proxy::IMapImpl::clear_data());
-    }
+    boost::future<void> clear() { return to_void_future(clear_data()); }
 
     /**
      * Applies the user defined EntryProcessor to the entry mapped by the key.
@@ -1001,7 +998,7 @@ public:
     execute_on_entries(const EntryProcessor& entry_processor)
     {
         return to_object_map<K, ResultType>(
-          proxy::IMapImpl::execute_on_entries_data(to_data(entry_processor)));
+          execute_on_entries_data(to_data(entry_processor)));
     }
 
     /**
@@ -1027,9 +1024,8 @@ public:
     execute_on_entries(const EntryProcessor& entry_processor,
                        const P& predicate)
     {
-        return to_object_map<K, ResultType>(
-          proxy::IMapImpl::execute_on_entries_data(to_data(entry_processor),
-                                                   to_data(predicate)));
+        return to_object_map<K, ResultType>(execute_on_entries_data(
+          to_data(entry_processor), to_data(predicate)));
     }
 
     /**
@@ -1252,7 +1248,7 @@ protected:
         return proxy::IMapImpl::execute_on_key_data(key_data, processor);
     }
 
-    boost::future<boost::optional<serialization::pimpl::data>>
+    virtual boost::future<boost::optional<serialization::pimpl::data>>
     submit_to_key_internal(const serialization::pimpl::data& key_data,
                            const serialization::pimpl::data& processor)
     {
@@ -1271,8 +1267,8 @@ protected:
         for (const auto& k : keys) {
             keysData.push_back(to_data<K>(k));
         }
-        return proxy::IMapImpl::execute_on_keys_data(
-          keysData, to_data<EntryProcessor>(entry_processor));
+        return execute_on_keys_data(keysData,
+                                    to_data<EntryProcessor>(entry_processor));
     }
 
     virtual boost::future<protocol::ClientMessage> put_all_internal(

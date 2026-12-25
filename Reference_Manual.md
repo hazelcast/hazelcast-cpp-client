@@ -2642,7 +2642,7 @@ In a client/server system you must enable the Near Cache separately on the clien
 
 If you are using the Near Cache, you should take into account that your hits to the keys in the Near Cache are not reflected as hits to the original keys on the primary members. This has for example an impact on imap's maximum idle seconds or time-to-live seconds expiration. Therefore, even though there is a hit on a key in the Near Cache, your original key on the primary member may expire.
 
-NOTE: Near Cache works only when you access data via the `map->get(k)` method. Data returned using a predicate is not stored in the Near Cache.
+NOTE: Near Cache works only when you access data via the `map->get(k)` or `map->get_all(keys)` method. Data returned using a predicate is not stored in the Near Cache.
 
 A Near Cache can have its own `in-memory-format` which is independent of the `in-memory-format` of the data structure.
 
@@ -2710,6 +2710,8 @@ The actual expiration is performed when a record is accessed: it is checked if t
 #### 7.8.2.5. Near Cache Invalidation
 
 Invalidation is the process of removing an entry from the Near Cache when its value is updated or it is removed from the original map (to prevent stale reads). See the [Near Cache Invalidation section](https://docs.hazelcast.com/hazelcast/latest/performance/near-cache.html#near-cache-invalidation) in the Hazelcast Reference Manual.
+
+`execute_on_entries` removes all entries of the map from the Near Cache of the client that calls it, also with a predicate or with a processor that only reads.
 
 ### 7.8.3. Pipelining
 

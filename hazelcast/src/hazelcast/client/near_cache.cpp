@@ -141,9 +141,19 @@ KeyStateMarkerImpl::force_unmark(const serialization::pimpl::data& key)
 void
 KeyStateMarkerImpl::init()
 {
+    // A read that is under way keeps its mark until it completes. With the mark
+    // free another read could take it, and hide from the first one that its
+    // value is old.
     for (int i = 0; i < mark_count_; ++i) {
-        marks_[i] = UNMARKED;
+        int expected = MARKED;
+        marks_[i].compare_exchange_strong(expected, REMOVED);
     }
+}
+
+bool
+KeyStateMarkerImpl::is_removed(const serialization::pimpl::data& key)
+{
+    return marks_[get_slot(key)] == REMOVED;
 }
 
 bool
@@ -207,6 +217,12 @@ TrueMarkerImpl::force_unmark(const serialization::pimpl::data& /* key */)
 void
 TrueMarkerImpl::init()
 {
+}
+
+bool
+TrueMarkerImpl::is_removed(const serialization::pimpl::data& /* key */)
+{
+    return false;
 }
 
 const std::unique_ptr<KeyStateMarker> KeyStateMarker::TRUE_MARKER =
