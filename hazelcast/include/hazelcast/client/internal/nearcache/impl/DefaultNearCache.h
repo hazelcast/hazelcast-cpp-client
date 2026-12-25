@@ -118,7 +118,6 @@ public:
 
     void destroy() override
     {
-        expiration_cancelled_.store(true);
         if (expiration_timer_) {
             execution_service_->cancel(expiration_timer_);
         }
@@ -172,32 +171,32 @@ private:
     {
         if (near_cache_config_.get_max_idle_seconds() > 0L ||
             near_cache_config_.get_time_to_live_seconds() > 0L) {
+            // The task can still run while or after this object is destroyed
+            std::weak_ptr<NearCacheRecordStore<KS, V>> weak_store(
+              near_cache_record_store_);
+            auto& lg = logger_;
+            // The timer is armed again after the task has returned, so that
+            // two runs never overlap
             expiration_timer_ = execution_service_->schedule_with_repetition(
-              [=]() {
-                  std::atomic_bool expirationInProgress(false);
-                  while (!expiration_cancelled_) {
-                      bool expected = false;
-                      if (expirationInProgress.compare_exchange_strong(expected,
-                                                                       true)) {
-                          try {
-                              near_cache_record_store_->do_expiration();
-                          } catch (exception::iexception& e) {
-                              expirationInProgress.store(false);
-                              // TODO: What to do here
-                              HZ_LOG(
-                                logger_,
-                                info,
-                                boost::str(
-                                  boost::format(
-                                    "ExpirationTask "
-                                    "nearCacheRecordStore.doExpiration failed. "
-                                    "%1% This may NOT be a vital problem since "
-                                    "this doExpiration "
-                                    "runs periodically and it should recover "
-                                    "eventually.") %
-                                  e.what()));
-                          }
-                      }
+              [weak_store, &lg]() {
+                  auto store = weak_store.lock();
+                  if (!store) {
+                      return;
+                  }
+                  try {
+                      store->do_expiration();
+                  } catch (exception::iexception& e) {
+                      HZ_LOG(lg,
+                             info,
+                             boost::str(
+                               boost::format(
+                                 "ExpirationTask "
+                                 "nearCacheRecordStore.doExpiration failed. "
+                                 "%1% This may NOT be a vital problem since "
+                                 "this doExpiration "
+                                 "runs periodically and it should recover "
+                                 "eventually.") %
+                               e.what()));
                   }
               },
               std::chrono::seconds(
@@ -214,8 +213,7 @@ private:
     serialization::pimpl::SerializationService& serialization_service_;
     logger& logger_;
 
-    std::unique_ptr<NearCacheRecordStore<KS, V>> near_cache_record_store_;
-    std::atomic_bool expiration_cancelled_;
+    std::shared_ptr<NearCacheRecordStore<KS, V>> near_cache_record_store_;
     std::shared_ptr<boost::asio::steady_timer> expiration_timer_;
 };
 } // namespace impl

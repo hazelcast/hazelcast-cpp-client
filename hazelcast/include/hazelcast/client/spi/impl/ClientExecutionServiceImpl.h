@@ -75,12 +75,14 @@ public:
      * Cancels a timer returned by schedule() or schedule_with_repetition().
      * Use it instead of the timer's own cancel(): a repeating timer is armed
      * again on the thread pool, and a timer is not safe to use from two
-     * threads at once.
+     * threads at once. A task that runs now, or whose wait has already ended,
+     * completes and is not repeated.
      */
     void cancel(const std::shared_ptr<boost::asio::steady_timer>& timer)
     {
         std::lock_guard<std::mutex> guard(timers_mutex_);
-        timer->cancel();
+        // Ends the wait, and marks the timer as cancelled for a running task
+        timer->expires_at(boost::asio::steady_timer::time_point::min());
     }
 
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
@@ -125,7 +127,9 @@ private:
 
             if (period.count()) {
                 std::lock_guard<std::mutex> guard(timers_mutex_);
-                if (lifecycle_service_.is_running()) {
+                bool cancelled = timer->expiry() ==
+                                 boost::asio::steady_timer::time_point::min();
+                if (!cancelled && lifecycle_service_.is_running()) {
                     schedule_with_repetition_internal(
                       token, std::chrono::seconds(-1), period, timer);
                 }
