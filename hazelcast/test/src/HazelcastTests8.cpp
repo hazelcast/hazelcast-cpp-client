@@ -907,6 +907,204 @@ TEST_F(ClientMapNearCacheTest, testGetAllPopulatesNearCache)
     assert_that_owned_entry_count_equals(*map, size);
 }
 
+TEST_F(ClientMapNearCacheTest, testGetFindsWhatGetAllPutIntoNearCache)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+
+    std::unordered_set<int> keys;
+    int size = 1000;
+    for (int i = 0; i < size; i++) {
+        map->put(i, 2 * i).get();
+        keys.insert(i);
+    }
+
+    ASSERT_EQ(static_cast<size_t>(size),
+              (map->get_all<int, int>(keys).get().size()));
+
+    for (int i = 0; i < size; i++) {
+        auto value = map->get<int, int>(i).get();
+        ASSERT_TRUE(value.has_value());
+        ASSERT_EQ(2 * i, *value);
+    }
+    ASSERT_EQ(size, get_near_cache_stats(*map)->get_hits());
+}
+
+TEST_F(ClientMapNearCacheTest, testGetAllBesideGetsAndPutsReturnsTheValues)
+{
+    auto map = get_near_cached_map_from_client(new_near_cache_config());
+    const int size = 100;
+    std::unordered_set<int> keys;
+    for (int i = 0; i < size; ++i) {
+        map->put(i, 2 * i).get();
+        keys.insert(i);
+    }
+
+    std::atomic<bool> stop{ false };
+    std::atomic<int> wrong{ 0 };
+    auto run = [&](std::function<void(int)> call) {
+        return std::thread([&, call]() {
+            for (int i = 0; !stop; i = (i + 1) % size) {
+                try {
+                    call(i);
+                } catch (std::exception&) {
+                    ++wrong;
+                }
+            }
+        });
+    };
+    // Every put writes the value that is there: it only invalidates
+    auto writer = run([&](int i) { map->put(i, 2 * i).get(); });
+    auto reader = run([&](int i) {
+        if ((map->get<int, int>(i).get() != boost::make_optional(2 * i))) {
+            ++wrong;
+        }
+    });
+    for (int round = 0; round < 500; ++round) {
+        try {
+            auto entries = map->get_all<int, int>(keys).get();
+            if (entries.size() != keys.size()) {
+                ++wrong;
+            }
+            for (const auto& entry : entries) {
+                if (entry.second != 2 * entry.first) {
+                    ++wrong;
+                }
+            }
+        } catch (std::exception& e) {
+            ADD_FAILURE() << e.what();
+            break;
+        }
+    }
+    stop = true;
+    writer.join();
+    reader.join();
+
+    ASSERT_EQ(0, wrong);
+}
+
+TEST_F(ClientMapNearCacheTest, testGetAllPopulatesNearCacheWithInvalidation)
+{
+    auto map = get_near_cached_map_from_client(new_near_cache_config());
+    const int size = 1000;
+    std::unordered_set<int> keys;
+    for (int i = 0; i < size; ++i) {
+        map->put(i, 2 * i).get();
+        keys.insert(i);
+    }
+
+    // The invalidations of the puts may arrive after the first get_all
+    auto all_are_hits = [&]() {
+        auto hits_before = get_near_cache_stats(*map)->get_hits();
+        map->get_all<int, int>(keys).get();
+        return get_near_cache_stats(*map)->get_hits() - hits_before == size;
+    };
+    ASSERT_TRUE_EVENTUALLY(all_are_hits());
+}
+
+TEST_F(ClientMapNearCacheTest, testGetAllBesideOwnPutKeepsNoOldValue)
+{
+    for (bool invalidate_on_change : { true, false }) {
+        auto config = new_near_cache_config();
+        config.set_invalidate_on_change(invalidate_on_change);
+        auto map = get_near_cached_map_from_client(config);
+        const int size = 1000;
+        std::unordered_set<int> keys;
+        for (int i = 0; i < size; ++i) {
+            keys.insert(i);
+            map->put(i, 1).get();
+            auto entries = map->get_all<int, int>({ i });
+            map->put(i, 2).get();
+            entries.get();
+            ASSERT_EQ(2, (map->get<int, int>(i).get().value()))
+              << "key " << i << ", invalidate on change "
+              << invalidate_on_change;
+        }
+        if (!invalidate_on_change) {
+            // No invalidation arrives late, so the count is exact. A mark that
+            // a get_all had not freed would keep its partition out.
+            auto hits_before = get_near_cache_stats(*map)->get_hits();
+            map->get_all<int, int>(keys).get();
+            ASSERT_EQ(size,
+                      get_near_cache_stats(*map)->get_hits() - hits_before);
+        }
+        map->destroy().get();
+    }
+}
+
+/**
+ * Reads that fail because the only member is gone.
+ */
+class near_cache_failed_read_test : public ClientTest
+{
+protected:
+    near_cache_failed_read_test()
+      : factory_("hazelcast/test/resources/serialization.xml")
+      , server_(new HazelcastServer(factory_))
+    {
+    }
+
+    hazelcast_client connect(config::near_cache_config near_cache)
+    {
+        near_cache.set_name(MAP_NAME);
+        client_config config;
+        config.set_cluster_name("serialization-dev");
+        config.set_property(client_properties::INVOCATION_TIMEOUT_SECONDS, "1");
+        config.add_near_cache_config(near_cache);
+        return new_client(std::move(config)).get();
+    }
+
+    static constexpr const char* MAP_NAME = "map";
+
+    HazelcastServerFactory factory_;
+    std::unique_ptr<HazelcastServer> server_;
+};
+
+// Without the fix the read uses the freed map, which AddressSanitizer reports
+TEST_F(near_cache_failed_read_test, a_read_in_flight_at_shutdown_keeps_the_map)
+{
+    auto client = connect(config::near_cache_config());
+    auto map = client.get_map(MAP_NAME).get();
+    server_->terminate();
+
+    auto value = map->get<int, int>(1);
+    auto entries = map->get_all<int, int>({ 2 });
+    map.reset();
+    client.shutdown().get();
+
+    ASSERT_THROW(value.get(), exception::iexception);
+    ASSERT_THROW(entries.get(), exception::iexception);
+}
+
+TEST_F(near_cache_failed_read_test, a_failed_read_does_not_keep_later_ones_out)
+{
+    config::near_cache_config near_cache;
+    // Without a listener, so that the new connection does not clear the marks
+    near_cache.set_invalidate_on_change(false);
+    auto client = connect(near_cache);
+    auto map = client.get_map(MAP_NAME).get();
+    server_->terminate();
+    ASSERT_THROW((map->get<int, int>(1).get()), exception::iexception);
+    server_.reset(new HazelcastServer(factory_));
+    auto put_succeeds = [&]() {
+        try {
+            map->put<int, int>(1, 1).get();
+            return true;
+        } catch (exception::iexception&) {
+            return false;
+        }
+    };
+    ASSERT_TRUE_EVENTUALLY(put_succeeds());
+
+    ASSERT_EQ(1, (map->get<int, int>(1).get().value()));
+    auto stats = map->get_local_map_stats().get_near_cache_stats();
+    auto hits_before = stats->get_hits();
+    ASSERT_EQ(1, (map->get<int, int>(1).get().value()));
+
+    ASSERT_EQ(1, stats->get_hits() - hits_before);
+    client.shutdown().get();
+}
+
 TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
 {
     auto map = get_near_cached_map_from_client(new_near_cache_config());
