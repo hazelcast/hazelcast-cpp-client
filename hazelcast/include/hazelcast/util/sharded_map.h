@@ -221,30 +221,6 @@ public:
     std::size_t size() const { return size_.load(std::memory_order_relaxed); }
 
     /**
-     * @param index the position in an iteration over all entries
-     * @return null if there are not that many entries
-     */
-    std::unique_ptr<entry_type> get_entry(std::size_t index) const
-    {
-        for (auto& shard : shards_) {
-            std::lock_guard<std::mutex> guard(shard.mutex);
-            if (index < shard.size) {
-                std::unique_ptr<entry_type> result;
-                for_each_node(shard, [&](const node& each) {
-                    if (index-- > 0) {
-                        return true;
-                    }
-                    result.reset(new entry_type(each.key.get(), each.value));
-                    return false;
-                });
-                return result;
-            }
-            index -= shard.size;
-        }
-        return nullptr;
-    }
-
-    /**
      * Goes over the entries like a read, without a lock. The caller must have
      * a read_section: what the visitor is given may be used until that ends.
      *

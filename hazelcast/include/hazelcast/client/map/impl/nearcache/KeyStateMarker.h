@@ -60,10 +60,14 @@ public:
     virtual bool try_fill(const serialization::pimpl::data& key) = 0;
 
     /**
-     * @return true while the near cache may have an old value for a key of the
-     * partition: an invalidation has overtaken a value that is being put
+     * @param hash of a key
+     * @return true while the near cache may have an old value for a key with
+     * this mark: an invalidation has overtaken a value that is being put
      */
-    virtual bool is_removed(int partition_hash) const = 0;
+    virtual bool is_removed(int hash) const = 0;
+
+    /// @return the number of the mark, which a few keys can share
+    virtual int slot_of(const serialization::pimpl::data& key) const = 0;
 
     enum state
     {
@@ -94,7 +98,9 @@ public:
 
     bool try_fill(const serialization::pimpl::data& key) override;
 
-    bool is_removed(int partition_hash) const override;
+    bool is_removed(int hash) const override;
+
+    int slot_of(const serialization::pimpl::data& key) const override;
 };
 } // namespace nearcache
 } // namespace impl

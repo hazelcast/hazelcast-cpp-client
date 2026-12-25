@@ -93,6 +93,20 @@ public:
     }
 
     /**
+     * Makes the calling thread the writer without an entry.
+     * @return false if there is a writer
+     */
+    bool start_writer()
+    {
+        auto* expected = no_writer();
+        // Acquires for the reason given in push
+        return head_.entry.compare_exchange_strong(expected,
+                                                   nullptr,
+                                                   std::memory_order_acquire,
+                                                   std::memory_order_relaxed);
+    }
+
+    /**
      * Called by the writer, and by a thread which discards the entries of a
      * closed socket.
      * @return the entries in the order they were pushed, linked through next,

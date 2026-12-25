@@ -45,14 +45,14 @@ public:
 
     bool try_fill(const serialization::pimpl::data& key) override;
 
-    bool is_removed(int partition_hash) const override;
+    bool is_removed(int hash) const override;
+
+    int slot_of(const serialization::pimpl::data& key) const override;
 
 private:
     bool cas_state(const serialization::pimpl::data& key,
                    state expect,
                    state update);
-
-    int get_slot(const serialization::pimpl::data& key);
 
     const int mark_count_;
     std::atomic<int32_t>* marks_;

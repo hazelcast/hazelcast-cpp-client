@@ -424,6 +424,40 @@ protected:
     }
 
     /**
+     * Like invoke_and_decode, for a request which may change any entry: the
+     * near cache is cleared when it is sent, and again before the future is
+     * ready.
+     *
+     * @param near_cache null if there is none
+     */
+    template<typename R, typename Decoder>
+    boost::future<R> invoke_and_clear(
+      const std::shared_ptr<near_cache_write::near_cache_type>& near_cache,
+      Decoder decoder,
+      protocol::ClientMessage& request)
+    {
+        if (!near_cache) {
+            return invoke_and_decode<R>(std::move(decoder), request);
+        }
+        using clearing_decoder =
+          map::impl::nearcache::near_cache_clearing_decoder<Decoder>;
+        auto result = spi::impl::make_decoded_result<R>(
+          clearing_decoder{ near_cache, std::move(decoder) },
+          invocation_anchors_->guard_of_this_thread());
+        try {
+            invoke(
+              request,
+              boost::make_shared<map::impl::nearcache::near_cache_clear_result>(
+                near_cache, result));
+        } catch (...) {
+            near_cache->clear();
+            throw;
+        }
+        near_cache->clear();
+        return spi::impl::future_of(std::move(result));
+    }
+
+    /**
      * Invokes the request whose response is a nullable serialized object, and
      * deserializes the response directly into the returned future.
      */

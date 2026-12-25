@@ -73,7 +73,7 @@ public:
         auto key_data = to_data(key);
         auto value_data = to_data(value);
         return invoke_change<R>(put_request(key_data, value_data, ttl),
-                                std::move(key_data));
+                                key_data);
     }
 
     /**
@@ -323,7 +323,7 @@ public:
     boost::future<boost::optional<V>> remove(const K& key)
     {
         auto key_data = to_data(key);
-        return invoke_change<V>(remove_request(key_data), std::move(key_data));
+        return invoke_change<V>(remove_request(key_data), key_data);
     }
 
 private:

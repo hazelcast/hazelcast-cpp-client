@@ -126,20 +126,12 @@ ClientConnectionManagerImpl::start()
     int core_count = util::get_available_core_count();
     int io_thread_count = find_thread_count(
       configured_io_thread_count, smart_routing_enabled_, core_count);
-    const char* purpose = "read, and up to as many to write";
-#ifdef HZ_BUILD_WITH_SSL
-    if (client_.get_client_config()
-          .get_network_config()
-          .get_ssl_config()
-          .is_enabled()) {
-        purpose = "read and write with TLS";
-    }
-#endif // HZ_BUILD_WITH_SSL
     HZ_LOG(logger_,
            info,
-           (boost::format("%1% IO thread(s) to %2%. %3% is %4%, the client "
-                          "may use %5% CPU core(s), smart routing is %6%.") %
-            io_thread_count % purpose % props.get_io_thread_count().get_name() %
+           (boost::format("%1% IO thread(s) to read, and up to as many to "
+                          "write. %2% is %3%, the client may use %4% CPU "
+                          "core(s), smart routing is %5%.") %
+            io_thread_count % props.get_io_thread_count().get_name() %
             configured_io_thread_count % core_count %
             (smart_routing_enabled_ ? "on" : "off"))
              .str());
@@ -192,8 +184,18 @@ ClientConnectionManagerImpl::start()
     for (int i = io_thread_count; i < 2 * io_thread_count; ++i) {
         write_contexts.push_back(io_contexts_[i].get());
     }
+    using internal::socket::write_threads;
+    std::size_t connections_per_thread = write_threads::CONNECTIONS_PER_THREAD;
+#ifdef HZ_BUILD_WITH_SSL
+    if (client_.get_client_config()
+          .get_network_config()
+          .get_ssl_config()
+          .is_enabled()) {
+        connections_per_thread = write_threads::CONNECTIONS_PER_THREAD_WITH_TLS;
+    }
+#endif // HZ_BUILD_WITH_SSL
     write_threads_.reset(
-      new internal::socket::write_threads(std::move(write_contexts)));
+      new write_threads(std::move(write_contexts), connections_per_thread));
 
     executor_.reset(
       new hazelcast::util::hz_thread_pool(EXECUTOR_CORE_POOL_SIZE));
@@ -1990,9 +1992,12 @@ wait_strategy::sleep()
 namespace internal {
 namespace socket {
 constexpr std::size_t write_threads::CONNECTIONS_PER_THREAD;
+constexpr std::size_t write_threads::CONNECTIONS_PER_THREAD_WITH_TLS;
 
-write_threads::write_threads(std::vector<boost::asio::io_context*> contexts)
+write_threads::write_threads(std::vector<boost::asio::io_context*> contexts,
+                             std::size_t connections_per_thread)
   : contexts_(std::move(contexts))
+  , connections_per_thread_(connections_per_thread)
   , connections_(contexts_.size(), 0)
 {
 }
@@ -2001,9 +2006,9 @@ std::size_t
 write_threads::take()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto chosen =
-      std::find_if(connections_.begin(), connections_.end(), [](std::size_t n) {
-          return n < CONNECTIONS_PER_THREAD;
+    auto chosen = std::find_if(
+      connections_.begin(), connections_.end(), [this](std::size_t n) {
+          return n < connections_per_thread_;
       });
     if (chosen == connections_.end()) {
         chosen = std::min_element(connections_.begin(), connections_.end());
@@ -2150,6 +2155,7 @@ SocketFactory::create(const address& address,
     if (ssl_context_.get()) {
         return std::unique_ptr<hazelcast::client::socket>(
           new internal::socket::SSLSocket(io,
+                                          writers,
                                           *ssl_context_,
                                           address,
                                           client_context_.get_client_config()
@@ -2173,19 +2179,268 @@ SocketFactory::create(const address& address,
 
 #ifdef HZ_BUILD_WITH_SSL
 
+constexpr std::size_t tls_stream::RECORD_SIZE;
+constexpr std::size_t tls_stream::INPUT_SIZE;
+constexpr std::size_t tls_stream::OUTPUT_SIZE;
+
+/**
+ * A BIO of OpenSSL over the buffers of a stream. The ones that come with
+ * OpenSSL copy each record once more in each direction.
+ */
+struct tls_stream::transport
+{
+    static BIO* create(tls_stream& stream)
+    {
+        static BIO_METHOD* const method = create_method();
+        BIO* bio = method ? BIO_new(method) : nullptr;
+        if (bio) {
+            BIO_set_data(bio, &stream);
+            BIO_set_init(bio, 1);
+        }
+        return bio;
+    }
+
+private:
+    static BIO_METHOD* create_method()
+    {
+        auto* method = BIO_meth_new(BIO_TYPE_SOURCE_SINK | BIO_get_new_index(),
+                                    "hazelcast stream");
+        if (method) {
+            BIO_meth_set_read(method, read);
+            BIO_meth_set_write(method, write);
+            BIO_meth_set_ctrl(method, control);
+        }
+        return method;
+    }
+
+    static int read(BIO* bio, char* to, int size)
+    {
+        auto& stream = *static_cast<tls_stream*>(BIO_get_data(bio));
+        BIO_clear_retry_flags(bio);
+        const auto left = stream.input_end_ - stream.input_begin_;
+        if (left == 0) {
+            BIO_set_retry_read(bio);
+            return -1;
+        }
+        const auto taken = (std::min)(left, static_cast<std::size_t>(size));
+        std::memcpy(to, stream.input_.data() + stream.input_begin_, taken);
+        stream.input_begin_ += taken;
+        return static_cast<int>(taken);
+    }
+
+    static int write(BIO* bio, const char* from, int size)
+    {
+        auto& output =
+          static_cast<tls_stream*>(BIO_get_data(bio))->pending_output_;
+        BIO_clear_retry_flags(bio);
+        try {
+            output.insert(output.end(), from, from + size);
+        } catch (...) {
+            // No exception may pass through OpenSSL
+            return -1;
+        }
+        return size;
+    }
+
+    static long control(BIO*, int command, long, void*)
+    {
+        return command == BIO_CTRL_FLUSH ? 1 : 0;
+    }
+};
+
+tls_stream::tls_stream(boost::asio::io_context& io,
+                       boost::asio::ssl::context& context)
+  : socket_(io)
+  , ssl_(SSL_new(context.native_handle()))
+  , input_(INPUT_SIZE)
+  , record_(RECORD_SIZE)
+{
+    BIO* bio = ssl_ ? transport::create(*this) : nullptr;
+    if (!bio) {
+        const auto error = static_cast<int>(ERR_get_error());
+        SSL_free(ssl_);
+        boost::throw_exception(boost::system::system_error(
+          error, boost::asio::error::get_ssl_category(), "TLS stream"));
+    }
+    SSL_set_bio(ssl_, bio, bio);
+    // A write which has to be repeated may do so from another buffer, and a
+    // read goes on after a record without data for the client
+    SSL_set_mode(ssl_,
+                 SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_AUTO_RETRY);
+    // What is not decrypted yet stays in input_, where decrypt looks for it
+    SSL_set_read_ahead(ssl_, 0);
+}
+
+tls_stream::~tls_stream()
+{
+    SSL_free(ssl_);
+}
+
+boost::system::error_code
+tls_stream::error_of(int result) const
+{
+    switch (SSL_get_error(ssl_, result)) {
+        case SSL_ERROR_WANT_READ:
+        case SSL_ERROR_WANT_WRITE:
+            return boost::asio::error::would_block;
+        case SSL_ERROR_ZERO_RETURN:
+            return boost::asio::error::eof;
+        default:
+            break;
+    }
+    if (const auto error = ERR_get_error()) {
+        return { static_cast<int>(error),
+                 boost::asio::error::get_ssl_category() };
+    }
+    return boost::asio::ssl::error::unexpected_result;
+}
+
+bool
+tls_stream::handshake_step(boost::system::error_code& ec)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    ERR_clear_error();
+    const int result = SSL_connect(ssl_);
+    if (result != 1) {
+        ec = error_of(result);
+        if (ec == boost::asio::error::would_block) {
+            ec.clear();
+        }
+    }
+    output_.swap(pending_output_);
+    return result == 1;
+}
+
+void
+tls_stream::put_input(std::size_t size)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    input_end_ += size;
+}
+
+boost::asio::mutable_buffer
+tls_stream::input_space()
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    // Only a handshake leaves something: the reader decrypts all it gets
+    std::copy(input_.begin() + input_begin_,
+              input_.begin() + input_end_,
+              input_.begin());
+    input_end_ -= input_begin_;
+    input_begin_ = 0;
+    return boost::asio::buffer(input_) + input_end_;
+}
+
+std::size_t
+tls_stream::decrypt(void* to, std::size_t size, boost::system::error_code& ec)
+{
+    std::size_t done = 0;
+    while (done < size) {
+        const auto most = (std::min)(size - done, RECORD_SIZE + 0);
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (input_begin_ == input_end_ && SSL_pending(ssl_) == 0) {
+            ec = boost::asio::error::would_block;
+            break;
+        }
+        ERR_clear_error();
+        const int result =
+          SSL_read(ssl_, static_cast<char*>(to) + done, static_cast<int>(most));
+        if (result <= 0) {
+            ec = error_of(result);
+            break;
+        }
+        done += static_cast<std::size_t>(result);
+    }
+    return done;
+}
+
+bool
+tls_stream::has_output()
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    return !pending_output_.empty();
+}
+
+std::size_t
+tls_stream::encrypt(const boost::asio::const_buffer* first,
+                    const boost::asio::const_buffer* last,
+                    boost::system::error_code& ec)
+{
+    std::size_t encrypted = 0;
+    // Of the first buffer
+    std::size_t offset = 0;
+    while (first != last && encrypted < OUTPUT_SIZE) {
+        // Small buffers go into one record together. A large one is not worth
+        // the copy.
+        const char* data = static_cast<const char*>(first->data()) + offset;
+        auto size = (std::min)(first->size() - offset, RECORD_SIZE + 0);
+        if (size < RECORD_SIZE / 2 && first + 1 != last) {
+            size = 0;
+            auto from = offset;
+            for (const auto* b = first; b != last && size < RECORD_SIZE; ++b) {
+                size += boost::asio::buffer_copy(
+                  boost::asio::buffer(record_) + size, *b + from);
+                from = 0;
+            }
+            data = reinterpret_cast<const char*>(record_.data());
+        }
+        if (size > 0) {
+            std::lock_guard<std::mutex> guard(mutex_);
+            ERR_clear_error();
+            const int result = SSL_write(ssl_, data, static_cast<int>(size));
+            if (result <= 0) {
+                ec = error_of(result);
+                break;
+            }
+        }
+        encrypted += size;
+        offset += size;
+        while (first != last && offset >= first->size()) {
+            offset -= first->size();
+            ++first;
+        }
+    }
+    return encrypted;
+}
+
+std::size_t
+tls_stream::write_some(const boost::asio::const_buffer* first,
+                       const boost::asio::const_buffer* last,
+                       boost::system::error_code& ec)
+{
+    std::size_t encrypted = 0;
+    if (all_sent()) {
+        output_.clear();
+        sent_ = 0;
+        encrypted = encrypt(first, last, ec);
+        std::lock_guard<std::mutex> guard(mutex_);
+        output_.swap(pending_output_);
+    }
+    if (!all_sent()) {
+        boost::system::error_code failure;
+        sent_ +=
+          socket_.write_some(boost::asio::buffer(output_) + sent_, failure);
+        if (!ec) {
+            ec = failure;
+        }
+    }
+    return encrypted;
+}
+
 SSLSocket::SSLSocket(boost::asio::io_context& io_service,
+                     write_threads& writers,
                      boost::asio::ssl::context& ssl_context,
                      const client::address& address,
                      client::config::socket_options& socket_options,
                      std::chrono::milliseconds& connect_timeout_in_millis,
                      boost::asio::ip::tcp::resolver& resolver)
-  : BaseSocket<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>(
-      resolver,
-      address,
-      socket_options,
-      io_service,
-      connect_timeout_in_millis,
-      ssl_context)
+  : BaseSocket<tls_stream>(resolver,
+                           address,
+                           socket_options,
+                           io_service,
+                           writers,
+                           connect_timeout_in_millis,
+                           ssl_context)
 {
 }
 
@@ -2211,9 +2466,7 @@ void
 SSLSocket::post_connect(
   std::function<void(const boost::system::error_code&)> done)
 {
-    socket_.async_handshake(
-      boost::asio::ssl::stream_base::client,
-      boost::asio::bind_executor(socket_strand_, std::move(done)));
+    socket_.async_handshake(socket_strand_, std::move(done));
 }
 
 std::ostream&

@@ -58,19 +58,9 @@ public:
      */
     boost::future<void> clear()
     {
-        try {
-            auto request = protocol::codec::replicatedmap_clear_encode(name_);
-            auto result = invoke_and_get_future<void>(request);
-            if (near_cache_) {
-                near_cache_->clear();
-            }
-            return result;
-        } catch (...) {
-            if (near_cache_) {
-                near_cache_->clear();
-            }
-            throw;
-        }
+        auto request = protocol::codec::replicatedmap_clear_encode(name_);
+        return invoke_and_clear<void>(
+          near_cache_, [](protocol::ClientMessage&) {}, request);
     }
 
     /**
@@ -113,48 +103,28 @@ protected:
         return protocol::codec::replicatedmap_get_encode(get_name(), key_data);
     }
 
-    /**
-     * For a request that changes the entry of the key and returns a value. The
-     * near cache drops the key once the request is sent.
-     */
+    /// For a request that changes the entry of the key and returns a value
     template<typename R>
     boost::future<boost::optional<R>> invoke_change(
       protocol::ClientMessage request,
-      serialization::pimpl::data&& key_data)
+      const serialization::pimpl::data& key_data)
     {
-        try {
-            auto result =
-              invoke_and_get_object<R>(std::move(request), key_data);
-            invalidate(std::move(key_data));
-            return result;
-        } catch (...) {
-            invalidate(std::move(key_data));
-            throw;
-        }
+        return invoke_and_get_object<R>(std::move(request),
+                                        near_cache_write(near_cache_, key_data),
+                                        key_data);
     }
 
     virtual boost::future<void> put_all_data(EntryVector&& data_entries)
     {
-        try {
-            auto request =
-              protocol::codec::replicatedmap_putall_encode(name_, data_entries);
-            auto result = invoke_and_get_future<void>(request);
-
-            if (near_cache_) {
-                for (auto& entry : data_entries) {
-                    invalidate(std::move(entry.first));
-                }
-            }
-
-            return result;
-        } catch (...) {
-            if (near_cache_) {
-                for (auto& entry : data_entries) {
-                    invalidate(std::move(entry.first));
-                }
-            }
-            throw;
+        auto request =
+          protocol::codec::replicatedmap_putall_encode(name_, data_entries);
+        near_cache_write write(near_cache_);
+        for (const auto& entry : data_entries) {
+            write.add(entry.first);
         }
+        auto result = make_result<void>();
+        invoke(request, write, result);
+        return spi::impl::future_of(std::move(result));
     }
 
     boost::future<bool> contains_key_data(serialization::pimpl::data&& key_data)
@@ -563,7 +533,8 @@ private:
                                                    serialization::pimpl::data,
                                                    serialization::pimpl::data>(
                   name_, *nearCacheConfig),
-              get_context().get_partition_service().get_partition_count());
+              near_cache_fill::near_cache_type::marks_for(
+                get_context().get_partition_service().get_partition_count()));
             if (nearCacheConfig->is_invalidate_on_change()) {
                 register_invalidation_listener();
             }
@@ -577,15 +548,6 @@ private:
                 deregister_listener(invalidation_listener_id_).get();
             }
         }
-    }
-
-    void invalidate(serialization::pimpl::data&& key)
-    {
-        if (!near_cache_) {
-            return;
-        }
-        near_cache_->invalidate(
-          std::make_shared<serialization::pimpl::data>(key));
     }
 };
 } // namespace proxy

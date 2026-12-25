@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -41,9 +43,9 @@ namespace nearcache {
  * near cache when it arrives, unless the key was invalidated in the meantime.
  *
  * An invalidation is noticed by the mark of the key, which one read at a time
- * can have. A read without the mark does not put anything. The mark is freed
- * when the value arrived or the read failed, at the latest when this object is
- * destroyed.
+ * can have; a few keys can share one, see KeyStateMarker. A read without the
+ * mark does not put anything. The mark is freed when the value arrived or the
+ * read failed, at the latest when this object is destroyed.
  *
  * Owns the near cache and the mark, so it does not need the proxy, which may be
  * gone when the read completes.
@@ -93,7 +95,7 @@ public:
         // From here to the end of unmark an invalidation may miss the value.
         // The near cache does not return it then, see KeyStateMarker.
         if (!near_cache_->get_key_state_marker()->try_fill(*key_)) {
-            unmark({});
+            unmark(false);
             return;
         }
         try {
@@ -106,60 +108,28 @@ public:
                 near_cache_->put(key_, near_cache_type::NULL_OBJECT);
             }
         } catch (...) {
-            unmark({ &key_, 1 });
+            unmark(true);
             throw;
         }
-        unmark({ &key_, 1 });
-    }
-
-    /// Like the one for a value, for a response which is a list of entries.
-    /// They are of the partition of the key, and so share its mark.
-    void arrived_entries(protocol::ClientMessage& response)
-    {
-        if (!key_) {
-            return;
-        }
-        if (!near_cache_->get_key_state_marker()->try_fill(*key_)) {
-            unmark({});
-            return;
-        }
-        std::vector<std::shared_ptr<serialization::pimpl::data>> keys;
-        try {
-            response.wrap_for_read();
-            response.for_each_entry(
-              [&](boost::span<const byte> key, boost::span<const byte> value) {
-                  keys.push_back(std::make_shared<serialization::pimpl::data>(
-                    std::vector<byte>(key.begin(), key.end())));
-                  near_cache_->put(
-                    keys.back(),
-                    std::make_shared<serialization::pimpl::data>(
-                      std::vector<byte>(value.begin(), value.end())));
-              });
-        } catch (...) {
-            unmark(keys);
-            throw;
-        }
-        unmark(keys);
+        unmark(true);
     }
 
     /// Called if no value arrives
     void failed()
     {
         if (key_) {
-            unmark({});
+            unmark(false);
         }
     }
 
 private:
-    /// @param keys what was put into the near cache
-    void unmark(
-      boost::span<const std::shared_ptr<serialization::pimpl::data>> keys)
+    void unmark(bool is_put)
     {
         auto* marker = near_cache_->get_key_state_marker();
         if (!marker->try_unmark(*key_)) {
-            // Invalidated since the request was sent: the values may be old
-            for (const auto& key : keys) {
-                near_cache_->invalidate(key);
+            // Invalidated since the request was sent: the value may be old
+            if (is_put) {
+                near_cache_->invalidate(key_);
             }
             marker->force_unmark(*key_);
         }
@@ -170,6 +140,142 @@ private:
     /// Null without the mark
     std::shared_ptr<serialization::pimpl::data> key_;
     bool keep_null_{ false };
+};
+
+/**
+ * The same for a read of many keys. It has a mark for each of them, except for
+ * those that another read has.
+ */
+class near_cache_fill_entries
+{
+public:
+    using near_cache_type = near_cache_fill::near_cache_type;
+
+    /// To be created before the request is sent
+    near_cache_fill_entries(std::shared_ptr<near_cache_type> near_cache,
+                            const std::vector<serialization::pimpl::data>& keys)
+      : near_cache_(std::move(near_cache))
+    {
+        auto* marker = near_cache_->get_key_state_marker();
+        std::vector<std::pair<int, const serialization::pimpl::data*>> slots;
+        slots.reserve(keys.size());
+        for (const auto& key : keys) {
+            slots.emplace_back(marker->slot_of(key), &key);
+        }
+        std::sort(slots.begin(), slots.end());
+        marks_.reserve(slots.size());
+        for (const auto& slot : slots) {
+            // Keys of this read which share a mark can all be put
+            if ((marks_.empty() || marks_.back().slot != slot.first) &&
+                marker->try_mark(*slot.second)) {
+                marks_.push_back(
+                  mark{ slot.first, *slot.second, false, false });
+            }
+        }
+    }
+
+    near_cache_fill_entries(near_cache_fill_entries&&) = default;
+    near_cache_fill_entries& operator=(near_cache_fill_entries&&) = delete;
+
+    ~near_cache_fill_entries()
+    {
+        try {
+            unmark();
+        } catch (...) {
+            // Nobody is left to tell
+        }
+    }
+
+    /// Does not block, and runs no code of the user. Does nothing when it is
+    /// repeated.
+    void arrived(protocol::ClientMessage& response)
+    {
+        if (marks_.empty()) {
+            return;
+        }
+        // As in near_cache_fill
+        auto* marker = near_cache_->get_key_state_marker();
+        for (auto& each : marks_) {
+            each.is_filling = marker->try_fill(each.key);
+        }
+        try {
+            response.wrap_for_read();
+            response.for_each_entry(
+              [&](boost::span<const byte> key, boost::span<const byte> value) {
+                  put(key, value);
+              });
+        } catch (...) {
+            unmark();
+            throw;
+        }
+        unmark();
+    }
+
+    /// Called if no entries arrive
+    void failed() { unmark(); }
+
+private:
+    struct mark
+    {
+        int slot;
+        /// One of those with this mark
+        serialization::pimpl::data key;
+        bool is_filling;
+        bool is_overtaken;
+    };
+
+    void put(boost::span<const byte> key, boost::span<const byte> value)
+    {
+        auto key_data = std::make_shared<serialization::pimpl::data>(
+          std::vector<byte>(key.begin(), key.end()));
+        auto slot = near_cache_->get_key_state_marker()->slot_of(*key_data);
+        auto found = std::lower_bound(
+          marks_.begin(), marks_.end(), slot, [](const mark& m, int s) {
+              return m.slot < s;
+          });
+        if (found == marks_.end() || found->slot != slot ||
+            !found->is_filling) {
+            return;
+        }
+        // Before the put, which can fail
+        put_.emplace_back(found - marks_.begin(), key_data);
+        near_cache_->put(key_data,
+                         std::make_shared<serialization::pimpl::data>(
+                           std::vector<byte>(value.begin(), value.end())));
+    }
+
+    void unmark()
+    {
+        if (marks_.empty()) {
+            return;
+        }
+        auto marks = std::move(marks_);
+        marks_.clear();
+        auto* marker = near_cache_->get_key_state_marker();
+        for (auto& each : marks) {
+            each.is_overtaken = !marker->try_unmark(each.key);
+        }
+        // Invalidated since the request was sent: the values may be old
+        for (const auto& each : put_) {
+            if (marks[each.first].is_overtaken) {
+                near_cache_->invalidate(each.second);
+            }
+        }
+        for (const auto& each : marks) {
+            if (each.is_overtaken) {
+                marker->force_unmark(each.key);
+            }
+        }
+        put_.clear();
+    }
+
+    std::shared_ptr<near_cache_type> near_cache_;
+    /// By their slots. Empty when the read has ended.
+    std::vector<mark> marks_;
+    /// The keys that were put, each with the index of its mark
+    std::vector<
+      std::pair<std::size_t, std::shared_ptr<serialization::pimpl::data>>>
+      put_;
 };
 
 /**
@@ -218,12 +324,12 @@ private:
 
 /**
  * Passes the outcome of an invocation on. The entries of the response go into
- * the near cache first, on the thread which received it.
+ * the near cache first, on the thread which delivers it.
  */
 class near_cache_fill_result final : public spi::impl::invocation_result
 {
 public:
-    near_cache_fill_result(near_cache_fill fill,
+    near_cache_fill_result(near_cache_fill_entries fill,
                            boost::shared_ptr<spi::impl::invocation_result> to)
       : fill_(std::move(fill))
       , to_(std::move(to))
@@ -244,8 +350,7 @@ public:
                    bool may_block) override
     {
         try {
-            // Does nothing when the call is repeated
-            fill_.arrived_entries(*response);
+            fill_.arrived(*response);
         } catch (...) {
             exception_ = boost::current_exception();
         }
@@ -267,7 +372,7 @@ public:
     }
 
 private:
-    near_cache_fill fill_;
+    near_cache_fill_entries fill_;
     boost::shared_ptr<spi::impl::invocation_result> to_;
     /// If the response could not be read
     boost::exception_ptr exception_;

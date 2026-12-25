@@ -3125,6 +3125,16 @@ protected:
         return ss_->to_shared_data<int>(&value);
     }
 
+    /// Reads as the maps do
+    template<typename NearCache>
+    static bool finds(NearCache& near_cache,
+                      const serialization::pimpl::data& key)
+    {
+        hazelcast::util::read_section section;
+        return near_cache.find(serialization::pimpl::lookup_key(key)) !=
+               nullptr;
+    }
+
     std::unique_ptr<serialization::pimpl::SerializationService> ss_;
     serialization_config serialization_config_;
 };
@@ -3278,34 +3288,43 @@ TEST_P(
 TEST_P(NearCacheRecordStoreTest, valueOfReadOvertakenByInvalidationIsNotSeen)
 {
     using data = serialization::pimpl::data;
+    using near_cache_type =
+      hazelcast::client::map::impl::nearcache::InvalidationAwareWrapper<data,
+                                                                        data>;
     logger lg{ "", "", logger::level::off, nullptr };
     auto config = create_near_cache_config(DEFAULT_NEAR_CACHE_NAME, GetParam());
-    auto cache = std::make_shared<hazelcast::client::internal::nearcache::impl::
-                                    DefaultNearCache<data, data, data>>(
-      DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
-    cache->initialize();
-    hazelcast::client::map::impl::nearcache::InvalidationAwareWrapper<data,
-                                                                      data>
-      near_cache(cache, 1);
-    auto* marker = near_cache.get_key_state_marker();
     auto key = get_shared_key(1);
+    const std::function<void(near_cache_type&)> invalidations[] = {
+        [&](near_cache_type& near_cache) { near_cache.invalidate(key); },
+        [](near_cache_type& near_cache) { near_cache.clear(); }
+    };
 
-    // The invalidation comes when the value has arrived, before it is put
-    ASSERT_TRUE(marker->try_mark(*key));
-    ASSERT_TRUE(marker->try_fill(*key));
-    near_cache.invalidate(key);
-    near_cache.put(key, get_shared_value(1));
-    ASSERT_FALSE(near_cache.get(key));
-    ASSERT_EQ(1, near_cache.get_near_cache_stats()->get_misses());
+    for (auto& invalidate : invalidations) {
+        auto cache =
+          std::make_shared<hazelcast::client::internal::nearcache::impl::
+                             DefaultNearCache<data, data, data>>(
+            DEFAULT_NEAR_CACHE_NAME, config, nullptr, *ss_, lg);
+        cache->initialize();
+        near_cache_type near_cache(cache, 1);
+        auto* marker = near_cache.get_key_state_marker();
 
-    // What the read does then
-    ASSERT_FALSE(marker->try_unmark(*key));
-    near_cache.invalidate(key);
-    marker->force_unmark(*key);
-    ASSERT_FALSE(near_cache.get(key));
+        // The invalidation comes when the value has arrived, before it is put
+        ASSERT_TRUE(marker->try_mark(*key));
+        ASSERT_TRUE(marker->try_fill(*key));
+        invalidate(near_cache);
+        near_cache.put(key, get_shared_value(1));
+        ASSERT_FALSE(finds(near_cache, *key));
+        ASSERT_EQ(1, near_cache.get_near_cache_stats()->get_misses());
 
-    near_cache.put(key, get_shared_value(2));
-    ASSERT_TRUE(near_cache.get(key));
+        // What the read does then
+        ASSERT_FALSE(marker->try_unmark(*key));
+        near_cache.invalidate(key);
+        marker->force_unmark(*key);
+        ASSERT_FALSE(finds(near_cache, *key));
+
+        near_cache.put(key, get_shared_value(2));
+        ASSERT_TRUE(finds(near_cache, *key));
+    }
 }
 
 TEST_P(NearCacheRecordStoreTest, valueInvalidatedBeforeItArrivesIsNotPut)
@@ -3327,11 +3346,11 @@ TEST_P(NearCacheRecordStoreTest, valueInvalidatedBeforeItArrivesIsNotPut)
     near_cache->invalidate(key);
     ASSERT_FALSE(near_cache->get_key_state_marker()->try_fill(*key));
     // The keys have the same mark, but only one has an old value on its way
-    ASSERT_TRUE(near_cache->get(other_key));
+    ASSERT_TRUE(finds(*near_cache, *other_key));
 
     auto old_value = get_shared_value(1)->to_byte_array();
     read.arrived(boost::span<const byte>(old_value));
-    ASSERT_FALSE(near_cache->get(key));
+    ASSERT_FALSE(finds(*near_cache, *key));
     ASSERT_EQ(1, near_cache->size());
     ASSERT_TRUE(near_cache->get_key_state_marker()->try_mark(*key));
 }

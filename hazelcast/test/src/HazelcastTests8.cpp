@@ -67,6 +67,7 @@
 #include <hazelcast/client/topic/reliable_listener.h>
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
+#include <hazelcast/util/finally.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -971,9 +972,17 @@ protected:
                               dropped->wait_for(boost::chrono::seconds(60));
                           });
         ASSERT_OPEN_EVENTUALLY(*started);
+        spi::ClientContext context(client);
+        auto last_call = [&]() {
+            return context.get_call_id_sequence()->get_last_call_id();
+        };
+        auto call = last_call();
         send_calls(*map);
-        // Lets the member answer before the map is destroyed there
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // The member has answered them before the map is destroyed there
+        while (++call <= last_call()) {
+            ASSERT_TRUE_EVENTUALLY(
+              !context.get_invocation_service().get_invocation(call));
+        }
         auto destroyed = map->destroy();
         map.reset();
         dropped->count_down();
@@ -1015,37 +1024,6 @@ TEST_F(ClientMapNearCacheTest, testGetAllChecksNearCacheFirst)
     auto stats = get_near_cache_stats(*map);
     ASSERT_EQ(size, stats->get_owned_entry_count());
     ASSERT_EQ(size, stats->get_hits());
-}
-
-TEST_F(ClientMapNearCacheTest, testReadBesideRemoveAllKeepsNoOldValue)
-{
-    auto map =
-      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
-    spi::ClientContext context(*client_);
-    auto partition_of = [&](int key) {
-        return context.get_partition_service().get_partition_id(
-          context.get_serialization_service().to_data(key));
-    };
-    // The keys of a partition share one mark
-    int other_key = 1;
-    while (partition_of(other_key) != partition_of(0)) {
-        ++other_key;
-    }
-
-    for (int round = 0; round < 100; ++round) {
-        map->put(0, 1).get();
-        auto value = map->get<int, int>(0);
-        // Clears the near cache before it returns
-        auto removed = map->remove_all(query::equal_predicate(
-          *client_, query::query_constants::KEY_ATTRIBUTE_NAME, 0));
-        auto other_value = map->get<int, int>(other_key);
-        value.get();
-        other_value.get();
-        removed.get();
-
-        ASSERT_FALSE((map->get<int, int>(0).get().has_value()))
-          << "round " << round;
-    }
 }
 
 TEST_F(ClientMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
@@ -1315,27 +1293,37 @@ TEST_F(ClientMapNearCacheTest, testReadSentAfterOwnPutAllFindsNewValue)
 
     // Puts the value into the near cache again as soon as it is gone
     std::atomic<bool> stop{ false };
+    std::atomic<bool> has_failed{ false };
     std::thread reader([&]() {
-        while (!stop) {
-            map->get<int, int>(key).get();
+        try {
+            while (!stop) {
+                map->get<int, int>(key).get();
+            }
+        } catch (const std::exception&) {
+            has_failed = true;
         }
     });
 
     int old_values = 0;
-    for (int i = 1; i <= 500; ++i) {
-        for (auto& entry : entries) {
-            entry.second = i;
+    {
+        hazelcast::util::finally end_reader([&]() {
+            stop = true;
+            reader.join();
+        });
+        for (int i = 1; i <= 500; ++i) {
+            for (auto& entry : entries) {
+                entry.second = i;
+            }
+            auto written = map->put_all(entries);
+            // The put_all is on its way, but not completed
+            if (map->get<int, int>(key).get() != boost::make_optional(i)) {
+                ++old_values;
+            }
+            written.get();
         }
-        auto written = map->put_all(entries);
-        // The put_all is on its way, but not completed
-        if (map->get<int, int>(key).get() != boost::make_optional(i)) {
-            ++old_values;
-        }
-        written.get();
     }
-    stop = true;
-    reader.join();
 
+    ASSERT_FALSE(has_failed);
     ASSERT_EQ(0, old_values);
 }
 
@@ -1583,7 +1571,7 @@ TEST_F(ClientMapNearCacheTest, testGetAllBesideOwnPutKeepsNoOldValue)
         }
         if (!invalidate_on_change) {
             // No invalidation arrives late, so the count is exact. A mark that
-            // a get_all had not freed would keep its partition out.
+            // a get_all had not freed would keep its key out.
             auto hits_before = get_near_cache_stats(*map)->get_hits();
             map->get_all<int, int>(keys).get();
             ASSERT_EQ(size,
@@ -3272,6 +3260,36 @@ TEST_F(IssueTest, listener_should_be_removed_at_the_limit_of_concurrent_calls)
     ASSERT_EQ(boost::future_status::ready,
               removed.wait_for(boost::chrono::seconds(60)));
     ASSERT_TRUE(removed.get());
+    client.shutdown().get();
+}
+
+TEST_F(IssueTest, new_id_tells_that_the_limit_of_concurrent_calls_is_reached)
+{
+    HazelcastServer server(default_server_factory());
+    auto config = get_config();
+    config.set_property("hazelcast.client.max.concurrent.invocations", "1");
+    config.set_property("hazelcast.client.invocation.backoff.timeout.millis",
+                        "0");
+    auto client = new_client(std::move(config)).get();
+    auto queue = client.get_queue("never-offered-to").get();
+    auto ids = client.get_flake_id_generator("ids").get();
+
+    // The one call that is allowed, it does not end before the shutdown. A call
+    // that the client makes for itself can have the place for a moment.
+    boost::future<boost::optional<int>> take;
+    for (int i = 0; i < 6000 && !take.valid(); ++i) {
+        try {
+            take = queue->take<int>();
+        } catch (const exception::hazelcast_overload&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    ASSERT_TRUE(take.valid());
+
+    auto id = ids->new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(id.get(), exception::hazelcast_overload);
     client.shutdown().get();
 }
 

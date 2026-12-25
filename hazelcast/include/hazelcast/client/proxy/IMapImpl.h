@@ -123,26 +123,8 @@ protected:
       Decoder decoder,
       protocol::ClientMessage& request)
     {
-        auto near_cache = get_near_cache();
-        if (!near_cache) {
-            return invoke_and_decode<R>(std::move(decoder), request);
-        }
-        using clearing_decoder =
-          map::impl::nearcache::near_cache_clearing_decoder<Decoder>;
-        auto result = spi::impl::make_decoded_result<R>(
-          clearing_decoder{ near_cache, std::move(decoder) },
-          invocation_anchors_->guard_of_this_thread());
-        try {
-            invoke(
-              request,
-              boost::make_shared<map::impl::nearcache::near_cache_clear_result>(
-                near_cache, result));
-        } catch (...) {
-            near_cache->clear();
-            throw;
-        }
-        near_cache->clear();
-        return spi::impl::future_of(std::move(result));
+        return invoke_and_clear<R>(
+          get_near_cache(), std::move(decoder), request);
     }
 
     IMapImpl(const std::string& instance_name, spi::ClientContext* context);

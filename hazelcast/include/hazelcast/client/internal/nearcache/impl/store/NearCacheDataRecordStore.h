@@ -105,12 +105,6 @@ protected:
                                 }
     */
 
-    const std::shared_ptr<V>* null_value() override
-    {
-        ANCRS::near_cache_stats_->increment_misses();
-        return ANCRS::null_value();
-    }
-
     void put_to_record(std::shared_ptr<record::NearCacheDataRecord>& record,
                        const std::shared_ptr<V>& value) override
     {

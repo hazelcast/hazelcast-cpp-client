@@ -935,6 +935,67 @@ TEST_F(RingbufferTest, readManyAsync_withFilter)
 namespace hazelcast {
 namespace client {
 namespace test {
+namespace {
+std::vector<byte>
+value_of_large_batch(int i)
+{
+    const std::size_t sizes[]{ 1, 8192, 100, 16384, 3, 16385, 700 };
+    std::vector<byte> value(i % 100 == 0 ? 200000 + i : sizes[i % 7]);
+    for (std::size_t p = 0; p < value.size(); ++p) {
+        value[p] = static_cast<byte>(i * 31 + p * 7 + p / 251);
+    }
+    return value;
+}
+
+// Starts so many calls at once that the requests for a member do not fit into
+// one batch, and a batch not into one send. The sizes make a send end within a
+// value now and then: some are around what goes into one TLS record, and some
+// are larger than the send buffer of the socket. Each value has bytes of its
+// own, so one that is lost, sent twice or out of place shows.
+void
+check_large_batch(hazelcast_client& client)
+{
+    auto map = client.get_map("large_batch").get();
+    constexpr int calls = 4000;
+
+    std::vector<boost::future<void>> puts;
+    puts.reserve(calls);
+    for (int i = 0; i < calls; ++i) {
+        puts.push_back(map->set(i, value_of_large_batch(i)));
+    }
+    for (auto& put : puts) {
+        ASSERT_EQ(boost::future_status::ready,
+                  put.wait_for(boost::chrono::seconds(120)));
+        ASSERT_NO_THROW(put.get());
+    }
+
+    for (int i = 0; i < calls; ++i) {
+        auto value = map->get<int, std::vector<byte>>(i).get();
+        ASSERT_TRUE(value) << "value " << i;
+        ASSERT_TRUE(value_of_large_batch(i) == *value) << "value " << i;
+    }
+}
+
+// Writes and reads a value that is many times the buffers of the socket.
+void
+check_large_value(client_config config)
+{
+    config.get_network_config().get_socket_options().set_buffer_size_in_bytes(
+      16 * 1024);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("large_value").get();
+    const std::vector<byte> value(1024 * 1024, 7);
+    auto put = map->set(1, value);
+    ASSERT_EQ(boost::future_status::ready,
+              put.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(put.get());
+    auto read = map->get<int, std::vector<byte>>(1).get();
+    ASSERT_TRUE(read);
+    ASSERT_TRUE(value == *read);
+    client.shutdown().get();
+}
+} // namespace
+
 #ifdef HZ_BUILD_WITH_SSL
 class ssl_test_base : public ClientTest
 {
@@ -1133,6 +1194,27 @@ TEST_F(ssl_test, connect_without_any_certificate_if_no_verify_none)
     start_and_verify_client(std::move(config));
 }
 
+TEST_F(ssl_test, writes_more_at_once_than_one_batch_takes)
+{
+    HazelcastServerFactory f(server1_ssl_xml);
+    HazelcastServer instance(f);
+    auto get_tls_config = []() {
+        boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12_client);
+        ctx.set_verify_mode(boost::asio::ssl::verify_peer);
+        ctx.load_verify_file(server1_public_key);
+        auto config = new_client_config();
+        config.get_network_config().get_ssl_config().set_context(
+          std::move(ctx));
+        return config;
+    };
+
+    auto client = new_client(get_tls_config()).get();
+    check_large_batch(client);
+    client.shutdown().get();
+
+    check_large_value(get_tls_config());
+}
+
 // Accepts TCP connections and never sends a byte, so a TLS handshake with it
 // gets no answer.
 class silent_tcp_server
@@ -1256,7 +1338,9 @@ protected:
       : work_(boost::asio::make_work_guard(io_))
       , resolver_(io_)
       , ssl_context_(boost::asio::ssl::context::tlsv12)
+      , writers_({ &io_ })
       , socket_(io_,
+                writers_,
                 ssl_context_,
                 address("127.0.0.1", server_.port()),
                 options_,
@@ -1299,6 +1383,7 @@ protected:
     boost::asio::ip::tcp::resolver resolver_;
     boost::asio::ssl::context ssl_context_;
     config::socket_options options_;
+    internal::socket::write_threads writers_;
     internal::socket::SSLSocket socket_;
 };
 
@@ -1339,6 +1424,265 @@ TEST_F(ssl_socket_connect_test,
     ASSERT_NO_THROW(failure = run_until_the_connect_failed());
     ASSERT_TRUE(failure);
 }
+
+// A stream of the client against a server of asio, without a member. The server
+// runs in its own thread and works with one operation after the other.
+class tls_stream_test
+  : public ::testing::TestWithParam<boost::asio::ssl::context::method>
+{
+protected:
+    using server_stream =
+      boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
+
+    tls_stream_test()
+      : acceptor_(io_,
+                  boost::asio::ip::tcp::endpoint(
+                    boost::asio::ip::address_v4::loopback(),
+                    0))
+      , server_context_(make_server_context())
+      , client_context_(boost::asio::ssl::context::tls_client)
+      , server_(io_, server_context_)
+      , strand_(io_)
+    {
+        client_context_.set_verify_mode(boost::asio::ssl::verify_peer);
+    }
+
+    static boost::asio::ssl::context make_server_context()
+    {
+        boost::asio::ssl::context context(GetParam());
+        context.use_certificate_file(certificate,
+                                     boost::asio::ssl::context::pem);
+        context.use_private_key_file("hazelcast/test/resources/client1-key.pem",
+                                     boost::asio::ssl::context::pem);
+        return context;
+    }
+
+    static bool is_tls_1_3()
+    {
+        return GetParam() == boost::asio::ssl::context::tlsv13_server;
+    }
+
+    // @return the error of the client and the one of the server
+    std::pair<boost::system::error_code, boost::system::error_code> connect()
+    {
+        client_.reset(new internal::socket::tls_stream(io_, client_context_));
+        client_->lowest_layer().connect(acceptor_.local_endpoint());
+        acceptor_.accept(server_.next_layer());
+        auto of_server = std::async(std::launch::async, [this]() {
+            boost::system::error_code ec;
+            server_.handshake(boost::asio::ssl::stream_base::server, ec);
+            return ec;
+        });
+        boost::system::error_code of_client = boost::asio::error::timed_out;
+        client_->async_handshake(
+          strand_,
+          [&](const boost::system::error_code& ec) { of_client = ec; });
+        io_.run_for(std::chrono::seconds(30));
+        if (of_client) {
+            // the server does not wait for more
+            client_->lowest_layer().close();
+        } else {
+            client_->lowest_layer().non_blocking(true);
+        }
+        return { of_client, of_server.get() };
+    }
+
+    // The socket of the client does not block
+    static void wait_a_little()
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    // Reads once from the socket, and decrypts all of it
+    std::vector<unsigned char> read_some()
+    {
+        boost::system::error_code failure = boost::asio::error::would_block;
+        std::size_t received = 0;
+        while (failure == boost::asio::error::would_block) {
+            wait_a_little();
+            received = client_->lowest_layer().read_some(client_->input_space(),
+                                                         failure);
+        }
+        if (failure) {
+            throw boost::system::system_error(failure);
+        }
+        client_->put_input(received);
+        std::vector<unsigned char> all;
+        // smaller than a record, so that a part of one stays for the next turn
+        std::vector<unsigned char> some(10000);
+        boost::system::error_code ec;
+        while (!ec) {
+            const auto size = client_->decrypt(some.data(), some.size(), ec);
+            all.insert(all.end(), some.begin(), some.begin() + size);
+        }
+        if (ec != boost::asio::error::would_block) {
+            throw boost::system::system_error(ec);
+        }
+        return all;
+    }
+
+    static constexpr const char* certificate =
+      "hazelcast/test/resources/client1-cert.pem";
+
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    boost::asio::ssl::context server_context_;
+    boost::asio::ssl::context client_context_;
+    server_stream server_;
+    boost::asio::io_context::strand strand_;
+    std::unique_ptr<internal::socket::tls_stream> client_;
+};
+
+constexpr const char* tls_stream_test::certificate;
+
+TEST_P(tls_stream_test, reads_and_writes_at_the_same_time)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    std::vector<unsigned char> sent;
+    std::vector<std::size_t> sizes;
+    for (int i = 0; i < 600; ++i) {
+        const std::size_t of_i[]{ 1, 100, 16384, 0, 16385, 40000, 700 };
+        sizes.push_back(of_i[i % 7]);
+        for (std::size_t p = 0; p < sizes.back(); ++p) {
+            sent.push_back(static_cast<unsigned char>(i * 31 + p * 7));
+        }
+    }
+
+    // Sends back what it gets, and asks for new keys now and then
+    auto echo = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> buffer(50000);
+        std::size_t done = 0;
+        for (int turn = 1; done < sent.size(); ++turn) {
+            const auto size = server_.read_some(boost::asio::buffer(buffer));
+            if (is_tls_1_3() && turn % 20 == 0) {
+                SSL_key_update(server_.native_handle(),
+                               SSL_KEY_UPDATE_REQUESTED);
+            }
+            boost::asio::write(server_, boost::asio::buffer(buffer, size));
+            done += size;
+        }
+    });
+    auto writer = std::async(std::launch::async, [&]() {
+        std::vector<boost::asio::const_buffer> rest;
+        const auto* from = sent.data();
+        for (auto size : sizes) {
+            rest.emplace_back(from, size);
+            from += size;
+        }
+        std::size_t next = 0;
+        while (next < rest.size() || !client_->all_sent()) {
+            boost::system::error_code ec;
+            auto written = client_->write_some(
+              rest.data() + next, rest.data() + rest.size(), ec);
+            while (next < rest.size() && written >= rest[next].size()) {
+                written -= rest[next++].size();
+            }
+            if (next < rest.size()) {
+                rest[next] += written;
+            }
+            if (ec == boost::asio::error::would_block) {
+                wait_a_little();
+            } else if (ec) {
+                throw boost::system::system_error(ec);
+            }
+        }
+    });
+
+    std::vector<unsigned char> received;
+    try {
+        while (received.size() < sent.size()) {
+            const auto some = read_some();
+            received.insert(received.end(), some.begin(), some.end());
+        }
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << "the reader failed: " << e.what();
+        // ends the other two
+        boost::system::error_code ignored;
+        client_->lowest_layer().shutdown(
+          boost::asio::ip::tcp::socket::shutdown_both, ignored);
+    }
+    ASSERT_NO_THROW(writer.get());
+    ASSERT_NO_THROW(echo.get());
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, takes_part_in_a_new_handshake)
+{
+    if (is_tls_1_3()) {
+        GTEST_SKIP() << "TLS 1.3 has no second handshake";
+    }
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+    ASSERT_FALSE(client_->has_output());
+
+    const std::vector<unsigned char> byte{ 7 };
+    auto at_server = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> received(1);
+        SSL_renegotiate(server_.native_handle());
+        boost::asio::write(server_, boost::asio::buffer(byte));
+        boost::asio::read(server_, boost::asio::buffer(received));
+        return received;
+    });
+    std::vector<unsigned char> received;
+    while (received.empty()) {
+        received = read_some();
+    }
+    ASSERT_EQ(byte, received);
+    // The reader caused it, and it goes without anything to write
+    ASSERT_TRUE(client_->has_output());
+    boost::system::error_code ec;
+    ASSERT_EQ(0U, client_->write_some(nullptr, nullptr, ec));
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(client_->all_sent());
+
+    // A write has to wait until the handshake is done, and each step of it
+    // needs the reader
+    const boost::asio::const_buffer buffer(byte.data(), byte.size());
+    std::size_t written = client_->write_some(&buffer, &buffer + 1, ec);
+    ASSERT_EQ(0U, written);
+    ASSERT_EQ(boost::asio::error::would_block, ec);
+    while (written == 0) {
+        read_some();
+        ec.clear();
+        written = client_->write_some(&buffer, &buffer + 1, ec);
+        ASSERT_TRUE(!ec || ec == boost::asio::error::would_block)
+          << ec.message();
+    }
+    ASSERT_EQ(byte, at_server.get());
+}
+
+TEST_P(tls_stream_test, tells_the_peer_why_it_refuses_the_certificate)
+{
+    // the client trusts nobody
+    auto connected = connect();
+
+    ASSERT_EQ(boost::asio::error::get_ssl_category(),
+              connected.first.category());
+    if (!is_tls_1_3()) {
+        // with TLS 1.3 the server is done before the client checks
+        ASSERT_EQ(boost::asio::error::get_ssl_category(),
+                  connected.second.category());
+    } else {
+        std::vector<unsigned char> at_server(1);
+        boost::system::error_code ec = connected.second;
+        if (!ec) {
+            server_.read_some(boost::asio::buffer(at_server), ec);
+        }
+        ASSERT_EQ(boost::asio::error::get_ssl_category(), ec.category());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  tls_versions,
+  tls_stream_test,
+  ::testing::Values(boost::asio::ssl::context::tlsv12_server,
+                    boost::asio::ssl::context::tlsv13_server));
 
 class mutual_authentication_test : public ssl_test
 {
@@ -1559,6 +1903,17 @@ TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
 
     ASSERT_TRUE(client.get_lifecycle_service().is_running());
     client.shutdown().get();
+}
+
+TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
+{
+    HazelcastServer instance(default_server_factory());
+
+    auto client = new_client(get_config()).get();
+    check_large_batch(client);
+    client.shutdown().get();
+
+    check_large_value(get_config());
 }
 
 TEST_F(ClientConnectionTest, testTcpSocketTimeoutToOutsideNetwork)

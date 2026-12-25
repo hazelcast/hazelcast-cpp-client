@@ -135,8 +135,7 @@ public:
         }
         on_record_access(*found, now);
         near_cache_stats_->increment_hits();
-        auto& value = (*found)->value();
-        return BOOST_LIKELY(value != nullptr) ? &value : null_value();
+        return &(*found)->value();
     }
 
     void put(const std::shared_ptr<KS>& key,
@@ -271,12 +270,6 @@ protected:
        std::unique_ptr<R>();
                                 }
     */
-
-    /// What find returns for a record without a value
-    virtual const std::shared_ptr<V>* null_value()
-    {
-        return &NearCache<K, V>::NULL_OBJECT;
-    }
 
     virtual std::shared_ptr<R> put_record(
       const std::shared_ptr<KS>& /* key */,
@@ -422,7 +415,11 @@ protected:
     void on_record_access(const std::shared_ptr<R>& record, int64_t now)
     {
         record->set_access_time(now);
-        record->increment_access_hit();
+        // Only this policy reads the count. All threads that read a popular
+        // key would write to its record.
+        if (eviction_policy_ == client::config::LFU) {
+            record->increment_access_hit();
+        }
     }
 
     void on_put(const std::shared_ptr<KS>& /* key */,

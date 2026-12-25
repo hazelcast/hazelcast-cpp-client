@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <thread>
 #include <unordered_set>
 #include <atomic>
 
@@ -1147,15 +1148,36 @@ auto_batcher::fetch()
         std::lock_guard<std::mutex> g(mutex_);
         owner = owner_;
     }
+    // A request that is refused, as at the limit of concurrent calls, fails
+    // twice: its result gets a broken promise, and then the supplier throws the
+    // reason. The callers have to get the reason.
+    struct sending
+    {
+        std::thread::id thread{ std::this_thread::get_id() };
+        bool has_ended{ false };
+        boost::exception_ptr failure;
+    };
+    auto state = std::make_shared<sending>();
+    boost::exception_ptr failure;
     try {
         supplier_(
           batch_size_,
           [this](id_batch batch) { batch_arrived(std::move(batch)); },
-          [this](const boost::exception_ptr& exception) {
+          [this, state](const boost::exception_ptr& exception) {
+              if (state->thread == std::this_thread::get_id() &&
+                  !state->has_ended) {
+                  state->failure = exception;
+                  return;
+              }
               fetch_failed(exception);
           });
+        failure = state->failure;
     } catch (...) {
-        fetch_failed(boost::current_exception());
+        failure = boost::current_exception();
+    }
+    state->has_ended = true;
+    if (failure) {
+        fetch_failed(failure);
     }
 }
 

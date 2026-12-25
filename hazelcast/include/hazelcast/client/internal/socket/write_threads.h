@@ -45,6 +45,8 @@ class HAZELCAST_API write_threads
 {
 public:
     static constexpr std::size_t CONNECTIONS_PER_THREAD = 3;
+    /// The writer encrypts too, which keeps it busy with large values
+    static constexpr std::size_t CONNECTIONS_PER_THREAD_WITH_TLS = 2;
 
     /**
      * A connection has one from its creation until it is closed, and keeps its
@@ -71,14 +73,21 @@ public:
         std::atomic<bool> is_taken_{ true };
     };
 
-    /// @param contexts at least one
-    explicit write_threads(std::vector<boost::asio::io_context*> contexts);
+    /**
+     * @param contexts at least one
+     * @param connections_per_thread how many a thread gets before the next one
+     * gets any
+     */
+    explicit write_threads(
+      std::vector<boost::asio::io_context*> contexts,
+      std::size_t connections_per_thread = CONNECTIONS_PER_THREAD);
 
 private:
     std::size_t take();
     void give_back(std::size_t index);
 
     const std::vector<boost::asio::io_context*> contexts_;
+    const std::size_t connections_per_thread_;
     std::mutex mutex_;
     /// How many each thread has
     std::vector<std::size_t> connections_;

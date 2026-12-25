@@ -759,7 +759,8 @@ public:
             if (has_near_cache) {
                 result = boost::make_shared<
                   map::impl::nearcache::near_cache_fill_result>(
-                  start_near_cache_fill(entry.second.front()),
+                  map::impl::nearcache::near_cache_fill_entries(
+                    get_near_cache(), entry.second),
                   std::move(result));
             }
             proxy::IMapImpl::get_all_data(entry.first, entry.second, result);
@@ -1086,6 +1087,9 @@ public:
      * Notice that map EntryProcessor runs on the nodes. Because of that, same
      * class should be implemented in java side with same classId and factoryId.
      *
+     * All entries of the map leave the Near Cache of this client, also if the
+     * processor only reads.
+     *
      * @tparam ResultType that entry processor will return
      * @tparam EntryProcessor type of entry processor class
      * @param entryProcessor that will be applied
@@ -1106,6 +1110,9 @@ public:
      * EntryProcessor should be serializable.
      * Notice that map EntryProcessor runs on the nodes. Because of that, same
      * class should be implemented in java side with same classId and factoryId.
+     *
+     * All entries of the map leave the Near Cache of this client, also if the
+     * processor only reads.
      *
      * @tparam ResultType that entry processor will return
      * @tparam EntryProcessor type of entry processor class
@@ -1156,20 +1163,21 @@ public:
           collector, [](spi::impl::response_collector&) {}, nullptr);
         std::size_t index = 0;
         near_cache_write all(get_near_cache());
+        std::vector<near_cache_write> writes;
+        writes.reserve(entryMap.size());
         for (auto& partitionEntry : entryMap) {
+            writes.emplace_back(get_near_cache());
             for (auto& entry : partitionEntry.second) {
-                all.add(entry.first);
+                writes.back().add(entry.first);
             }
+            all.add(writes.back());
         }
         // Not before the requests are written: until then another thread can
         // read an old value and put it into the near cache
         all.invalidate_after([&]() {
             connection::write_group requests;
             for (auto& partitionEntry : entryMap) {
-                near_cache_write write(get_near_cache());
-                for (auto& entry : partitionEntry.second) {
-                    write.add(entry.first);
-                }
+                auto& write = writes[index];
                 proxy::IMapImpl::put_all_data(
                   partitionEntry.first,
                   partitionEntry.second,

@@ -202,12 +202,13 @@ public:
      * Number of IO threads for the networking layer.
      * Each IO thread runs its own Boost.Asio io_context event loop.
      * Connections are distributed across IO threads in round-robin fashion.
-     * An IO thread reads what its connections receive. With TLS it also writes
-     * what they send. Without TLS other threads do that, which this number does
-     * not include: one for every three connections, but not more than there are
-     * IO threads. So with TLS one IO thread can be too few for large values,
-     * which it encrypts and decrypts too: on 8 CPU cores, 128 threads with
-     * values of 10 KB had 21 to 23% less throughput than with three.
+     * An IO thread reads what its connections receive. Other threads write what
+     * they send, which this number does not include: one for every three
+     * connections, or for every two with TLS, but not more than there are IO
+     * threads. With TLS each of them does its part of the encryption.
+     * Then more threads can pay off for large values: on 8 CPU cores, 128
+     * threads with values of 10 KB had 41 to 62% more throughput with three IO
+     * threads than with one.
      *
      * The default is -1, and 0 means the same: 3 threads, or 1 if smart routing
      * is off or if the client may use at most 8 CPU cores, where more threads

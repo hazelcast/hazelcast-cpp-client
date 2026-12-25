@@ -22,17 +22,6 @@
 
 #include <boost/asio.hpp>
 #include <boost/format.hpp>
-#ifdef HZ_BUILD_WITH_SSL
-// Avoid <boost/asio/ssl.hpp> because in Boost <= 1.83 it transitively
-// includes rfc2818_verification, whose .ipp dereferences private
-// ASN1_STRING fields that became opaque in OpenSSL 3.x and breaks the
-// MSVC build. We use the modern host_name_verification instead, so pull
-// in only the specific subheaders we actually need.
-#include <boost/asio/ssl/context.hpp>
-#include <boost/asio/ssl/error.hpp>
-#include <boost/asio/ssl/host_name_verification.hpp>
-#include <boost/asio/ssl/stream.hpp>
-#endif
 
 #include "hazelcast/client/socket.h"
 #include "hazelcast/client/connection/Connection.h"
@@ -51,55 +40,32 @@ template<typename T>
 class BaseSocket : public hazelcast::client::socket
 {
 public:
-    template<typename = std::enable_if<
-               std::is_same<T, boost::asio::ip::tcp::socket>::value>>
+    /// @param args what the constructor of T takes besides the io context
+    template<typename... Args>
     BaseSocket(boost::asio::ip::tcp::resolver& io_resolver,
                const address& addr,
                client::config::socket_options& socket_options,
                boost::asio::io_context& io,
                write_threads& writers,
-               std::chrono::milliseconds& connect_timeout_in_millis)
-      : socket_options_(socket_options)
-      , remote_endpoint_(addr)
-      , io_(io)
-      , socket_strand_(io)
-      , write_place_(new write_threads::place(writers))
-      , write_strand_(write_place_->context())
-      , pause_(write_place_->context())
-      , connect_timeout_(connect_timeout_in_millis)
-      , resolver_(io_resolver)
-      , socket_(io)
-    {
-    }
-
-#ifdef HZ_BUILD_WITH_SSL
-
-    template<typename CONTEXT,
-             typename = std::enable_if<std::is_same<
-               T,
-               boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>::value>>
-    BaseSocket(boost::asio::ip::tcp::resolver& io_resolver,
-               const address& addr,
-               client::config::socket_options& socket_options,
-               boost::asio::io_context& io,
                std::chrono::milliseconds& connect_timeout_in_millis,
-               CONTEXT& context)
+               Args&&... args)
       : socket_options_(socket_options)
       , remote_endpoint_(addr)
       , io_(io)
       , socket_strand_(io)
-      , write_strand_(io)
-      , pause_(io)
+      , write_place_(writers)
+      , write_strand_(write_place_.context())
+      , pause_(write_place_.context())
       , connect_timeout_(connect_timeout_in_millis)
       , resolver_(io_resolver)
-      , socket_(io, context)
+      , socket_(io, std::forward<Args>(args)...)
     {
     }
-#endif // HZ_BUILD_WITH_SSL
 
     ~BaseSocket() override
     {
         clear_batch();
+        release_all(taken_);
         delete_queued_entries();
     }
 
@@ -142,7 +108,7 @@ public:
         if (write_through && write_on_this_thread(connection)) {
             return false;
         }
-        boost::asio::post(write_strand(), [this, connection]() {
+        boost::asio::post(write_strand_, [this, connection]() {
             flush_write_queue(connection);
         });
         return false;
@@ -156,9 +122,7 @@ public:
             std::lock_guard<std::mutex> guard(close_mutex_);
             socket_.lowest_layer().close(ignored);
         }
-        if (write_place_) {
-            write_place_->give_back();
-        }
+        write_place_.give_back();
 
         // Drain write queue to prevent memory leaks
         delete_queued_entries();
@@ -234,12 +198,14 @@ protected:
 
     void do_read(const std::shared_ptr<connection::Connection> connection)
     {
-        socket_.async_read_some(
-          boost::asio::buffer(connection->read_handler.byte_buffer.ix(),
-                              connection->read_handler.byte_buffer.remaining()),
+        tcp_socket_of(socket_).async_read_some(
+          read_space(socket_, connection->read_handler.byte_buffer),
           boost::asio::bind_executor(
             socket_strand_,
-            [=](const boost::system::error_code& ec, std::size_t bytes_read) {
+            [=](boost::system::error_code ec, std::size_t bytes_read) {
+                if (!ec) {
+                    ec = handle_read(socket_, *connection, bytes_read);
+                }
                 if (ec) {
                     // prevent any exceptions
                     util::IOUtil::close_resource(
@@ -250,18 +216,24 @@ protected:
                         .c_str());
                     return;
                 }
+                if (has_output(socket_)) {
+                    // An answer of the TLS layer: the peer started a new
+                    // handshake (TLS 1.2). If there is a writer already, it
+                    // goes with what that sends next, at the latest with the
+                    // next heartbeat.
+                    boost::asio::post(write_strand_, [this, connection]() {
+                        if (write_queue_.start_writer()) {
+                            flush_write_queue(connection);
+                        }
+                    });
+                }
 
-                connection->read_handler.byte_buffer.safe_increment_position(
-                  bytes_read);
-
-                connection->read_handler.handle();
-
-                do_read(std::move(connection));
+                do_read(connection);
             }));
     }
 
     // @return true if there is nothing left to do for the writer
-    bool stop_writing() { return write_queue_.stop_writer(); }
+    bool stop_writing() { return !taken_ && write_queue_.stop_writer(); }
 
     // Called by the writer on the thread of the caller. Writes as much as the
     // socket accepts. @return false if the strand has to continue the write.
@@ -273,9 +245,9 @@ protected:
         std::size_t written = 0;
         {
             std::lock_guard<std::mutex> guard(close_mutex_);
-            written = send_now(socket_, batch_buffers_, ec);
+            written = send_now(socket_, unsent(), ec);
         }
-        if (!consume(written)) {
+        if (!consume(written) || !all_sent(socket_)) {
             return false;
         }
         clear_batch();
@@ -283,47 +255,119 @@ protected:
         return stop_writing();
     }
 
-    // Drops the written bytes from the batch. @return true if all are written
+    // A buffer sequence of asio, which copies it for each write
+    struct buffer_range
+    {
+        const boost::asio::const_buffer* first;
+        const boost::asio::const_buffer* last;
+
+        const boost::asio::const_buffer* begin() const { return first; }
+        const boost::asio::const_buffer* end() const { return last; }
+    };
+
+    // The part of the batch that is not written yet
+    buffer_range unsent() const
+    {
+        const auto* buffers = batch_buffers_.data();
+        return { buffers + sent_buffers_, buffers + batch_buffers_.size() };
+    }
+
+    // Takes note of the written bytes. @return true if the batch is written
     bool consume(std::size_t written)
     {
-        std::size_t done = 0;
-        while (done < batch_buffers_.size() &&
-               written >= batch_buffers_[done].size()) {
-            written -= batch_buffers_[done++].size();
+        while (sent_buffers_ < batch_buffers_.size() &&
+               written >= batch_buffers_[sent_buffers_].size()) {
+            written -= batch_buffers_[sent_buffers_++].size();
         }
-        batch_buffers_.erase(batch_buffers_.begin(),
-                             batch_buffers_.begin() + done);
-        if (!batch_buffers_.empty()) {
-            batch_buffers_.front() += written;
-            return false;
+        if (sent_buffers_ == batch_buffers_.size()) {
+            return true;
         }
-        return true;
+        batch_buffers_[sent_buffers_] += written;
+        return false;
     }
 
-    // A plain socket is written on a strand of its own, on another thread than
-    // the one that reads it. A TLS stream needs all its operations on one
-    // strand.
-    boost::asio::io_context::strand& write_strand()
+    using tcp_socket = boost::asio::ip::tcp::socket;
+
+    static tcp_socket& tcp_socket_of(tcp_socket& s) { return s; }
+
+    template<typename S>
+    static tcp_socket& tcp_socket_of(S& s)
     {
-        return std::is_same<T, boost::asio::ip::tcp::socket>::value
-                 ? write_strand_
-                 : socket_strand_;
+        return s.lowest_layer();
     }
 
-    static std::size_t send_now(
-      boost::asio::ip::tcp::socket& s,
-      const std::vector<boost::asio::const_buffer>& buffers,
-      boost::system::error_code& ec)
+    static boost::asio::mutable_buffer read_space(tcp_socket&,
+                                                  util::ByteBuffer& to)
+    {
+        return boost::asio::buffer(to.ix(), to.remaining());
+    }
+
+    template<typename S>
+    static boost::asio::mutable_buffer read_space(S& s, util::ByteBuffer&)
+    {
+        return s.input_space();
+    }
+
+    // Handles the bytes that were read into the read space
+    boost::system::error_code handle_read(tcp_socket&,
+                                          connection::Connection& connection,
+                                          std::size_t size)
+    {
+        connection.read_handler.byte_buffer.safe_increment_position(size);
+        connection.read_handler.handle();
+        return {};
+    }
+
+    template<typename S>
+    boost::system::error_code handle_read(S& s,
+                                          connection::Connection& connection,
+                                          std::size_t size)
+    {
+        auto& to = connection.read_handler.byte_buffer;
+        boost::system::error_code ec;
+        s.put_input(size);
+        do {
+            const auto decrypted = s.decrypt(to.ix(), to.remaining(), ec);
+            if (decrypted > 0) {
+                to.safe_increment_position(decrypted);
+                connection.read_handler.handle();
+            }
+        } while (!ec);
+        if (ec != boost::asio::error::would_block) {
+            return ec;
+        }
+        return {};
+    }
+
+    static std::size_t send_now(tcp_socket& s,
+                                const buffer_range& buffers,
+                                boost::system::error_code& ec)
     {
         return s.write_some(buffers, ec);
     }
 
     template<typename S>
-    static std::size_t send_now(S&,
-                                const std::vector<boost::asio::const_buffer>&,
-                                boost::system::error_code&)
+    static std::size_t send_now(S& s,
+                                const buffer_range& buffers,
+                                boost::system::error_code& ec)
     {
-        return 0;
+        return s.write_some(buffers.begin(), buffers.end(), ec);
+    }
+
+    static bool all_sent(const tcp_socket&) { return true; }
+
+    template<typename S>
+    static bool all_sent(const S& s)
+    {
+        return s.all_sent();
+    }
+
+    static bool has_output(tcp_socket&) { return false; }
+
+    template<typename S>
+    static bool has_output(S& s)
+    {
+        return s.has_output();
     }
 
     void clear_batch()
@@ -333,71 +377,44 @@ protected:
         }
         drain_batch_.clear();
         batch_buffers_.clear();
+        sent_buffers_ = 0;
     }
 
     // Called by the writer: drain lock-free queue, batch into scatter-gather
-    // buffers
+    // buffers. What does not fit into the batch waits for the next one: then
+    // its requests are released as they are written, and the other connections
+    // of the thread get their turn.
     void fill_batch()
     {
-        for (auto* e = write_queue_.take_all(); e; e = e->next) {
-            drain_batch_.push_back(e);
+        if (!taken_) {
+            taken_ = write_queue_.take_all();
         }
 
         // Correlation IDs already set and registered in global map by
         // caller thread (in invoke() + send()), matching Java client pattern.
         // Build scatter-gather buffers for batch write.
-        batch_buffers_.clear();
-        for (auto* entry : drain_batch_) {
-            auto& datas = entry->message->get_buffer();
-            for (const auto& data : datas) {
+        while (taken_ && batch_buffers_.size() < MAX_BATCH_BUFFERS) {
+            auto* entry = taken_;
+            taken_ = entry->next;
+            drain_batch_.push_back(entry);
+            for (const auto& data : entry->message->get_buffer()) {
                 batch_buffers_.emplace_back(data.data(), data.size());
             }
         }
     }
 
-    // Called by the writer on the strand
+    // Called by the writer on the write strand
     void flush_write_queue(
       const std::shared_ptr<connection::Connection>& connection)
     {
-        while (batch_buffers_.empty()) {
+        while (batch_buffers_.empty() && !has_output(socket_)) {
             fill_batch();
             if (batch_buffers_.empty() && stop_writing()) {
                 return;
             }
         }
 
-        write_batch(connection);
-    }
-
-    // Called by the writer on the write strand
-    void write_batch(const std::shared_ptr<connection::Connection>& connection)
-    {
-        if (std::is_same<T, boost::asio::ip::tcp::socket>::value) {
-            write_now(connection);
-            return;
-        }
-        socket_.async_write_some(
-          batch_buffers_,
-          boost::asio::bind_executor(
-            write_strand(),
-            [this, connection](const boost::system::error_code& ec,
-                               std::size_t bytes_written) {
-                if (ec) {
-                    fail_write(connection, ec);
-                    return;
-                }
-
-                if (!consume(bytes_written)) {
-                    write_batch(connection);
-                    return;
-                }
-                clear_batch();
-                connection->last_write_time(std::chrono::steady_clock::now());
-
-                if (!stop_writing()) {
-                    flush_write_queue(connection);
-                }
-            }));
+        write_now(connection);
     }
 
     struct connect_attempt
@@ -528,34 +545,29 @@ protected:
       const std::shared_ptr<connection::Connection>& connection,
       const std::shared_ptr<connect_attempt>& attempt)
     {
-        static constexpr const char* PROTOCOL_TYPE_BYTES = "CP2";
+        const boost::asio::const_buffer protocol_type("CP2", 3);
+        boost::system::error_code ec;
         try {
             set_socket_options(socket_options_);
+            // The writer must never wait in a write
+            socket_.lowest_layer().non_blocking(true);
+            // The first bytes on the connection, so the socket takes them all
+            const auto written = send_now(
+              socket_, buffer_range{ &protocol_type, &protocol_type + 1 }, ec);
+            if (!ec &&
+                (written != protocol_type.size() || !all_sent(socket_))) {
+                ec = boost::asio::error::would_block;
+            }
         } catch (...) {
             finish_connect(attempt, std::current_exception());
             return;
         }
-        boost::asio::async_write(
-          socket_,
-          boost::asio::buffer(PROTOCOL_TYPE_BYTES, 3),
-          boost::asio::bind_executor(
-            socket_strand_,
-            unless_finished(
-              attempt, [=](const boost::system::error_code& ec, std::size_t) {
-                  if (ec) {
-                      fail_connect(attempt, ec, "write");
-                      return;
-                  }
-                  try {
-                      // The writer of a plain socket must never wait in a write
-                      socket_.lowest_layer().non_blocking(true);
-                  } catch (...) {
-                      finish_connect(attempt, std::current_exception());
-                      return;
-                  }
-                  do_read(connection);
-                  finish_connect(attempt);
-              })));
+        if (ec) {
+            fail_connect(attempt, ec, "write");
+            return;
+        }
+        do_read(connection);
+        finish_connect(attempt);
     }
 
     // Always called from within the socket_strand_
@@ -582,8 +594,8 @@ protected:
         attempt->outcome.set_value();
     }
 
-    // Writes a plain socket on the write strand without waiting: the socket is
-    // non-blocking, and the strand waits for it only when it is full.
+    // Writes on the write strand without waiting: the socket is non-blocking,
+    // and the strand waits for it only when it is full.
     void write_now(const std::shared_ptr<connection::Connection>& connection)
     {
         boost::system::error_code ec;
@@ -594,8 +606,8 @@ protected:
             // One call sends 64 buffers at most, so go on until the socket is
             // full: waiting for it needs a turn of the thread that reads
             do {
-                written = send_now(socket_, batch_buffers_, ec);
-                done = consume(written);
+                written = send_now(socket_, unsent(), ec);
+                done = consume(written) && all_sent(socket_);
             } while (!done && !ec);
             if (done || ec == boost::asio::error::would_block) {
                 if (!done) {
@@ -603,7 +615,7 @@ protected:
                     socket_.lowest_layer().async_wait(
                       boost::asio::socket_base::wait_write,
                       boost::asio::bind_executor(
-                        write_strand(),
+                        write_strand_,
                         [this, connection](const boost::system::error_code& e) {
                             if (e) {
                                 fail_write(connection, e);
@@ -626,8 +638,8 @@ protected:
             auto go_on = [this, connection]() {
                 flush_write_queue(connection);
             };
-            if (!pause_.start(write_strand(), go_on)) {
-                boost::asio::post(write_strand(), go_on);
+            if (taken_ || !pause_.start(write_strand_, go_on)) {
+                boost::asio::post(write_strand_, go_on);
             }
         }
     }
@@ -636,6 +648,7 @@ protected:
                     const boost::system::error_code& ec)
     {
         clear_batch();
+        release_all(taken_);
         connection->close(
           (boost::format("Error %1% during batch write on connection %2%") %
            ec % *connection)
@@ -648,10 +661,16 @@ protected:
     // The invocations of the entries are notified by the connection
     void delete_queued_entries()
     {
-        for (auto* e = write_queue_.take_all(); e;) {
-            auto* next = e->next;
-            OutboundEntry::release(e);
-            e = next;
+        auto* entries = write_queue_.take_all();
+        release_all(entries);
+    }
+
+    static void release_all(OutboundEntry*& first)
+    {
+        while (first) {
+            auto* entry = first;
+            first = entry->next;
+            OutboundEntry::release(entry);
         }
     }
 
@@ -670,8 +689,7 @@ protected:
     address remote_endpoint_;
     boost::asio::io_context& io_;
     boost::asio::io_context::strand socket_strand_;
-    // Null for a TLS stream
-    std::unique_ptr<write_threads::place> write_place_;
+    write_threads::place write_place_;
     boost::asio::io_context::strand write_strand_;
     write_pause pause_;
     std::chrono::milliseconds connect_timeout_;
@@ -681,10 +699,19 @@ protected:
     // User threads push, the writer drains
     outbound_queue write_queue_;
 
-    // State of the writer for batch writing
+    // A batch ends when it has so many. A busy connection has some tens at
+    // once.
+    static constexpr std::size_t MAX_BATCH_BUFFERS = 1024;
+
     std::mutex close_mutex_;
+
+    // State of the writer for batch writing
+    // Taken from the queue and not in the batch yet, linked through next
+    OutboundEntry* taken_{ nullptr };
     std::vector<OutboundEntry*> drain_batch_;
     std::vector<boost::asio::const_buffer> batch_buffers_;
+    // How many of the buffers are written
+    std::size_t sent_buffers_{ 0 };
 };
 } // namespace socket
 } // namespace internal

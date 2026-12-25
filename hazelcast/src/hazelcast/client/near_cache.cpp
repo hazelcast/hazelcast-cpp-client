@@ -142,7 +142,7 @@ KeyStateMarkerImpl::try_remove(const serialization::pimpl::data& key)
 void
 KeyStateMarkerImpl::force_unmark(const serialization::pimpl::data& key)
 {
-    int slot = get_slot(key);
+    int slot = slot_of(key);
     marks_[slot] = UNMARKED;
 }
 
@@ -153,6 +153,10 @@ KeyStateMarkerImpl::init()
     // free another read could take it, and hide from the first one that its
     // value is old.
     for (int i = 0; i < mark_count_; ++i) {
+        // Nearly all are, and to read one costs far less than to change it
+        if (marks_[i] == UNMARKED) {
+            continue;
+        }
         int expected = MARKED;
         if (!marks_[i].compare_exchange_strong(expected, REMOVED)) {
             expected = FILLING;
@@ -168,9 +172,9 @@ KeyStateMarkerImpl::try_fill(const serialization::pimpl::data& key)
 }
 
 bool
-KeyStateMarkerImpl::is_removed(int partition_hash) const
+KeyStateMarkerImpl::is_removed(int hash) const
 {
-    return marks_[util::HashUtil::hash_to_index(partition_hash, mark_count_)] ==
+    return marks_[util::HashUtil::hash_to_index(hash, mark_count_)] ==
            REMOVED_WHILE_FILLING;
 }
 
@@ -179,15 +183,15 @@ KeyStateMarkerImpl::cas_state(const serialization::pimpl::data& key,
                               state expect,
                               state update)
 {
-    int slot = get_slot(key);
+    int slot = slot_of(key);
     int expected = expect;
     return marks_[slot].compare_exchange_strong(expected, update);
 }
 
 int
-KeyStateMarkerImpl::get_slot(const serialization::pimpl::data& key)
+KeyStateMarkerImpl::slot_of(const serialization::pimpl::data& key) const
 {
-    return util::HashUtil::hash_to_index(key.get_partition_hash(), mark_count_);
+    return util::HashUtil::hash_to_index(key.hash(), mark_count_);
 }
 
 } // namespace impl
@@ -244,9 +248,15 @@ TrueMarkerImpl::try_fill(const serialization::pimpl::data& /* key */)
 }
 
 bool
-TrueMarkerImpl::is_removed(int /* partition_hash */) const
+TrueMarkerImpl::is_removed(int /* hash */) const
 {
     return false;
+}
+
+int
+TrueMarkerImpl::slot_of(const serialization::pimpl::data& /* key */) const
+{
+    return 0;
 }
 
 const std::unique_ptr<KeyStateMarker> KeyStateMarker::TRUE_MARKER =

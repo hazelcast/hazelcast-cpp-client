@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -68,6 +69,14 @@ public:
         }
     }
 
+    /// The keys of another write to the same near cache, which are not copied
+    void add(const near_cache_write& other)
+    {
+        keys_.insert(keys_.end(), other.keys_.begin(), other.keys_.end());
+    }
+
+    std::size_t size() const { return keys_.size(); }
+
     /// Does not block, and runs no code of the user
     void invalidate() const
     {
@@ -120,6 +129,9 @@ public:
 
     bool is_needed_without_future() const override { return true; }
 
+    /// The other responses would wait until all keys are removed
+    bool is_costly_to_set() const override { return write_.size() > FEW_KEYS; }
+
     bool set_value(const std::shared_ptr<protocol::ClientMessage>& response,
                    bool may_block) override
     {
@@ -164,6 +176,8 @@ private:
             write_.invalidate();
         }
     }
+
+    static constexpr std::size_t FEW_KEYS = 16;
 
     const near_cache_write write_;
     const boost::shared_ptr<spi::impl::invocation_result> next_;

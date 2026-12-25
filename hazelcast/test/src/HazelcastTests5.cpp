@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include <boost/thread/barrier.hpp>
 #include <boost/asio.hpp>
 #include <boost/smart_ptr/make_shared.hpp>
 
@@ -35,6 +37,7 @@
 #endif
 
 #include <hazelcast/client/client_config.h>
+#include <hazelcast/client/connection/write_group.h>
 #include <hazelcast/client/client_properties.h>
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
 #include <hazelcast/client/entry_event.h>
@@ -3691,6 +3694,45 @@ TEST_P(ClientMapTest, testReadDuringEntryProcessorKeepsNoOldValue)
     other_client.shutdown().get();
 }
 
+TEST_P(ClientMapTest, testReadDuringExecuteOnEntriesKeepsNoOldValue)
+{
+    auto config = GetParam().factory();
+    auto name = random_map_name();
+    config::near_cache_config near_cache(name);
+    near_cache.set_invalidate_on_change(false);
+    config.add_near_cache_config(near_cache);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(name).get();
+    auto stats = map->get_local_map_stats().get_near_cache_stats();
+
+    for (bool drop_future : { false, true }) {
+        map->put(4, employee("mehmet", 21)).get();
+
+        // The request is kept until another thread has read
+        connection::write_group requests;
+        auto done = map->execute_on_entries<int, int>(EntryMultiplier(4));
+        auto has_value =
+          std::async(std::launch::async, [&]() {
+              return map->get<int, employee>(4).get().has_value();
+          }).get();
+        EXPECT_TRUE(has_value);
+        EXPECT_EQ(1, stats->get_owned_entry_count());
+        if (drop_future) {
+            done = decltype(done)();
+        }
+        requests.write();
+
+        if (drop_future) {
+            ASSERT_EQ_EVENTUALLY(0, stats->get_owned_entry_count());
+        } else {
+            done.get();
+            ASSERT_EQ(0, stats->get_owned_entry_count());
+        }
+    }
+    map->destroy().get();
+    client.shutdown().get();
+}
+
 TEST_P(ClientMapTest, testExecuteOnNonExistentKey)
 {
     EntryMultiplier processor(4);
@@ -5874,6 +5916,39 @@ TEST_P(near_cache_store_test, finds_what_get_finds)
     ASSERT_EQ(2, stats->get_misses());
 }
 
+TEST_F(offline_serialization, near_cache_counts_the_hits_of_a_record_for_lfu)
+{
+    using data = serialization::pimpl::data;
+    auto shared = [&](int value) {
+        return std::make_shared<data>(service_.to_data(value));
+    };
+    for (auto policy : { config::LRU, config::LFU }) {
+        config::near_cache_config near_cache("near-cache", config::BINARY);
+        near_cache.set_eviction_config(
+          config::eviction_config().set_size(2).set_eviction_policy(policy));
+        internal::nearcache::impl::store::
+          NearCacheDataRecordStore<data, data, data>
+            store("near-cache", near_cache, service_);
+        store.initialize();
+        store.put(shared(1), shared(10));
+        store.put(shared(2), shared(20));
+        for (int key : { 1, 1, 1, 2 }) {
+            store.get(shared(key));
+        }
+
+        auto hits = store.get_record(shared(1))->get_access_hit();
+        ASSERT_EQ(policy == config::LFU ? 3 : 0, hits);
+        // An application sees the same with each policy
+        ASSERT_EQ(4, store.get_near_cache_stats()->get_hits());
+
+        if (policy == config::LFU) {
+            store.do_eviction();
+            ASSERT_TRUE(store.get(shared(1)));
+            ASSERT_FALSE(store.get(shared(2)));
+        }
+    }
+}
+
 TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
 {
     const int keys = 400;
@@ -5918,6 +5993,8 @@ TEST_P(near_cache_store_test, is_read_while_entries_come_and_go)
     auto stats = store_->get_near_cache_stats();
     ASSERT_EQ(store_->size(), stats->get_owned_entry_count());
     ASSERT_LT(0, stats->get_evictions());
+    // Each writer can add one entry beside the other one
+    ASSERT_GE(200 + 2, store_->size());
     store_->clear();
     ASSERT_EQ(0, store_->size());
 }
@@ -6000,15 +6077,9 @@ TEST(sharded_map_test, iterates_over_every_shard)
     for (const auto& entry : map.entry_set()) {
         of_the_set.insert(entry.first);
     }
-    std::set<int> by_index;
-    for (int i = 0; i < count; ++i) {
-        by_index.insert(map.get_entry(i)->first);
-    }
 
     ASSERT_EQ(count, static_cast<int>(map.size()));
     ASSERT_EQ(count, static_cast<int>(of_the_set.size()));
-    ASSERT_EQ(of_the_set, by_index);
-    ASSERT_EQ(nullptr, map.get_entry(count));
 
     map.clear();
     ASSERT_EQ(0U, map.size());
@@ -6183,16 +6254,18 @@ TEST_F(eviction_evaluator_test, evicts_after_the_samples_have_ended)
             // The samples keep what is removed from being freed
             EXPECT_FALSE(samples_exist_);
             evicted_ = chosen->front();
-            return 1;
+            // Another thread was faster at first
+            return --gone_ < 0 ? 1 : 0;
         }
 
         const candidates& from_;
         bool samples_exist_;
         std::shared_ptr<base> evicted_;
+        int gone_;
     };
     add(1000);
     auto oldest = add(500);
-    store from{ candidates_, false, nullptr };
+    store from{ candidates_, false, nullptr, 1 };
     auto evaluator = internal::eviction::EvictionPolicyEvaluatorProvider::
       get_eviction_policy_evaluator<data, data, data, record>(
         config::eviction_config());
@@ -6438,12 +6511,16 @@ TEST_F(sampleable_map_test, is_sampled_while_entries_come_and_go)
 
 TEST(striped_counter_test, sums_what_every_thread_added)
 {
+    const int threads = 40;
+    const int increments = 20000;
     util::striped_counter counter;
     counter.set(5);
+    boost::barrier start(threads);
     std::vector<std::thread> workers;
-    for (int t = 0; t < 40; ++t) {
-        workers.emplace_back([&counter]() {
-            for (int i = 0; i < 1000; ++i) {
+    for (int t = 0; t < threads; ++t) {
+        workers.emplace_back([&]() {
+            start.wait();
+            for (int i = 0; i < increments; ++i) {
                 counter.increment();
             }
         });
@@ -6452,7 +6529,7 @@ TEST(striped_counter_test, sums_what_every_thread_added)
         worker.join();
     }
 
-    ASSERT_EQ(40005, counter.sum());
+    ASSERT_EQ(threads * increments + 5, counter.sum());
 
     counter.set(0);
     ASSERT_EQ(0, counter.sum());
@@ -7926,8 +8003,12 @@ protected:
         void put(const std::shared_ptr<data>& key,
                  const std::shared_ptr<data>& value) override
         {
+            ++puts_;
             if (fail_) {
                 throw std::logic_error("refused");
+            }
+            if (before_put_) {
+                before_put_();
             }
             entries_[key->to_byte_array()] = value;
         }
@@ -7950,6 +8031,8 @@ protected:
         void destroy() override { entries_.clear(); }
 
         bool fail_{ false };
+        int puts_{ 0 };
+        std::function<void()> before_put_;
         std::map<std::vector<byte>, std::shared_ptr<data>> entries_;
         std::string name_;
     };
@@ -7995,6 +8078,8 @@ TEST_F(near_cache_fill_test, drops_a_value_which_was_invalidated_on_its_way)
     near_cache_->invalidate(std::make_shared<data>(key_));
 
     arrive(read, 2);
+    // Not even for a moment
+    ASSERT_EQ(0, plain_->puts_);
     ASSERT_EQ(nullptr, cached());
 
     // The mark is free again
@@ -8014,10 +8099,30 @@ TEST_F(near_cache_fill_test, drops_a_value_which_was_cleared_on_its_way)
     ASSERT_EQ(nullptr, cached());
     arrive(second, 3);
     ASSERT_EQ(nullptr, cached());
+    ASSERT_EQ(0, plain_->puts_);
 
     fill next(near_cache_, key_, true);
     arrive(next, 4);
     ASSERT_EQ(make_data(4), *cached());
+}
+
+TEST_F(near_cache_fill_test, takes_out_a_value_invalidated_while_it_is_put)
+{
+    const std::function<void()> invalidations[] = {
+        [&]() { near_cache_->invalidate(std::make_shared<data>(key_)); },
+        [&]() { near_cache_->clear(); }
+    };
+    for (auto& invalidate : invalidations) {
+        fill read(near_cache_, key_, true);
+        plain_->before_put_ = invalidate;
+        arrive(read, 2);
+        plain_->before_put_ = nullptr;
+        ASSERT_EQ(nullptr, cached());
+
+        fill next(near_cache_, key_, true);
+        arrive(next, 3);
+        ASSERT_EQ(make_data(3), *cached());
+    }
 }
 
 TEST_F(near_cache_fill_test, does_not_keep_the_value_of_a_second_read)
@@ -8246,6 +8351,25 @@ TEST_F(near_cache_clear_test, clears_when_no_outcome_comes)
     ASSERT_THROW(future_.get(), boost::broken_promise);
 }
 
+TEST_F(near_cache_write_test, many_keys_are_costly_to_remove)
+{
+    write keys(near_cache_, key_);
+    ASSERT_FALSE(keys.before(next_)->is_costly_to_set());
+
+    // As a put_all: the write of all partitions takes the keys of the others
+    write others(near_cache_);
+    for (int i = 2; i < 20; ++i) {
+        others.add(make_data(static_cast<byte>(i)));
+        cache(static_cast<byte>(i));
+    }
+    cache(1);
+    keys.add(others);
+    ASSERT_TRUE(keys.before(next_)->is_costly_to_set());
+
+    keys.invalidate();
+    ASSERT_TRUE(plain_->entries_.empty());
+}
+
 TEST_F(near_cache_write_test, does_nothing_without_a_near_cache)
 {
     write keys(nullptr, key_);
@@ -8445,6 +8569,8 @@ class near_cache_fill_result_test : public near_cache_fill_test
 protected:
     using entries_t = std::vector<std::pair<data, data>>;
 
+    using fill_entries = map::impl::nearcache::near_cache_fill_entries;
+
     /// @return the future of the number of entries in the response
     boost::future<int> read()
     {
@@ -8465,7 +8591,7 @@ protected:
           nullptr);
         result_ =
           boost::make_shared<map::impl::nearcache::near_cache_fill_result>(
-            fill(near_cache_, key_, true),
+            fill_entries(near_cache_, { make_data(1), make_data(2) }),
             spi::impl::response_collector::part_result(collector, 0));
         return future;
     }
@@ -8511,8 +8637,84 @@ TEST_F(near_cache_fill_result_test, drops_all_entries_after_an_invalidation)
 
     ASSERT_TRUE(result_->set_value(response(two_entries_), false));
 
+    ASSERT_EQ(0, plain_->puts_);
     ASSERT_TRUE(plain_->entries_.empty());
     ASSERT_EQ(2, future.get());
+}
+
+TEST_F(near_cache_fill_result_test, takes_out_all_entries_after_a_clear)
+{
+    auto future = read();
+    // Before the first of them is put, and again before the second
+    plain_->before_put_ = [&]() { near_cache_->clear(); };
+
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+
+    ASSERT_EQ(2, plain_->puts_);
+    ASSERT_TRUE(plain_->entries_.empty());
+    ASSERT_EQ(2, future.get());
+}
+
+TEST_F(near_cache_fill_result_test, only_keys_of_a_partition_share_a_mark)
+{
+    for (int partitions : { 1, 271, 5003, 16384, 20011 }) {
+        int marks = fill::near_cache_type::marks_for(partitions);
+        ASSERT_LE(16 * 1024, marks);
+        ASSERT_EQ(0, marks % partitions);
+        // At most twice what is needed
+        ASSERT_GE(std::max(2 * 16 * 1024, partitions), marks);
+    }
+}
+
+TEST_F(near_cache_fill_result_test, drops_only_what_was_invalidated)
+{
+    near_cache_ = std::make_shared<fill::near_cache_type>(plain_, 16 * 1024);
+    auto* marker = near_cache_->get_key_state_marker();
+    ASSERT_NE(marker->slot_of(make_data(1)), marker->slot_of(make_data(2)));
+
+    // On the way of the entries, and while the first one is put
+    for (bool is_late : { false, true }) {
+        plain_->entries_.clear();
+        auto future = read();
+        auto invalidate = [&]() {
+            near_cache_->invalidate(std::make_shared<data>(make_data(1)));
+        };
+        if (is_late) {
+            plain_->before_put_ = [&]() {
+                if (plain_->entries_.empty()) {
+                    invalidate();
+                }
+            };
+        } else {
+            invalidate();
+        }
+        ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+        plain_->before_put_ = nullptr;
+
+        ASSERT_EQ(1U, plain_->entries_.size());
+        ASSERT_EQ(nullptr, cached());
+        ASSERT_EQ(2, future.get());
+        // Both marks are free
+        ASSERT_TRUE(marker->try_mark(make_data(1)));
+        ASSERT_TRUE(marker->try_mark(make_data(2)));
+        marker->force_unmark(make_data(1));
+        marker->force_unmark(make_data(2));
+    }
+}
+
+TEST_F(near_cache_fill_result_test, leaves_a_key_to_the_read_with_its_mark)
+{
+    near_cache_ = std::make_shared<fill::near_cache_type>(plain_, 16 * 1024);
+    fill other(near_cache_, key_, true);
+
+    auto future = read();
+    ASSERT_TRUE(result_->set_value(response(two_entries_), false));
+    ASSERT_EQ(1U, plain_->entries_.size());
+    ASSERT_EQ(nullptr, cached());
+    ASSERT_EQ(2, future.get());
+
+    arrive(other, 3);
+    ASSERT_EQ(make_data(3), *cached());
 }
 
 TEST_F(near_cache_fill_result_test, fills_once_when_the_call_is_repeated)
@@ -8522,8 +8724,10 @@ TEST_F(near_cache_fill_result_test, fills_once_when_the_call_is_repeated)
 
     ASSERT_FALSE(result_->set_value(response(two_entries_), false));
     ASSERT_EQ(2U, plain_->entries_.size());
-    // What happens until then must not be undone
+    // What happens until then must not be undone, also if another read has the
+    // mark
     plain_->clear();
+    fill other(near_cache_, key_, true);
     ASSERT_TRUE(result_->set_value(response(two_entries_), true));
 
     ASSERT_TRUE(plain_->entries_.empty());
@@ -8728,6 +8932,18 @@ TEST_F(write_threads_test, gives_each_thread_three_connections_first)
               open_many(9));
     // Then all get the same
     ASSERT_EQ((std::vector<std::size_t>{ 0, 1, 2, 0, 1, 2 }), open_many(6));
+}
+
+TEST_F(write_threads_test, gives_each_thread_as_many_first_as_it_is_told)
+{
+    internal::socket::write_threads two_each(pointers(contexts_), 2);
+    std::vector<std::unique_ptr<place>> places;
+    std::vector<std::size_t> threads;
+    for (int i = 0; i < 8; ++i) {
+        places.emplace_back(new place(two_each));
+        threads.push_back(thread_of(*places.back()));
+    }
+    ASSERT_EQ((std::vector<std::size_t>{ 0, 0, 1, 1, 2, 2, 0, 1 }), threads);
 }
 
 TEST_F(write_threads_test, keeps_few_connections_on_one_thread_when_they_reopen)
