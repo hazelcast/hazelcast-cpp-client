@@ -2732,9 +2732,11 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
             threads.emplace_back([&]() {
                 start.count_down_and_wait();
                 for (int j = 0; j < IDS_IN_THREAD; ++j) {
-                    // the work ran on this thread, so the ID is ready already
+                    // No thread of the pool is needed. The ID is ready when
+                    // the thread that fetches the batch has installed it.
                     auto id = batcher.new_id();
-                    if (!id.is_ready()) {
+                    if (id.wait_for(boost::chrono::seconds(60)) !=
+                        boost::future_status::ready) {
                         ++incomplete;
                         continue;
                     }
