@@ -203,8 +203,21 @@ public:
          */
         std::chrono::milliseconds timeout() const;
 
+        /**
+         * Waits for the next page if the current page is empty.
+         *
+         * @throws exception::no_such_element if the operation is timedout.
+         * @throws hazelcast_sql_exception if the page cannot be fetched.
+         */
         friend HAZELCAST_API bool operator==(const row_iterator_sync&,
                                              const row_iterator_sync&);
+
+        /**
+         * Waits for the next page if the current page is empty.
+         *
+         * @throws exception::no_such_element if the operation is timedout.
+         * @throws hazelcast_sql_exception if the page cannot be fetched.
+         */
         friend HAZELCAST_API bool operator!=(const row_iterator_sync&,
                                              const row_iterator_sync&);
 
@@ -244,6 +257,8 @@ public:
         friend class sql_result;
         row_iterator_sync(page_iterator_sync&&);
         row_iterator_sync() = default;
+
+        void skip_empty_pages() const;
 
         mutable page_iterator_sync iterator_;
         std::size_t row_idx_;

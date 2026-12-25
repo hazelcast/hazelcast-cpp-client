@@ -3134,6 +3134,7 @@ Exceptions which can be thrown by SQL API are stated at below:
 - `sql_result::page_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
 - `sql_result::row_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::row_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
+- Comparing two `sql_result::row_iterator_sync` can throw `no_such_element` exception if the current page is empty and the fetch operation is timed out.
 
 In addition, any method which returns `boost::future<T>` can throw an exception.
 Unless otherwise is stated, `sql::hazelcast_sql_exception` is thrown.
