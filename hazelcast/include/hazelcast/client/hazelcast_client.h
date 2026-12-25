@@ -79,6 +79,22 @@ public:
     friend boost::future<hazelcast_client> hazelcast::new_client(
       hazelcast::client::client_config config);
 
+    /**
+     * Destroys this copy. The last copy shuts the client down.
+     *
+     * An object taken from the client, such as a map, may be kept longer than
+     * the client. Its calls then fail with
+     * exception::hazelcast_client_not_active, as after shutdown(). A few end
+     * otherwise: an SQL statement fails with sql::hazelcast_sql_exception, some
+     * calls of the CP subsystem and of a transaction throw another exception,
+     * and a call that needs no member succeeds. Until it is destroyed, such an
+     * object keeps memory of the client: about 70 KB and the client
+     * configuration.
+     *
+     * A lifecycle or membership listener must not capture an object of the
+     * client that it is added to. The client keeps the listener and the object
+     * keeps the client, so the memory of the client is never freed.
+     */
     virtual ~hazelcast_client();
 
     /**

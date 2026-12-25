@@ -1065,6 +1065,10 @@ client.shutdown().get();
 
 If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
 
+A distributed object that you took from the client, such as the `map` above, may be kept longer than the client. After the client is shut down, a call on it fails with `exception::hazelcast_client_not_active`, through the returned future. A few calls end otherwise: an SQL statement fails with `sql::hazelcast_sql_exception`, some calls of the CP Subsystem and of a transaction throw another exception, and a call that needs no member succeeds. Such an object keeps memory of the client until you destroy it: about 70 KB and the client configuration. The entries of a near cache, the connections and the threads are released by the shutdown.
+
+Do not capture a distributed object in a lifecycle listener or a membership listener of its own client. The client keeps the listener and the object keeps the client, so the memory of the client is never freed. A listener that you add to a distributed object, such as an entry listener, may capture that object.
+
 ## 7.2. C++ Client Operation Modes
 
 The client has two operation modes because of the distributed nature of the data and cluster: smart and unisocket.
