@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 #include <functional>
+#include <thread>
 
 #include <boost/format.hpp>
 
@@ -60,16 +61,53 @@
 
 namespace hazelcast {
 namespace client {
-hazelcast_client::hazelcast_client()
-  : client_impl_(
-      new impl::hazelcast_client_instance_impl(*this, client_config()))
+namespace {
+using client_ptr = std::shared_ptr<impl::hazelcast_client_instance_impl>;
+
+/**
+ * Shared by the copies of a hazelcast_client. The last one shuts the client
+ * down here, not in the destructor of the client: until the shutdown has ended,
+ * the threads of the client may ask for a shared pointer to it.
+ */
+struct client_handle
 {
-    client_impl_->start();
+    explicit client_handle(client_ptr c)
+      : client(std::move(c))
+    {
+    }
+
+    ~client_handle()
+    {
+        if (!client->get_lifecycle_service().running_in_this_thread()) {
+            client->shutdown();
+            return;
+        }
+
+        // The shutdown waits for this thread, so another one has to do it
+        std::thread([](client_ptr c) { c->shutdown(); }, std::move(client))
+          .detach();
+    }
+
+    client_ptr client;
+};
+
+client_ptr
+make_client(hazelcast_client& owner, client_config config)
+{
+    client_ptr client(
+      new impl::hazelcast_client_instance_impl(owner, std::move(config)));
+    auto handle = std::make_shared<client_handle>(client);
+    return client_ptr(handle, client.get());
+}
+} // namespace
+
+hazelcast_client::hazelcast_client()
+  : hazelcast_client(client_config())
+{
 }
 
 hazelcast_client::hazelcast_client(client_config config)
-  : client_impl_(
-      new impl::hazelcast_client_instance_impl(*this, std::move(config)))
+  : client_impl_(make_client(*this, std::move(config)))
 {
     client_impl_->start();
 }
@@ -145,6 +183,21 @@ hazelcast_client::get_local_endpoint() const
 }
 
 hazelcast_client::~hazelcast_client() = default;
+
+hazelcast_client::hazelcast_client(const hazelcast_client& other) = default;
+
+hazelcast_client&
+hazelcast_client::operator=(const hazelcast_client& other) = default;
+
+// Without these a future of new_client() kept a copy of the client after
+// get(), for as long as its shared state lived. The thread that Boost started
+// for new_client() holds that state until it ends. An application that
+// destroyed its client before then did not shut it down: that thread did,
+// later.
+hazelcast_client::hazelcast_client(hazelcast_client&& other) noexcept = default;
+
+hazelcast_client&
+hazelcast_client::operator=(hazelcast_client&& other) noexcept = default;
 
 cp::cp_subsystem&
 hazelcast_client::get_cp_subsystem()
@@ -244,10 +297,7 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
     statistics_.reset(new statistics::Statistics(client_context_));
 }
 
-hazelcast_client_instance_impl::~hazelcast_client_instance_impl()
-{
-    shutdown();
-}
+hazelcast_client_instance_impl::~hazelcast_client_instance_impl() = default;
 
 void
 hazelcast_client_instance_impl::start()

@@ -20,6 +20,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <atomic>
+#include <thread>
 #include <boost/thread/latch.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/random_generator.hpp>
@@ -61,6 +62,12 @@ public:
 
     bool is_running();
 
+    /**
+     * If the calling thread is one that shutdown() waits for: a thread of the
+     * client, or the one that runs the shutdown and calls a listener.
+     */
+    bool running_in_this_thread() const;
+
 private:
     ClientContext& client_context_;
     std::unordered_map<boost::uuids::uuid,
@@ -70,6 +77,7 @@ private:
     std::mutex listener_lock_;
     std::atomic<bool> active_{ false };
     boost::latch shutdown_completed_latch_;
+    std::atomic<std::thread::id> shutdown_thread_{ std::thread::id() };
     std::mt19937 random_generator_{ std::random_device{}() };
     boost::uuids::basic_random_generator<std::mt19937> uuid_generator_{
         random_generator_
