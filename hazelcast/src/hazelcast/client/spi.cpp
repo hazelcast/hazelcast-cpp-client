@@ -858,6 +858,7 @@ ClientInvocationServiceImpl::send(
     }
 
     write_to_connection(*connection, invocation);
+    invocation->set_invoked();
     return true;
 }
 
@@ -1742,9 +1743,16 @@ ClientInvocation::invoke()
         return replicate_schemas(schemas)
           .then(boost::launch::sync,
                 [actual_work, self](boost::future<void> replication) {
-                    replication.get();
+                    try {
+                        replication.get();
 
-                    return actual_work();
+                        return actual_work();
+                    } catch (...) {
+                        // The request will not be sent: nobody should wait
+                        // for that
+                        self->invoked_or_exception_set_.store(true);
+                        throw;
+                    }
                 })
           .unwrap();
     }
@@ -2111,12 +2119,17 @@ ClientInvocation::wait_invoked() const
 }
 
 void
+ClientInvocation::set_invoked()
+{
+    invoked_or_exception_set_.store(true);
+}
+
+void
 ClientInvocation::set_send_connection(
   const std::shared_ptr<connection::Connection>& conn)
 {
     send_connection_.store(
       boost::make_shared<std::weak_ptr<connection::Connection>>(conn));
-    invoked_or_exception_set_.store(true);
 }
 
 void
