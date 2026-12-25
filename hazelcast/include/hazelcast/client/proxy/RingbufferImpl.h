@@ -228,17 +228,13 @@ protected:
             .str());
         try {
             capacity().get();
-        } catch (exception::iexception&) {
+        } catch (exception::iexception& e) {
             // in case of exception return the exception via future to behave
             // consistently to member
-            try {
-                std::throw_with_nested(boost::enable_current_exception(
-                  exception::execution("ClientRingbufferProxy::readManyData",
-                                       "capacity() method failed")));
-            } catch (...) {
-                return boost::make_exceptional_future<protocol::ClientMessage>(
-                  boost::current_exception());
-            }
+            return boost::make_exceptional_future<protocol::ClientMessage>(
+              exception::execution("ClientRingbufferProxy::readManyData",
+                                   std::string("capacity() method failed: ") +
+                                     e.what()));
         }
 
         auto capacity = buffer_capacity_.get();

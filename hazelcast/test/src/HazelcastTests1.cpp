@@ -720,7 +720,19 @@ TEST_F(RingbufferTest, read_many_fails_with_the_exception_itself)
     closed_client.shutdown().get();
 
     // read_many asks for the capacity first, and that call fails
-    ASSERT_THROW(rb->read_many(0, 1, 1).get(), exception::execution);
+    ASSERT_THROW(
+      {
+          try {
+              rb->read_many(0, 1, 1).get();
+          } catch (exception::execution& e) {
+              // The message tells why
+              const std::string expected =
+                "capacity() method failed: hazelcast_client_not_active";
+              EXPECT_EQ(expected, e.get_message().substr(0, expected.size()));
+              throw;
+          }
+      },
+      exception::execution);
 }
 
 TEST_F(RingbufferTest, readManyAsync_whenHitsStale_useHeadAsStartSequence)

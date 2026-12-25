@@ -229,7 +229,10 @@ public:
      * @param maxCount      the maximum number of items to read.
      * @param filter        the filter. Filter is allowed to be null, indicating
      *                      there is no filter.
-     * @return a future containing the items read.
+     * @return a future containing the items read. It fails with
+     * exception::execution if the capacity of the ringbuffer cannot be read,
+     * for instance while the client is not connected. The message of the
+     * exception has the reason.
      * @throws illegal_argument if startSequence is smaller than 0
      *                                  or if startSequence larger than {@link
      * #tailSequence()} or if minCount smaller than 0 or if minCount larger than

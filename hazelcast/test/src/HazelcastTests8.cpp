@@ -1595,6 +1595,43 @@ TEST_F(ReliableTopicTest, testTerminateCaseForLValue)
     // listener is removed when the exception occured
 }
 
+class ReliableTopicOfflineTest : public ClientTest
+{};
+
+TEST_F(ReliableTopicOfflineTest,
+       listener_is_cancelled_when_the_capacity_cannot_be_read)
+{
+    HazelcastServer member(default_server_factory());
+    boost::latch disconnected(1);
+    auto cancelled = std::make_shared<boost::latch>(1);
+
+    auto cfg = get_config();
+    cfg.get_connection_strategy_config()
+      .set_reconnect_mode(config::client_connection_strategy_config::ASYNC)
+      .get_retry_config()
+      .set_cluster_connect_timeout((std::chrono::milliseconds::max)());
+    cfg.add_listener(lifecycle_listener().on_disconnected(
+      [&disconnected]() { disconnected.try_count_down(); }));
+    auto client = new_client(std::move(cfg)).get();
+    auto topic = client.get_reliable_topic(get_test_name()).get();
+
+    member.shutdown();
+    ASSERT_OPEN_EVENTUALLY(disconnected);
+
+    // With a sequence to start from, the first call of the listener is the
+    // read, and that asks for the capacity of the ringbuffer
+    topic->add_message_listener(
+      topic::reliable_listener(false, 0)
+        .on_received([](topic::message&&) {})
+        .on_cancel([cancelled]() { cancelled->try_count_down(); }));
+
+    // The shutdown cancels the listeners that are left
+    const auto cancelled_before_shutdown =
+      cancelled->wait_for(boost::chrono::seconds(120));
+    client.shutdown().get();
+    ASSERT_EQ(boost::cv_status::no_timeout, cancelled_before_shutdown);
+}
+
 } // namespace test
 } // namespace client
 } // namespace hazelcast
