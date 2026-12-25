@@ -70,6 +70,8 @@
 #include "CountDownLatchWaiter.h"
 #include "remote_controller_client.h"
 #include "hazelcast/client/protocol/codec/builtin/sql_page_codec.h"
+#include "hazelcast/client/spi/impl/ClientInvocationServiceImpl.h"
+#include "hazelcast/client/spi/impl/sequence/CallIdSequence.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
 #pragma warning(push)
@@ -2025,6 +2027,341 @@ TEST_F(IssueTest,
     hz.shutdown().get();
 }
 
+// Destroys the last copy of a client, on a thread that the test can give up.
+// A thread of the client runs `in_shutdown` before the shutdown ends.
+static boost::future<void>
+drop_last_copy(std::unique_ptr<hazelcast_client> client,
+               std::function<void()> in_shutdown)
+{
+    auto dropped = std::make_shared<boost::promise<void>>();
+    auto result = dropped->get_future();
+    spi::ClientContext context(*client);
+
+    client->add_lifecycle_listener(
+      lifecycle_listener().on_shutting_down([=]() mutable {
+          try {
+              context.get_hazelcast_client_implementation();
+          } catch (std::bad_weak_ptr&) {
+              // Going on could abort the process, and all tests with it. Fail
+              // the test and leave this thread and the client behind.
+              dropped->set_exception(boost::current_exception());
+              for (;;) {
+                  std::this_thread::sleep_for(std::chrono::hours(1));
+              }
+          }
+          context.get_client_execution_service().execute(in_shutdown);
+      }));
+
+    // What it holds must not outlive the client
+    in_shutdown = nullptr;
+
+    auto last_copy = client.release();
+    std::thread([=]() {
+        delete last_copy;
+        dropped->set_value();
+    }).detach();
+
+    return result;
+}
+
+TEST_F(IssueTest, dropping_the_last_copy_should_shut_down_with_reconnect_off)
+{
+    HazelcastServer server(default_server_factory());
+    client_config config;
+    config.get_connection_strategy_config().set_reconnect_mode(
+      config::client_connection_strategy_config::OFF);
+    auto shuts_itself_down = std::make_shared<std::atomic<bool>>(false);
+    config.get_logger_config().handler([=](const std::string&,
+                                           const std::string&,
+                                           logger::level,
+                                           const std::string& message) {
+        if (message.find("RECONNECT MODE is off") != std::string::npos) {
+            *shuts_itself_down = true;
+        }
+    });
+    std::unique_ptr<hazelcast_client> hz(
+      new hazelcast_client(new_client(std::move(config)).get()));
+    // the client keeps the listener, and so this object, until it is destroyed
+    auto shut_down = std::make_shared<std::atomic<bool>>(false);
+    hz->add_lifecycle_listener(
+      lifecycle_listener().on_shutdown([shut_down]() { *shut_down = true; }));
+    auto queue = hz->get_queue("empty_queue").get();
+    auto call_in_flight = queue->take<int>();
+
+    auto dropped = drop_last_copy(std::move(hz), []() {});
+
+    ASSERT_EQ(boost::future_status::ready,
+              dropped.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(dropped.get());
+    ASSERT_TRUE(*shut_down);
+    // The last connection was closed by the shutdown, not lost
+    ASSERT_FALSE(*shuts_itself_down);
+    ASSERT_EQ(boost::future_status::ready,
+              call_in_flight.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(call_in_flight.get(), exception::hazelcast_client_not_active);
+    // the queue keeps the client, which is shut down
+    ASSERT_EQ(2, shut_down.use_count());
+    queue.reset();
+    ASSERT_EQ(1, shut_down.use_count());
+}
+
+TEST_F(IssueTest, the_future_of_new_client_keeps_no_copy_of_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    // The shared state of the future lives as long as this object. Without it,
+    // the thread that new_client() started keeps the state until it ends,
+    // which is soon after the client is there, but not at a time that a test
+    // can choose.
+    auto created = new_client();
+    auto shut_down = std::make_shared<std::atomic<bool>>(false);
+    {
+        hazelcast_client hz(created.get());
+        hz.add_lifecycle_listener(lifecycle_listener().on_shutdown(
+          [shut_down]() { *shut_down = true; }));
+    }
+
+    // It was the only copy, so its destructor has shut the client down
+    ASSERT_TRUE(*shut_down);
+}
+
+TEST_F(IssueTest, dropping_the_last_copy_should_shut_down_while_reconnecting)
+{
+    HazelcastServer server(default_server_factory());
+    auto disconnected = std::make_shared<boost::latch>(1);
+    std::unique_ptr<hazelcast_client> hz(
+      new hazelcast_client(new_client().get()));
+    hz->add_lifecycle_listener(lifecycle_listener().on_disconnected(
+      [disconnected]() { disconnected->try_count_down(); }));
+    spi::ClientContext context(*hz);
+    auto connection =
+      context.get_connection_manager().get_active_connections().at(0);
+    ASSERT_TRUE(server.shutdown());
+    ASSERT_OPEN_EVENTUALLY(*disconnected);
+
+    // An urgent call, as the registration of a listener on a new connection
+    auto urgent_call =
+      std::make_shared<boost::future<protocol::ClientMessage>>();
+    auto invoke = [=, connection = std::move(connection)]() mutable {
+        auto request = protocol::codec::client_ping_encode();
+        *urgent_call =
+          spi::impl::ClientInvocation::create(context, request, "", connection)
+            ->invoke_urgent();
+    };
+    auto dropped = drop_last_copy(std::move(hz), std::move(invoke));
+
+    ASSERT_EQ(boost::future_status::ready,
+              dropped.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(dropped.get());
+    ASSERT_EQ(boost::future_status::ready,
+              urgent_call->wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(urgent_call->get(), exception::hazelcast_client_not_active);
+}
+
+// The last copy of a client, which a thread of the client drops
+struct last_copy
+{
+    explicit last_copy(client_config config)
+      : client(new hazelcast_client(new_client(std::move(config)).get()))
+    {
+        // the client keeps the listener, and so this object
+        auto held_by_client = std::make_shared<int>(0);
+        client_alive = held_by_client;
+        client->add_lifecycle_listener(
+          lifecycle_listener().on_starting([held_by_client]() {}));
+    }
+
+    void drop()
+    {
+        // What the test thread still holds must not outlive the client
+        released.wait();
+        waited_for = client->get_lifecycle_service().running_in_this_thread();
+        client.reset();
+        dropped.count_down();
+    }
+
+    std::unique_ptr<hazelcast_client> client;
+    std::weak_ptr<int> client_alive;
+    // the test thread no longer uses anything of the client
+    boost::latch released{ 1 };
+    boost::latch dropped{ 1 };
+    // if the shutdown of the client waits for the thread that called drop()
+    std::atomic<bool> waited_for{ false };
+};
+
+static void
+assert_client_goes_away(const std::shared_ptr<last_copy>& copy)
+{
+    copy->released.try_count_down();
+    ASSERT_EQ(boost::cv_status::no_timeout,
+              copy->dropped.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(copy->waited_for);
+    ASSERT_TRUE_EVENTUALLY(copy->client_alive.expired());
+}
+
+TEST_F(IssueTest, last_copy_can_be_dropped_on_a_thread_of_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    using copy_ptr = std::shared_ptr<last_copy>;
+    std::vector<std::pair<std::string, std::function<void(copy_ptr)>>> threads{
+        { "user executor, with a continuation",
+          [](copy_ptr copy) {
+              auto queue = copy->client->get_queue("empty_queue").get();
+              queue->take<int>().then(
+                boost::launch::sync,
+                [copy](boost::future<boost::optional<int>>) { copy->drop(); });
+              queue->offer(1).get();
+          } },
+        { "event executor, with a listener",
+          [](copy_ptr copy) {
+              auto queue = copy->client->get_queue("queue").get();
+              queue
+                ->add_item_listener(item_listener().on_added(
+                                      [copy](item_event&&) { copy->drop(); }),
+                                    false)
+                .get();
+              queue->offer(1).get();
+          } },
+        { "internal executor",
+          [](copy_ptr copy) {
+              spi::ClientContext context(*copy->client);
+              context.get_client_execution_service().execute(
+                [copy]() { copy->drop(); });
+          } },
+        { "IO thread",
+          [](copy_ptr copy) {
+              spi::ClientContext context(*copy->client);
+              auto connection =
+                context.get_connection_manager().get_active_connections().at(0);
+              boost::asio::post(connection->get_socket().get_executor(),
+                                [copy]() { copy->drop(); });
+          } },
+        { "response thread",
+          [](copy_ptr copy) {
+              spi::ClientContext context(*copy->client);
+              auto connection =
+                context.get_connection_manager().get_active_connections().at(0);
+              auto request = protocol::codec::client_ping_encode();
+              auto invocation = spi::impl::ClientInvocation::create(
+                context, request, "", connection);
+              invocation->get_client_message()->set_correlation_id(
+                context.get_call_id_sequence()->force_next());
+              invocation->get_promise().get_future().then(
+                boost::launch::sync,
+                [copy](boost::future<protocol::ClientMessage>) {
+                    copy->drop();
+                });
+              context.get_invocation_service().invoke_on_connection(invocation,
+                                                                    connection);
+          } }
+    };
+
+    for (auto& thread : threads) {
+        SCOPED_TRACE(thread.first);
+        auto copy = std::make_shared<last_copy>(client_config());
+        thread.second(copy);
+        ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
+    }
+}
+
+TEST_F(IssueTest, last_copy_can_be_dropped_in_a_listener_when_it_reconnects)
+{
+    std::unique_ptr<HazelcastServer> server(
+      new HazelcastServer(default_server_factory()));
+    auto copy = std::make_shared<last_copy>(client_config());
+    copy->client->add_lifecycle_listener(
+      lifecycle_listener().on_connected([copy]() { copy->drop(); }));
+
+    ASSERT_TRUE(server->shutdown());
+    server.reset(new HazelcastServer(default_server_factory()));
+
+    assert_client_goes_away(copy);
+}
+
+TEST_F(IssueTest, last_copy_can_be_dropped_while_the_client_shuts_itself_down)
+{
+    for (bool completed : { false, true }) {
+        SCOPED_TRACE(completed ? "SHUTDOWN" : "SHUTTING_DOWN");
+        HazelcastServer server(default_server_factory());
+        client_config config;
+        config.get_connection_strategy_config().set_reconnect_mode(
+          config::client_connection_strategy_config::OFF);
+        auto copy = std::make_shared<last_copy>(std::move(config));
+        lifecycle_listener listener;
+        if (completed) {
+            listener.on_shutdown([copy]() { copy->drop(); });
+        } else {
+            listener.on_shutting_down([copy]() { copy->drop(); });
+        }
+        copy->client->add_lifecycle_listener(std::move(listener));
+
+        ASSERT_TRUE(server.shutdown());
+
+        ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
+    }
+}
+
+TEST_F(IssueTest,
+       last_copy_can_be_dropped_while_its_lifecycle_service_shuts_down)
+{
+    HazelcastServer server(default_server_factory());
+    auto copy = std::make_shared<last_copy>(client_config());
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client =
+      spi::ClientContext(*copy->client).get_hazelcast_client_implementation();
+    auto holders = std::make_shared<std::atomic<long>>(0);
+    copy->client->add_lifecycle_listener(
+      lifecycle_listener()
+        .on_shutting_down([copy]() { copy->drop(); })
+        .on_shutdown([=]() { *holders = client.use_count(); }));
+    auto& service = copy->client->get_lifecycle_service();
+    copy->released.count_down();
+    // Has no copy of the client, only a reference to its service
+    std::thread([&service]() { service.shutdown(); }).detach();
+
+    ASSERT_NO_FATAL_FAILURE(assert_client_goes_away(copy));
+    // The function that runs the shutdown, and the thread that the drop started
+    ASSERT_GE(*holders, 2);
+}
+
+TEST_F(IssueTest, dropping_the_last_copy_should_wait_for_the_own_shutdown)
+{
+    HazelcastServer server(default_server_factory());
+    client_config config;
+    config.get_connection_strategy_config().set_reconnect_mode(
+      config::client_connection_strategy_config::OFF);
+    struct state
+    {
+        std::unique_ptr<hazelcast_client> client;
+        boost::latch shutting_down{ 1 };
+        boost::latch go_on{ 1 };
+        std::atomic<bool> shut_down{ false };
+        boost::promise<bool> shut_down_after_drop;
+    };
+    auto s = std::make_shared<state>();
+    s->client.reset(new hazelcast_client(new_client(std::move(config)).get()));
+    s->client->add_lifecycle_listener(
+      lifecycle_listener()
+        .on_shutting_down([s]() {
+            s->shutting_down.count_down();
+            s->go_on.wait();
+        })
+        .on_shutdown([s]() { s->shut_down = true; }));
+
+    ASSERT_TRUE(server.shutdown());
+    ASSERT_OPEN_EVENTUALLY(s->shutting_down);
+    std::thread([s]() {
+        s->client.reset();
+        s->shut_down_after_drop.set_value(s->shut_down);
+    }).detach();
+    auto dropped = s->shut_down_after_drop.get_future();
+    auto early = dropped.wait_for(boost::chrono::milliseconds(200));
+    s->go_on.count_down();
+
+    ASSERT_EQ(boost::future_status::timeout, early);
+    ASSERT_EQ(boost::future_status::ready,
+              dropped.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(dropped.get());
+}
+
 TEST_F(IssueTest, shutdown_should_not_use_the_destroyed_client_object)
 {
     HazelcastServer server(default_server_factory());
@@ -2163,6 +2500,290 @@ TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
       [&ran]() { ran = true; }, std::chrono::milliseconds(1));
 
     ASSERT_TRUE(ran);
+}
+
+// The tests below use an object after the last copy of its client is gone. The
+// object holds the client, so the call finds one that is shut down.
+
+TEST_F(IssueTest, map_call_after_the_client_is_gone_throws)
+{
+    HazelcastServer server(default_server_factory());
+    // a second client in the process goes on
+    auto other = new_client(get_config()).get();
+    auto other_map = other.get_map(get_test_name()).get();
+    const std::string near_cached = get_test_name() + "_near_cached";
+    for (const auto& name : { get_test_name(), near_cached }) {
+        other.get_map(name).get()->put(1, 1).get();
+    }
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        auto config = get_config();
+        config.add_near_cache_config(config::near_cache_config(near_cached));
+        short_lived_client hz(std::move(config));
+        auto map = hz->get_map(get_test_name()).get();
+        auto near_cached_map = hz->get_map(near_cached).get();
+        // the invalidation of the put may empty the near cache once more
+        ASSERT_TRUE_EVENTUALLY(
+          (near_cached_map->get<int, int>(1).get().value() == 1 &&
+           near_cached_map->get_local_map_stats()
+               .get_near_cache_stats()
+               ->get_owned_entry_count() == 1));
+
+        hz.destroy(shutdown_first);
+        // otherwise the maps would use freed memory
+        ASSERT_FALSE(hz.freed());
+
+        ASSERT_THROWS_NOT_ACTIVE((map->get<int, int>(1)));
+        ASSERT_THROWS_NOT_ACTIVE(map->put(2, 2));
+        // the shutdown has emptied the near cache
+        ASSERT_THROWS_NOT_ACTIVE((near_cached_map->get<int, int>(1)));
+        ASSERT_EQ(1, (other_map->get<int, int>(1).get().value()));
+
+        map.reset();
+        ASSERT_FALSE(hz.freed());
+        near_cached_map.reset();
+        ASSERT_TRUE(hz.freed());
+    }
+
+    other.shutdown().get();
+}
+
+TEST_F(IssueTest, threads_can_call_a_map_while_the_client_goes_away)
+{
+    HazelcastServer server(default_server_factory());
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        short_lived_client hz(get_config());
+        auto map = hz->get_map(get_test_name()).get();
+        map->put(1, 1).get();
+
+        const int THREADS = 4;
+        boost::latch called(THREADS);
+        std::atomic<bool> gone{ false };
+        std::atomic<bool> failed{ false };
+        // Each thread goes on until a call that it made after the client was
+        // gone has ended, and tells whether that call threw
+        // hazelcast_client_not_active
+        std::vector<std::future<bool>> threads;
+        // ends the threads when the test fails, before they are joined
+        struct at_exit
+        {
+            std::atomic<bool>& failed;
+            ~at_exit() { failed = true; }
+        } end_threads{ failed };
+        for (int i = 0; i < THREADS; ++i) {
+            threads.push_back(std::async(std::launch::async, [&, map]() {
+                while (!failed) {
+                    bool was_gone = gone;
+                    auto value = map->get<int, int>(1);
+                    if (value.wait_for(boost::chrono::seconds(60)) !=
+                        boost::future_status::ready) {
+                        return false;
+                    }
+                    try {
+                        value.get();
+                        if (was_gone) {
+                            return false;
+                        }
+                    } catch (exception::hazelcast_client_not_active&) {
+                        if (was_gone) {
+                            return true;
+                        }
+                    }
+                    called.try_count_down();
+                }
+                return false;
+            }));
+        }
+        ASSERT_OPEN_EVENTUALLY(called);
+
+        hz.destroy(shutdown_first);
+        // otherwise the threads would use freed memory
+        ASSERT_FALSE(hz.freed());
+        gone = true;
+
+        for (auto& thread : threads) {
+            ASSERT_EQ(std::future_status::ready,
+                      thread.wait_for(std::chrono::seconds(120)));
+            ASSERT_TRUE(thread.get());
+        }
+        map.reset();
+        ASSERT_TRUE(hz.freed());
+    }
+}
+
+TEST_F(IssueTest, listener_can_be_removed_after_the_client_is_gone)
+{
+    HazelcastServer server(default_server_factory());
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        short_lived_client hz(get_config());
+        auto queue = hz->get_queue(get_test_name()).get();
+        auto id = queue->add_item_listener(item_listener(), false).get();
+        auto topic = hz->get_reliable_topic(get_test_name()).get();
+        auto topic_listener_id = topic->add_message_listener(
+          topic::reliable_listener(false).on_received([](topic::message&&) {}));
+
+        hz.destroy(shutdown_first);
+        // otherwise the queue and the topic would use freed memory
+        ASSERT_FALSE(hz.freed());
+
+        {
+            auto removed = queue->remove_item_listener(id);
+            ASSERT_EQ(boost::future_status::ready,
+                      removed.wait_for(boost::chrono::seconds(60)));
+            ASSERT_TRUE(removed.get());
+        }
+        ASSERT_THROWS_NOT_ACTIVE(
+          queue->add_item_listener(item_listener(), false));
+        ASSERT_THROWS_NOT_ACTIVE(queue->offer(1));
+        // the shutdown has cancelled the listener of the topic
+        ASSERT_FALSE(topic->remove_message_listener(topic_listener_id));
+        ASSERT_THROWS_NOT_ACTIVE(topic->publish(1));
+
+        queue.reset();
+        ASSERT_FALSE(hz.freed());
+        topic.reset();
+        ASSERT_TRUE(hz.freed());
+    }
+}
+
+TEST_F(IssueTest, listener_that_holds_its_object_does_not_keep_the_client)
+{
+    HazelcastServer server(default_server_factory());
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        short_lived_client hz(get_config());
+        auto map = hz->get_map(get_test_name()).get();
+        // as an application that reads the map when an entry is added
+        map
+          ->add_entry_listener(
+            entry_listener().on_added([map](entry_event&& event) {
+                map->get<int, int>(event.get_key().get<int>().value());
+            }),
+            false)
+          .get();
+        std::weak_ptr<imap> map_alive = map;
+        map.reset();
+
+        hz.destroy(shutdown_first);
+
+        ASSERT_TRUE(map_alive.expired());
+        ASSERT_TRUE(hz.freed());
+    }
+}
+
+TEST_F(IssueTest, object_taken_after_shutdown_does_not_keep_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    short_lived_client hz(get_config());
+    hz->shutdown().get();
+
+    // the client must not keep the map that it could not create
+    ASSERT_THROWS_NOT_ACTIVE(hz->get_map(get_test_name()));
+    hz.destroy(false);
+
+    ASSERT_TRUE(hz.freed());
+}
+
+TEST_F(IssueTest, transaction_context_after_the_client_is_gone_throws)
+{
+    HazelcastServer server(default_server_factory());
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        short_lived_client hz(get_config());
+        {
+            auto context = hz->new_transaction_context();
+            auto active = hz->new_transaction_context();
+            active.begin_transaction().get();
+            auto map = active.get_map(get_test_name());
+            map->put(1, 1).get();
+
+            hz.destroy(shutdown_first);
+            // otherwise the contexts would use freed memory
+            ASSERT_FALSE(hz.freed());
+
+            ASSERT_THROWS_NOT_ACTIVE(context.begin_transaction());
+            ASSERT_THROWS_NOT_ACTIVE(map->put(2, 2));
+            auto committed = active.commit_transaction();
+            ASSERT_EQ(boost::future_status::ready,
+                      committed.wait_for(boost::chrono::seconds(60)));
+            ASSERT_THROW(committed.get(), exception::transaction);
+        }
+        ASSERT_TRUE(hz.freed());
+    }
+}
+
+TEST_F(IssueTest, listener_that_holds_its_object_can_drop_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    // what an application holds of its client
+    struct application
+    {
+        std::unique_ptr<hazelcast_client> client;
+        std::shared_ptr<iqueue> queue;
+        // the test thread no longer uses the client
+        boost::latch released{ 1 };
+        boost::latch dropped{ 1 };
+    };
+    auto app = std::make_shared<application>();
+    app->client.reset(new hazelcast_client(new_client(get_config()).get()));
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client =
+      spi::ClientContext(*app->client).get_hazelcast_client_implementation();
+    app->queue = app->client->get_queue(random_string()).get();
+    // Runs on the event thread. The shutdown waits for that thread, so
+    // another one shuts the client down and releases the listener, the last
+    // holder of the queue.
+    app->queue
+      ->add_item_listener(item_listener().on_added([app](item_event&&) {
+          app->released.wait();
+          app->client.reset();
+          app->dropped.count_down();
+      }),
+                          false)
+      .get();
+    app->queue->offer(1).get();
+    app->released.count_down();
+
+    ASSERT_EQ(boost::cv_status::no_timeout,
+              app->dropped.wait_for(boost::chrono::seconds(120)));
+    app.reset();
+    ASSERT_TRUE_EVENTUALLY(client.expired());
+}
+
+TEST_F(IssueTest, client_is_freed_when_a_lifecycle_listener_throws)
+{
+    HazelcastServer server(default_server_factory());
+
+    for (bool in_shutting_down : { true, false }) {
+        SCOPED_TRACE(in_shutting_down ? "on_shutting_down" : "on_shutdown");
+        auto config = get_config();
+        lifecycle_listener listener;
+        if (in_shutting_down) {
+            listener.on_shutting_down(
+              []() { throw std::runtime_error("from on_shutting_down"); });
+        } else {
+            listener.on_shutdown(
+              []() { throw std::runtime_error("from on_shutdown"); });
+        }
+        config.add_listener(std::move(listener));
+        short_lived_client hz(std::move(config));
+        auto map = hz->get_map(get_test_name()).get();
+        map->put(1, 1).get();
+
+        hz.destroy(false);
+        ASSERT_FALSE(hz.freed());
+
+        // the steps after the listener have closed the connections
+        ASSERT_THROWS_NOT_ACTIVE((map->get<int, int>(1)));
+        map.reset();
+        ASSERT_TRUE(hz.freed());
+    }
 }
 
 TEST_F(IssueTest, testIssue753)

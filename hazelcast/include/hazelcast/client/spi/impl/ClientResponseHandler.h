@@ -57,6 +57,8 @@ public:
     /// Distributes across response threads by correlation_id % thread_count.
     void accept(std::shared_ptr<protocol::ClientMessage> message);
 
+    bool running_in_this_thread() const;
+
 private:
     struct ResponseQueue
     {

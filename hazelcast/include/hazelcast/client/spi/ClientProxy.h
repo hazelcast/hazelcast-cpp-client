@@ -33,7 +33,8 @@ class ClientMessage;
 }
 namespace impl {
 class BaseEventHandler;
-}
+class hazelcast_client_instance_impl;
+} // namespace impl
 
 namespace spi {
 class ClientContext;
@@ -143,6 +144,16 @@ protected:
 
     serialization::pimpl::SerializationService& get_serialization_service();
 
+private:
+    /**
+     * Keeps the client until the application has dropped this object too, so
+     * a call after the last hazelcast_client is gone finds a client that is
+     * shut down. The first member: it is released after the ones that refer to
+     * the client.
+     */
+    const std::shared_ptr<client::impl::hazelcast_client_instance_impl> client_;
+
+protected:
     const std::string name_;
 
     const std::string service_name_;

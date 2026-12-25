@@ -1083,6 +1083,39 @@ TEST_F(SqlTest, sql_result_public_apis_should_throw_after_close)
     EXPECT_THROW_FN(execution_2(), sql::hazelcast_sql_exception, handler);
 }
 
+TEST_F(SqlTest, copy_of_the_service_can_outlive_the_client)
+{
+    // `SELECT` query without FROM clause is not supported before 5,0,0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    for (bool shutdown_first : { false, true }) {
+        SCOPED_TRACE(shutdown_first ? "after shutdown()" : "no shutdown()");
+        short_lived_client hz(get_config());
+        {
+            // As an application writes it. The copy holds the client.
+            auto service = hz->get_sql();
+            ASSERT_EQ(
+              1u,
+              service.execute("SELECT 1").get()->row_metadata().column_count());
+
+            hz.destroy(shutdown_first);
+            // otherwise the copy would use freed memory
+            ASSERT_FALSE(hz.freed());
+
+            EXPECT_THROW_FN(
+              service.execute("SELECT 1"),
+              sql::hazelcast_sql_exception,
+              [](const sql::hazelcast_sql_exception& e) {
+                  EXPECT_EQ(static_cast<int32_t>(
+                              sql::impl::sql_error_code::CONNECTION_PROBLEM),
+                            e.code());
+              });
+        }
+        ASSERT_TRUE(hz.freed());
+    }
+}
+
 TEST_F(SqlTest, statement_with_params)
 {
     // `SELECT` query without FROM clause is not supported before 5,0,0

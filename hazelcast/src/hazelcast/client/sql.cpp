@@ -39,7 +39,8 @@ namespace client {
 namespace sql {
 
 sql_service::sql_service(client::spi::ClientContext& context)
-  : client_context_(context)
+  : client_holder_(context)
+  , client_context_(context)
 {
     is_smart_routing_ = client_context_.get_client_config()
                           .get_network_config()

@@ -121,6 +121,7 @@ ProxyManager::destroy()
         }
     }
     shut_down_proxies_.swap(proxies_);
+    shut_down_ = true;
 }
 
 void
@@ -349,6 +350,17 @@ ClientContext::get_schema_service()
     return hazelcast_client_.schema_service_;
 }
 
+client_holder::client_holder(ClientContext& context)
+  : context_(context)
+{
+}
+
+client_holder::client_holder(const client_holder& other)
+  : context_(other.context_)
+  , client_(context_.get_hazelcast_client_implementation())
+{
+}
+
 lifecycle_service::lifecycle_service(
   ClientContext& client_context,
   const std::vector<lifecycle_listener>& listeners)
@@ -405,36 +417,58 @@ lifecycle_service::start()
 void
 lifecycle_service::shutdown()
 {
+    // The last copy of the client can go away before this function returns
+    auto client = client_context_.get_hazelcast_client_implementation();
+
     bool expected = true;
     if (!active_.compare_exchange_strong(expected, false)) {
         shutdown_completed_latch_.wait();
         return;
     }
-    try {
-        fire_lifecycle_event(lifecycle_event::SHUTTING_DOWN);
-        client_context_.get_proxy_session_manager().shutdown();
-        client_context_.get_clientstatistics().shutdown();
-        client_context_.get_proxy_manager().destroy();
-        client_context_.get_connection_manager().shutdown();
-        client_context_.get_client_cluster_service().shutdown();
-        client_context_.get_invocation_service().shutdown();
-        client_context_.get_client_listener_service().shutdown();
-        client_context_.get_near_cache_manager().destroy_all_near_caches();
-        fire_lifecycle_event(lifecycle_event::SHUTDOWN);
-        client_context_.get_client_execution_service().shutdown();
-        // The threads which run what follows a call have ended
-        client_context_.get_proxy_manager().release_proxies();
-        client_context_.get_serialization_service().dispose();
-        shutdown_completed_latch_.count_down();
-    } catch (std::exception& e) {
-        HZ_LOG(
-          client_context_.get_logger(),
-          info,
-          boost::str(
-            boost::format(
-              "An exception occured during LifecycleService shutdown. %1%") %
-            e.what()));
-        shutdown_completed_latch_.count_down();
+    shutdown_thread_ = std::this_thread::get_id();
+    // A step that throws does not keep the later ones from running: they end
+    // the threads of the client and release what holds it. The objects of the
+    // client hold it, so it would never be freed.
+    logger& lg = client_context_.get_logger();
+    std::exception_ptr unknown;
+    auto step = [&lg, &unknown](const std::function<void()>& run) {
+        try {
+            run();
+        } catch (std::exception& e) {
+            HZ_LOG(lg,
+                   info,
+                   boost::str(boost::format("An exception occured during "
+                                            "LifecycleService shutdown. %1%") %
+                              e.what()));
+        } catch (...) {
+            if (!unknown) {
+                unknown = std::current_exception();
+            }
+        }
+    };
+    auto& ctx = client_context_;
+    step([&]() { fire_lifecycle_event(lifecycle_event::SHUTTING_DOWN); });
+    step([&]() { ctx.get_proxy_session_manager().shutdown(); });
+    step([&]() { ctx.get_clientstatistics().shutdown(); });
+    step([&]() { ctx.get_proxy_manager().destroy(); });
+    step([&]() { ctx.get_connection_manager().shutdown(); });
+    step([&]() { ctx.get_client_cluster_service().shutdown(); });
+    step([&]() { ctx.get_invocation_service().shutdown(); });
+    step([&]() { ctx.get_client_listener_service().shutdown(); });
+    step([&]() { ctx.get_near_cache_manager().destroy_all_near_caches(); });
+    step([&]() { fire_lifecycle_event(lifecycle_event::SHUTDOWN); });
+    step([&]() { ctx.get_client_execution_service().shutdown(); });
+    // The threads which run what follows a call have ended
+    step([&]() { ctx.get_proxy_manager().release_proxies(); });
+    // What the client still keeps of its objects would keep the client
+    step([&]() { client->release_cp_locks(); });
+    step([&]() { ctx.get_client_listener_service().release_listeners(); });
+    step([&]() { ctx.get_serialization_service().dispose(); });
+    shutdown_thread_ = std::thread::id();
+    shutdown_completed_latch_.count_down();
+    if (unknown) {
+        // as before, what is no std::exception is not handled here
+        std::rethrow_exception(unknown);
     }
 }
 
@@ -547,12 +581,19 @@ lifecycle_service::is_running()
     return active_;
 }
 
-lifecycle_service::~lifecycle_service()
+bool
+lifecycle_service::running_in_this_thread() const
 {
-    if (active_) {
-        shutdown();
-    }
+    return shutdown_thread_.load() == std::this_thread::get_id() ||
+           client_context_.get_client_execution_service()
+             .running_in_this_thread() ||
+           client_context_.get_connection_manager().running_in_this_thread() ||
+           client_context_.get_invocation_service().running_in_this_thread() ||
+           client_context_.get_client_listener_service()
+             .running_in_this_thread();
 }
+
+lifecycle_service::~lifecycle_service() = default;
 
 void
 lifecycle_service::wait_for_initial_membership_event() const
@@ -590,7 +631,8 @@ DefaultObjectNamespace::operator==(const DefaultObjectNamespace& rhs) const
 ClientProxy::ClientProxy(const std::string& name,
                          const std::string& service_name,
                          ClientContext& context)
-  : name_(name)
+  : client_(context.get_hazelcast_client_implementation())
+  , name_(name)
   , service_name_(service_name)
   , context_(context)
 {
@@ -991,6 +1033,17 @@ ClientInvocationServiceImpl::invoke(
     return send(invocation, connection);
 }
 
+bool
+ClientInvocationServiceImpl::running_in_this_thread() const
+{
+    return response_handler_ && response_handler_->running_in_this_thread();
+}
+
+namespace {
+/// Set in the threads of a response handler
+thread_local const ClientResponseHandler* handler_of_this_thread = nullptr;
+} // namespace
+
 ClientResponseHandler::ClientResponseHandler(
   ClientInvocationServiceImpl& invocation_service,
   logger& lg,
@@ -1054,6 +1107,7 @@ ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
 void
 ClientResponseHandler::run(int thread_index)
 {
+    handler_of_this_thread = this;
     auto& q = *queues_[thread_index];
     while (running_.load()) {
         ResponseEntry entry;
@@ -1074,6 +1128,12 @@ ClientResponseHandler::run(int thread_index)
     for (auto& e : q.entries) {
         process_response(e);
     }
+}
+
+bool
+ClientResponseHandler::running_in_this_thread() const
+{
+    return handler_of_this_thread == this;
 }
 
 void
@@ -1671,6 +1731,19 @@ util::hz_thread_pool&
 ClientExecutionServiceImpl::get_schema_replication_executor()
 {
     return *schema_replication_executor_;
+}
+
+bool
+ClientExecutionServiceImpl::running_in_this_thread() const
+{
+    for (auto* pool : { internal_executor_.get(),
+                        user_executor_.get(),
+                        schema_replication_executor_.get() }) {
+        if (pool && pool->running_in_this_thread()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void
@@ -3121,12 +3194,31 @@ listener_service_impl::handle_client_message(
     }
 }
 
+bool
+listener_service_impl::running_in_this_thread() const
+{
+    for (auto* pool : { event_executor_.get(), registration_executor_.get() }) {
+        if (pool && pool->running_in_this_thread()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void
 listener_service_impl::shutdown()
 {
     ClientExecutionServiceImpl::shutdown_thread_pool(event_executor_.get());
     ClientExecutionServiceImpl::shutdown_thread_pool(
       registration_executor_.get());
+}
+
+void
+listener_service_impl::release_listeners()
+{
+    for (auto& registration : registrations_.values()) {
+        registration->handler.reset();
+    }
 }
 
 void

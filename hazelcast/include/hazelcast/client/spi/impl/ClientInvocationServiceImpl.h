@@ -92,6 +92,8 @@ public:
 
     void check_backup_timeouts(std::chrono::milliseconds backup_timeout);
 
+    bool running_in_this_thread() const;
+
 private:
     static constexpr const char* CLEAN_RESOURCES_MILLIS =
       "hazelcast.client.internal.clean.resources.millis";

@@ -131,6 +131,19 @@ random_string()
         FAIL();                                                                \
     }
 
+/**
+ * The call must end, and with hazelcast_client_not_active.
+ */
+#define ASSERT_THROWS_NOT_ACTIVE(call)                                         \
+    do {                                                                       \
+        auto result_of_call = (call);                                          \
+        ASSERT_EQ(boost::future_status::ready,                                 \
+                  result_of_call.wait_for(boost::chrono::seconds(60)));        \
+        ASSERT_THROW(                                                          \
+          result_of_call.get(),                                                \
+          hazelcast::client::exception::hazelcast_client_not_active);          \
+    } while (0)
+
 template<typename Exception, typename Fn, typename Handler>
 inline void
 assert_that_thrown_by(Fn fn, Handler h)

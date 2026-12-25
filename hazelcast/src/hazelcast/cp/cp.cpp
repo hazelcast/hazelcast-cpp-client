@@ -55,6 +55,10 @@ raft_proxy_factory::create_fenced_lock(raft_group_id&& group_id,
           proxy_name, context_, group_id, object_name);
         auto existing = lock_proxies_.put_if_absent(proxy_name, proxy);
         if (!existing) {
+            if (!context_.get_lifecycle_service().is_running()) {
+                // release_locks() may have run already
+                lock_proxies_.remove(proxy_name, proxy);
+            }
             return proxy;
         } else if (existing->get_group_id() == group_id) {
             return existing;
@@ -62,6 +66,12 @@ raft_proxy_factory::create_fenced_lock(raft_group_id&& group_id,
 
         group_id = get_group_id(proxy_name, object_name).get();
     }
+}
+
+void
+raft_proxy_factory::release_locks()
+{
+    lock_proxies_.clear();
 }
 
 std::shared_ptr<counting_semaphore>

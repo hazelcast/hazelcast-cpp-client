@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <memory>
 #include <utility>
 #include <iterator>
 #include <functional>
@@ -32,6 +33,11 @@ namespace hazelcast {
 namespace client {
 
 class member;
+class hazelcast_client;
+
+namespace impl {
+class hazelcast_client_instance_impl;
+}
 
 namespace spi {
 class ClientContext;
@@ -224,6 +230,37 @@ struct generator<offset_date_time>
 
         return offset_date_time{ date_time_gen(), int_gen() % 12 * 3600 };
     }
+};
+
+/**
+ * The only copy of a client. A test destroys it and goes on with the objects
+ * that it took from the client before.
+ */
+class short_lived_client
+{
+public:
+    explicit short_lived_client(client_config config);
+
+    ~short_lived_client();
+
+    hazelcast_client* operator->() const;
+
+    hazelcast_client& operator*() const;
+
+    /**
+     * Destroys the client object, after a shutdown() if asked for.
+     */
+    void destroy(bool shutdown_first);
+
+    /**
+     * If the memory of the client is freed. An object of the client that is
+     * used then uses freed memory.
+     */
+    bool freed() const;
+
+private:
+    std::unique_ptr<hazelcast_client> client_;
+    std::weak_ptr<impl::hazelcast_client_instance_impl> impl_;
 };
 
 } // namespace test
