@@ -1757,6 +1757,8 @@ The `lifecycle_listener` interface notifies for the following events:
 * `CLIENT_CONNECTED`: The client is connected to the cluster.
 * `CLIENT_DISCONNECTED`: The client is disconnected from the cluster.
 
+The client calls the lifecycle listeners on a thread that it keeps for them, one event after the other in the order in which they happened. A listener may call the client, for example read a map when the client is disconnected: the call returns when the client is connected again. A call in a listener of `SHUTTING_DOWN` or `SHUTDOWN` can fail because the client is shutting down. While a listener runs, the other listeners and the events that follow wait for it, and so does `shutdown()`. `new_client()` returns when the listeners of the events of the start have returned. When the future of `shutdown()` is ready, the listeners have been called for `SHUTTING_DOWN` and `SHUTDOWN`. If a lifecycle listener calls `shutdown()` itself, the shutdown runs on its thread, and the listeners are called for these two events after that listener has returned, when the client is shut down already. No listener is called once the client is destroyed. So if a listener destroys the last copy of the client, the events that follow may not be delivered, `SHUTTING_DOWN` and `SHUTDOWN` included.
+
 The following is an example of the `lifecycle_listener` that is added to the `client_config` object and its output.
 
 ```c++
