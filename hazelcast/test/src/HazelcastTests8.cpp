@@ -1901,6 +1901,138 @@ TEST_F(IssueTest, testOperationRedo_smartRoutingDisabled)
     client.shutdown().get();
 }
 
+// The client can get an event before it knows the member that sent it, and
+// after that member has left.
+TEST_F(IssueTest, events_of_an_unknown_member_should_be_delivered)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    auto unknown = context.random_uuid();
+    std::vector<boost::uuids::uuid> members;
+
+    impl::item_event_handler<protocol::codec::set_addlistener_handler>
+      item_handler("my_set",
+                   context.get_logger(),
+                   context.get_client_cluster_service(),
+                   context.get_serialization_service(),
+                   item_listener()
+                     .on_added([&members](item_event&& event) {
+                         members.push_back(event.get_member().get_uuid());
+                     })
+                     .on_removed([&members](item_event&& event) {
+                         members.push_back(event.get_member().get_uuid());
+                     }),
+                   true);
+    boost::optional<serialization::pimpl::data> item(
+      context.get_serialization_service().to_data(1));
+    EXPECT_NO_THROW(item_handler.handle_item(
+      item, unknown, static_cast<int32_t>(item_event_type::ADDED)));
+    EXPECT_NO_THROW(item_handler.handle_item(
+      item, unknown, static_cast<int32_t>(item_event_type::REMOVED)));
+
+    impl::EntryEventHandler<protocol::codec::map_addentrylistener_handler>
+      entry_handler("my_map",
+                    context.get_client_cluster_service(),
+                    context.get_serialization_service(),
+                    entry_listener()
+                      .on_map_cleared([&members](map_event&& event) {
+                          members.push_back(event.get_member().get_uuid());
+                      })
+                      .on_map_evicted([&members](map_event&& event) {
+                          members.push_back(event.get_member().get_uuid());
+                      }),
+                    true,
+                    context.get_logger());
+    for (auto type :
+         { entry_event::type::CLEAR_ALL, entry_event::type::EVICT_ALL }) {
+        EXPECT_NO_THROW(entry_handler.handle_entry(boost::none,
+                                                   boost::none,
+                                                   boost::none,
+                                                   boost::none,
+                                                   static_cast<int32_t>(type),
+                                                   unknown,
+                                                   1));
+    }
+
+    EXPECT_EQ(std::vector<boost::uuids::uuid>(4, unknown), members);
+    client.shutdown().get();
+}
+
+class replicated_map_event_test : public ClientTest
+{
+protected:
+    using handler_t = protocol::codec::replicatedmap_addentrylistener_handler;
+
+    static std::shared_ptr<handler_t> create_handler(
+      spi::ClientContext& context,
+      const std::string& name,
+      entry_listener&& listener)
+    {
+        return std::make_shared<replicated_map::EntryEventHandler<handler_t>>(
+          name,
+          context.get_client_cluster_service(),
+          context.get_serialization_service(),
+          std::move(listener),
+          context.get_logger());
+    }
+
+    static void fire_clear_event(handler_t& handler, boost::uuids::uuid member)
+    {
+        handler.handle_entry(boost::none,
+                             boost::none,
+                             boost::none,
+                             boost::none,
+                             static_cast<int32_t>(entry_event::type::CLEAR_ALL),
+                             member,
+                             1);
+    }
+};
+
+TEST_F(replicated_map_event_test,
+       clear_event_of_an_unknown_member_should_be_delivered)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    auto unknown = context.random_uuid();
+    const std::string name("my_map");
+    std::vector<boost::uuids::uuid> members;
+    auto handler = create_handler(
+      context,
+      name,
+      entry_listener().on_map_cleared([&members](map_event&& event) {
+          members.push_back(event.get_member().get_uuid());
+      }));
+
+    EXPECT_NO_THROW(fire_clear_event(*handler, unknown));
+
+    EXPECT_EQ(std::vector<boost::uuids::uuid>(1, unknown), members);
+    client.shutdown().get();
+}
+
+// The proxy, and the name in it, can be gone when an event is handled.
+TEST_F(replicated_map_event_test, handler_should_keep_the_name_of_the_map)
+{
+    HazelcastServer server(default_server_factory());
+    hazelcast_client client{ new_client(get_config()).get() };
+    spi::ClientContext context(client);
+    std::string name("my_map");
+    std::string name_of_event;
+    auto handler = create_handler(
+      context,
+      name,
+      entry_listener().on_map_cleared([&name_of_event](map_event&& event) {
+          name_of_event = event.get_name();
+      }));
+
+    name = "freed!";
+    EXPECT_NO_THROW(fire_clear_event(*handler, context.random_uuid()));
+
+    EXPECT_EQ("my_map", name_of_event);
+    client.shutdown().get();
+}
+
 TEST_F(IssueTest, testListenerSubscriptionOnSingleServerRestart)
 {
     HazelcastServer server(default_server_factory());
@@ -2526,6 +2658,36 @@ TEST(ClientMessageTest, test_decode_sql_error)
 namespace hazelcast {
 namespace client {
 namespace test {
+
+TEST(MemberTest, every_constructor_should_set_the_address_and_the_uuid)
+{
+    // Not zero, so that a field that is not set shows. The uuid can show it
+    // only with Boost before 1.86, which the nightly builds use.
+    alignas(member) unsigned char memory[sizeof(member)];
+    auto fill = [&memory]() {
+        // volatile: the compiler may drop other writes before a placement new
+        volatile unsigned char* bytes = memory;
+        for (size_t i = 0; i < sizeof(memory); ++i) {
+            bytes[i] = 0xAB;
+        }
+    };
+    auto check = [&fill](member* m, int port, boost::uuids::uuid uuid) {
+        EXPECT_EQ(address("localhost", port), m->get_address());
+        EXPECT_EQ(uuid, m->get_uuid());
+        m->~member();
+        fill();
+    };
+    boost::uuids::uuid nil{};
+    boost::uuids::uuid uuid{};
+    uuid.data[0] = 1;
+    address with_port("localhost", 5701);
+
+    fill();
+    check(new (memory) member(), 0, nil);
+    check(new (memory) member(with_port), 5701, nil);
+    check(new (memory) member(uuid), 0, uuid);
+    check(new (memory) member(with_port, uuid, false, {}, {}), 5701, uuid);
+}
 
 TEST(hot_restart_test, test_membership_events)
 {
