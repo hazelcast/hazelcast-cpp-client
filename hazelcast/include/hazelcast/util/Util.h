@@ -98,6 +98,14 @@ int32_t HAZELCAST_API
 get_available_core_count();
 
 /**
+ * @return how often the system has taken the processor from the calling thread
+ * to run another one, since the thread started. Always 0 where the system does
+ * not tell: only Linux does.
+ */
+int64_t HAZELCAST_API
+times_pushed_off_its_processor();
+
+/**
  * The CPU time that the control groups of Linux allow a process, as containers
  * use them. Reads version 1 and 2.
  *

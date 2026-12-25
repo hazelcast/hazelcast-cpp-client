@@ -28,6 +28,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/thread/barrier.hpp>
+#include <boost/thread/latch.hpp>
 
 #include <gtest/gtest.h>
 
@@ -69,6 +70,7 @@
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/finally.h>
 #include <hazelcast/util/MurmurHash3.h>
+#include <hazelcast/util/read_section.h>
 #include <hazelcast/util/Util.h>
 
 #include "ClientTest.h"
@@ -3634,6 +3636,25 @@ TEST_F(IssueTest, dropping_the_last_copy_should_shut_down_with_reconnect_off)
     ASSERT_THROW(call_in_flight.get(), exception::hazelcast_client_not_active);
 }
 
+TEST_F(IssueTest, the_future_of_new_client_keeps_no_copy_of_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    // The shared state of the future lives as long as this object. Without it,
+    // the thread that new_client() started keeps the state until it ends,
+    // which is soon after the client is there, but not at a time that a test
+    // can choose.
+    auto created = new_client();
+    auto shut_down = std::make_shared<std::atomic<bool>>(false);
+    {
+        hazelcast_client hz(created.get());
+        hz.add_lifecycle_listener(lifecycle_listener().on_shutdown(
+          [shut_down]() { *shut_down = true; }));
+    }
+
+    // It was the only copy, so its destructor has shut the client down
+    ASSERT_TRUE(*shut_down);
+}
+
 TEST_F(IssueTest, dropping_the_last_copy_should_shut_down_while_reconnecting)
 {
     HazelcastServer server(default_server_factory());
@@ -4122,6 +4143,595 @@ TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
       [&ran]() { ran = true; }, std::chrono::milliseconds(1));
 
     ASSERT_TRUE(ran);
+}
+
+/// get_map() and the like of an object that the client has already
+class proxy_lookup_test : public ClientTest
+{
+protected:
+    /// The second call notes that the proxy is asked for again, so the calls
+    /// after it get the future of their thread
+    static std::shared_ptr<imap> ask_twice(hazelcast_client& client,
+                                           const std::string& name)
+    {
+        client.get_map(name).get();
+        return client.get_map(name).get();
+    }
+
+    /// Where the value of the future is: the same for two futures of one state
+    template<typename T>
+    static const void* value_place(
+      const boost::shared_future<std::shared_ptr<T>>& future)
+    {
+        return &future.get();
+    }
+
+    /// Whether the thread is given the future which is kept for its stripe
+    static bool gets_kept_future(hazelcast_client& client,
+                                 const std::string& name)
+    {
+        return value_place(client.get_map(name)) ==
+               value_place(client.get_map(name));
+    }
+
+    /// @return what a thread runs: an exception which leaves the body is
+    /// counted, where it would end the test binary
+    template<typename Body>
+    std::function<void()> counting_failures(Body body)
+    {
+        return [this, body]() {
+            try {
+                body();
+            } catch (...) {
+                ++failed_;
+            }
+        };
+    }
+
+    /// Sets the flag and joins the threads however the test ends
+    struct joined_at_end
+    {
+        std::atomic<bool>& done;
+        std::vector<std::thread>& threads;
+
+        ~joined_at_end()
+        {
+            done = true;
+            for (auto& each : threads) {
+                if (each.joinable()) {
+                    each.join();
+                }
+            }
+        }
+    };
+
+    std::atomic<int> failed_{ 0 };
+};
+
+TEST_F(proxy_lookup_test, a_thread_gets_the_same_future_again)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+
+    auto first = client.get_map(name);
+    auto second = client.get_map(name);
+
+    ASSERT_EQ(map.get(), first.get().get());
+    ASSERT_EQ(value_place(first), value_place(second));
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, the_pointers_of_a_thread_do_not_count_on_the_proxy)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+
+    std::vector<std::shared_ptr<imap>> more;
+    for (int i = 0; i < 10; ++i) {
+        more.push_back(client.get_map(name).get());
+    }
+
+    // They do not share the count of the proxy, which all threads would
+    // write to otherwise, and those of one thread share one. Not use_count():
+    // a thread of the client may still drop a reference of the creation.
+    for (const auto& each : more) {
+        ASSERT_EQ(map.get(), each.get());
+        ASSERT_TRUE(map.owner_before(each) || each.owner_before(map));
+        ASSERT_FALSE(more.front().owner_before(each) ||
+                     each.owner_before(more.front()));
+    }
+    // The proxy lives as long as one of them
+    std::weak_ptr<imap> weak = map;
+    map->destroy().get();
+    map.reset();
+    ASSERT_FALSE(weak.expired());
+    ASSERT_EQ(name, more.front()->get_name());
+}
+
+TEST_F(proxy_lookup_test, a_destroyed_proxy_is_not_given_out_again)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto old = ask_twice(client, name);
+    ASSERT_EQ(old.get(), client.get_map(name).get().get());
+
+    old->destroy().get();
+
+    auto fresh = ask_twice(client, name);
+    ASSERT_NE(old.get(), fresh.get());
+    ASSERT_EQ(fresh.get(), client.get_map(name).get().get());
+    fresh->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_proxy_is_not_given_out_after_shutdown)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    ask_twice(client, name);
+    auto before = client.get_map(name);
+    ASSERT_EQ(value_place(before), value_place(client.get_map(name)));
+
+    client.shutdown().get();
+
+    ASSERT_THROW(client.get_map(name).get(),
+                 exception::hazelcast_client_not_active);
+    ASSERT_EQ(name, before.get()->get_name());
+}
+
+// A future that does not keep the proxy alive would pass, too, unless
+// AddressSanitizer reports the use of the proxy
+TEST_F(proxy_lookup_test, a_future_can_be_read_after_the_client_is_destroyed)
+{
+    HazelcastServer server(default_server_factory());
+    boost::shared_future<std::shared_ptr<imap>> kept;
+    boost::future<std::string> continued;
+    const auto name = random_map_name();
+    {
+        auto client = new_client(get_config()).get();
+        ask_twice(client, name);
+        kept = client.get_map(name);
+        ASSERT_EQ(value_place(kept), value_place(client.get_map(name)));
+        continued = client.get_map(name).then(
+          boost::launch::deferred,
+          [](boost::shared_future<std::shared_ptr<imap>> f) {
+              return f.get()->get_name();
+          });
+        client.shutdown().get();
+    }
+
+    ASSERT_EQ(name, kept.get()->get_name());
+    ASSERT_EQ(name, continued.get());
+    // A continuation without a policy has no user executor to run on
+    ASSERT_EQ(name,
+              kept
+                .then([](boost::shared_future<std::shared_ptr<imap>> f) {
+                    return f.get()->get_name();
+                })
+                .get());
+}
+
+TEST_F(proxy_lookup_test, every_continuation_of_a_shared_future_runs_once)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    // All of them are continuations of the one future of this thread
+    ASSERT_TRUE(gets_kept_future(client, name));
+    // A continuation may run after a failed assertion has ended the test
+    auto runs = std::make_shared<std::atomic<int>>(0);
+    auto count = [runs, name]() {
+        return [runs, name](boost::shared_future<std::shared_ptr<imap>> f) {
+            ++*runs;
+            return f.get()->get_name() == name;
+        };
+    };
+
+    std::vector<boost::future<bool>> results;
+    for (int i = 0; i < 25; ++i) {
+        results.push_back(client.get_map(name).then(count()));
+        results.push_back(
+          client.get_map(name).then(boost::launch::sync, count()));
+        results.push_back(
+          client.get_map(name).then(boost::launch::async, count()));
+        results.push_back(
+          client.get_map(name).then(boost::launch::deferred, count()));
+    }
+
+    for (auto& each : results) {
+        // A deferred one runs when it is read
+        ASSERT_NE(boost::future_status::timeout,
+                  each.wait_for(boost::chrono::seconds(120)));
+        ASSERT_TRUE(each.get());
+    }
+    ASSERT_EQ(100, runs->load());
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_future_for_another_type_is_not_the_cached_one)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    const std::string service = imap::SERVICE_NAME;
+
+    auto as_map = manager.ready_proxy_future<imap>(service, name);
+    auto as_base = manager.ready_proxy_future<proxy::IMapImpl>(service, name);
+
+    ASSERT_TRUE(as_map.valid());
+    ASSERT_TRUE(as_base.valid());
+    ASSERT_EQ(value_place(as_map),
+              value_place(manager.ready_proxy_future<imap>(service, name)));
+    // The cached future is one of pointers to imap
+    ASSERT_NE(value_place(as_map), value_place(as_base));
+    ASSERT_EQ(static_cast<proxy::IMapImpl*>(map.get()), as_base.get().get());
+    ASSERT_FALSE(
+      manager.ready_proxy_future<imap>(service, random_map_name()).valid());
+    map->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_near_cached_map_has_a_future_of_its_thread_too)
+{
+    HazelcastServer server(default_server_factory());
+    const auto name = random_map_name();
+    auto config = get_config();
+    config.add_near_cache_config(config::near_cache_config(name));
+    auto client = new_client(std::move(config)).get();
+    auto map = ask_twice(client, name);
+
+    auto first = client.get_map(name);
+    auto second = client.get_map(name);
+
+    ASSERT_EQ(map.get(), first.get().get());
+    ASSERT_EQ(value_place(first), value_place(second));
+    ASSERT_NE(nullptr, map->get_local_map_stats().get_near_cache_stats());
+    map->put(1, 2).get();
+    auto value = first.get()->get<int, int>(1).get();
+    ASSERT_EQ(2, value.value());
+    map->destroy().get();
+    ASSERT_NE(map.get(), client.get_map(name).get().get());
+}
+
+// The lock of the creation gives all of them one proxy. What the threads do
+// beside it without a lock is checked by a run under ThreadSanitizer only.
+TEST_F(proxy_lookup_test, all_threads_get_the_proxy_which_one_of_them_creates)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    constexpr int THREADS = 8;
+    boost::barrier start(THREADS);
+    std::vector<std::vector<std::shared_ptr<imap>>> seen(THREADS);
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < THREADS; ++i) {
+        threads.emplace_back([&, i]() {
+            start.wait();
+            counting_failures([&]() {
+                for (int n = 0; n < 200; ++n) {
+                    seen[i].push_back(client.get_map(name).get());
+                }
+            })();
+        });
+    }
+    for (auto& each : threads) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, failed_.load());
+    auto map = client.get_map(name).get();
+    for (const auto& of_thread : seen) {
+        for (const auto& each : of_thread) {
+            ASSERT_EQ(map.get(), each.get());
+        }
+    }
+    map->destroy().get();
+}
+
+// A reader which is given a future or a proxy that was freed is found by
+// AddressSanitizer, a data race in the slots of the futures by a run under
+// ThreadSanitizer: the counts below stay as they are in both cases.
+TEST_F(proxy_lookup_test, threads_ask_while_the_proxy_is_destroyed_and_created)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    ask_twice(client, name);
+    std::atomic<bool> done{ false };
+    std::atomic<int> wrong{ 0 };
+    std::atomic<int> kept{ 0 };
+
+    std::vector<std::thread> readers;
+    joined_at_end at_end{ done, readers };
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back(counting_failures([&]() {
+            while (!done) {
+                auto future = client.get_map(name);
+                auto map = future.get();
+                if (!map || map->get_name() != name) {
+                    ++wrong;
+                }
+                if (value_place(future) == value_place(client.get_map(name))) {
+                    ++kept;
+                }
+            }
+        }));
+    }
+    for (int i = 0; i < 100; ++i) {
+        client.get_map(name).get()->destroy().get();
+    }
+    done = true;
+    for (auto& each : readers) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, failed_.load());
+    ASSERT_EQ(0, wrong.load());
+    // The readers had the futures of their stripes between the removals
+    ASSERT_LT(0, kept.load());
+    client.get_map(name).get()->destroy().get();
+}
+
+TEST_F(proxy_lookup_test, a_client_keeps_a_bounded_number_of_futures)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    constexpr auto STRIPES = spi::ProxyManager::FUTURE_STRIPES;
+    constexpr auto LIMIT = spi::ProxyManager::MAX_CACHED_FUTURES;
+    // One map more than the futures of all stripes are enough for
+    const auto maps = LIMIT / STRIPES + 1;
+    const auto prefix = random_map_name();
+    std::vector<std::shared_ptr<imap>> proxies;
+    for (std::size_t i = 0; i < maps; ++i) {
+        proxies.push_back(ask_twice(client, prefix + std::to_string(i)));
+    }
+    std::mutex mutex;
+    std::unordered_set<const void*> kept;
+    std::size_t not_kept = 0;
+    std::size_t wrong = 0;
+
+    // One after the other: each new thread has the next stripe
+    for (std::size_t t = 0; t < STRIPES; ++t) {
+        std::thread(counting_failures([&]() {
+            for (std::size_t i = 0; i < maps; ++i) {
+                const auto name = prefix + std::to_string(i);
+                auto first = client.get_map(name);
+                auto second = client.get_map(name);
+                std::lock_guard<std::mutex> guard(mutex);
+                if (first.get() != proxies[i] || second.get() != proxies[i]) {
+                    ++wrong;
+                }
+                if (value_place(first) == value_place(second)) {
+                    kept.insert(value_place(first));
+                } else {
+                    ++not_kept;
+                }
+            }
+        }))
+          .join();
+    }
+
+    ASSERT_EQ(0, failed_.load());
+    ASSERT_EQ(0U, wrong);
+    ASSERT_EQ(LIMIT, kept.size());
+    ASSERT_EQ(STRIPES * maps - LIMIT, not_kept);
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    ASSERT_EQ(LIMIT, manager.cached_future_count());
+    proxies.push_back(ask_twice(client, prefix));
+    ASSERT_FALSE(gets_kept_future(client, prefix));
+    ASSERT_EQ(LIMIT, manager.cached_future_count());
+
+    // The futures of a destroyed proxy make room for others
+    for (auto& each : proxies) {
+        each->destroy().get();
+    }
+    const auto keeps_a_future = [&]() {
+        const auto name = random_map_name();
+        auto map = ask_twice(client, name);
+        const auto is_kept = gets_kept_future(client, name);
+        map->destroy().get();
+        return is_kept;
+    };
+    // A removal beside a thread of the client which reads leaves its entry
+    // to the next removal, so each try makes one
+    ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT(true, keeps_a_future(), 20);
+    ASSERT_LE(manager.cached_future_count(), STRIPES);
+}
+
+TEST_F(proxy_lookup_test, the_threads_of_a_stripe_share_its_future)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    constexpr auto STRIPES = spi::ProxyManager::FUTURE_STRIPES;
+    const auto name = random_map_name();
+    ask_twice(client, name);
+
+    // One after the other: thread STRIPES has the stripe of thread 0 again
+    std::vector<boost::shared_future<std::shared_ptr<imap>>> one_by_one;
+    for (std::size_t t = 0; t <= STRIPES; ++t) {
+        std::thread(counting_failures(
+                      [&]() { one_by_one.push_back(client.get_map(name)); }))
+          .join();
+    }
+    ASSERT_EQ(0, failed_.load());
+    std::unordered_set<const void*> places;
+    for (const auto& each : one_by_one) {
+        places.insert(value_place(each));
+    }
+    ASSERT_EQ(value_place(one_by_one.front()), value_place(one_by_one.back()));
+    ASSERT_EQ(STRIPES, places.size());
+    ASSERT_EQ(STRIPES, manager.cached_future_count());
+
+    // Two threads of each stripe at the same time. For a map which was asked
+    // for twice both may add the future of the stripe, and one of them is
+    // first. For a map which was asked for once, several may note that it is
+    // asked for again, and the futures which the first ones get must stay.
+    constexpr std::size_t THREADS = 2 * STRIPES;
+    constexpr std::size_t MAPS = 20;
+    std::vector<std::string> asked_twice, asked_once;
+    for (std::size_t m = 0; m < MAPS; ++m) {
+        asked_twice.push_back(random_map_name());
+        ask_twice(client, asked_twice.back());
+        asked_once.push_back(random_map_name());
+        client.get_map(asked_once.back()).get();
+    }
+    using futures = std::vector<boost::shared_future<std::shared_ptr<imap>>>;
+    std::vector<futures> of_twice(THREADS, futures(MAPS));
+    std::vector<futures> of_once(THREADS, futures(MAPS));
+    std::vector<futures> of_once_later(THREADS, futures(MAPS));
+    boost::barrier start(THREADS);
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < THREADS; ++t) {
+        threads.emplace_back([&, t]() {
+            for (std::size_t m = 0; m < MAPS; ++m) {
+                start.wait();
+                counting_failures(
+                  [&]() { of_twice[t][m] = client.get_map(asked_twice[m]); })();
+                start.wait();
+                counting_failures([&]() {
+                    client.get_map(asked_once[m]);
+                    of_once[t][m] = client.get_map(asked_once[m]);
+                })();
+                start.wait();
+                counting_failures([&]() {
+                    of_once_later[t][m] = client.get_map(asked_once[m]);
+                })();
+            }
+        });
+    }
+    for (auto& each : threads) {
+        each.join();
+    }
+
+    ASSERT_EQ(0, failed_.load());
+    for (std::size_t m = 0; m < MAPS; ++m) {
+        std::unordered_set<const void*> of_map_twice, of_map_once;
+        for (std::size_t t = 0; t < THREADS; ++t) {
+            of_map_twice.insert(value_place(of_twice[t][m]));
+            of_map_once.insert(value_place(of_once_later[t][m]));
+            ASSERT_EQ(value_place(of_once[t][m]),
+                      value_place(of_once_later[t][m]));
+        }
+        ASSERT_EQ(STRIPES, of_map_twice.size());
+        ASSERT_EQ(STRIPES, of_map_once.size());
+    }
+    // The thread which was second gave back what it had reserved
+    ASSERT_EQ(STRIPES * (1 + 2 * MAPS), manager.cached_future_count());
+}
+
+/// Threads which have read and stay. The more a process has, the more rarely
+/// a removal looks for what it may free, unless it is told to.
+class idle_reader_threads
+{
+public:
+    explicit idle_reader_threads(std::size_t count)
+      : reading_(count)
+    {
+        for (std::size_t i = 0; i < count; ++i) {
+            threads_.emplace_back([this]() {
+                {
+                    util::read_section section;
+                }
+                reading_.count_down();
+                stop_.wait();
+            });
+        }
+        reading_.wait();
+    }
+
+    ~idle_reader_threads()
+    {
+        stop_.count_down();
+        for (auto& each : threads_) {
+            each.join();
+        }
+    }
+
+private:
+    boost::latch reading_;
+    boost::latch stop_{ 1 };
+    std::vector<std::thread> threads_;
+};
+
+TEST_F(proxy_lookup_test, a_destroyed_proxy_is_freed_with_its_futures)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    auto& manager = spi::ClientContext(client).get_proxy_manager();
+    idle_reader_threads readers(64);
+    std::vector<std::weak_ptr<imap>> destroyed;
+
+    for (int i = 0; i < 8; ++i) {
+        const auto name = random_map_name();
+        auto map = ask_twice(client, name);
+        ASSERT_TRUE(gets_kept_future(client, name));
+        destroyed.push_back(map);
+        map->destroy().get();
+    }
+    // A removal beside a thread of the client which reads leaves its entry
+    // to the next one
+    ask_twice(client, random_map_name())->destroy().get();
+
+    // The leak check of the sanitizer is off in the builds of the tests, and
+    // a future which is not freed keeps its proxy
+    for (const auto& each : destroyed) {
+        ASSERT_TRUE_EVENTUALLY(each.expired());
+    }
+    ASSERT_EQ(0U, manager.cached_future_count());
+}
+
+TEST_F(proxy_lookup_test, the_futures_of_a_thread_do_not_keep_a_proxy_for_ever)
+{
+    HazelcastServer server(default_server_factory());
+    std::weak_ptr<imap> shut_down;
+    {
+        auto client = new_client(get_config()).get();
+        const auto name = random_map_name();
+        auto map = ask_twice(client, name);
+        ASSERT_TRUE(gets_kept_future(client, name));
+        shut_down = map;
+        client.shutdown().get();
+    }
+
+    // The leak check of the sanitizer is off in the builds of the tests
+    ASSERT_TRUE_EVENTUALLY(shut_down.expired());
+}
+
+TEST_F(proxy_lookup_test, objects_of_one_name_are_told_apart_by_their_service)
+{
+    HazelcastServer server(default_server_factory());
+    auto client = new_client(get_config()).get();
+    const auto name = random_map_name();
+    auto map = ask_twice(client, name);
+    client.get_queue(name).get();
+    auto queue = client.get_queue(name).get();
+
+    auto map_again = client.get_map(name);
+    auto queue_again = client.get_queue(name);
+
+    ASSERT_EQ(map.get(), map_again.get().get());
+    ASSERT_EQ(queue.get(), queue_again.get().get());
+    ASSERT_NE(static_cast<const void*>(map.get()),
+              static_cast<const void*>(queue.get()));
+    ASSERT_EQ(value_place(map_again), value_place(client.get_map(name)));
+    ASSERT_EQ(value_place(queue_again), value_place(client.get_queue(name)));
+
+    // One is destroyed, the other one stays
+    queue->destroy().get();
+    ASSERT_EQ(value_place(map_again), value_place(client.get_map(name)));
+    auto new_queue = client.get_queue(name).get();
+    ASSERT_NE(queue.get(), new_queue.get());
+    new_queue->destroy().get();
+    map->destroy().get();
 }
 
 TEST_F(IssueTest, testIssue753)
@@ -4685,6 +5295,117 @@ TEST(ClientMessageTest, a_response_entry_has_the_fields_of_the_header)
     ASSERT_EQ(msg, entry.message);
 }
 
+namespace {
+/// Whether the bytes of the first buffer are a part of the message object
+bool
+has_its_bytes_inside(const protocol::ClientMessage& msg)
+{
+    const auto bytes =
+      reinterpret_cast<std::uintptr_t>(msg.get_buffer()[0].data());
+    const auto object = reinterpret_cast<std::uintptr_t>(&msg);
+    return bytes >= object && bytes < object + sizeof(msg);
+}
+} // namespace
+
+// A request with a key and no value needs no block beside its invocation
+TEST(ClientMessageTest, a_short_message_is_kept_in_the_message_itself)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+    std::memset(msg.wr_ptr(20), 2, 20);
+
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(120U, msg.get_buffer()[0].size());
+    ASSERT_TRUE(has_its_bytes_inside(msg));
+
+    // A copy and a message it is moved to have the bytes at their own place
+    protocol::ClientMessage copy(msg);
+    protocol::ClientMessage moved(std::move(msg));
+    for (const auto* each : { &copy, &moved }) {
+        ASSERT_TRUE(has_its_bytes_inside(*each));
+        ASSERT_EQ(1U, each->get_buffer().size());
+        ASSERT_EQ(120U, each->get_buffer()[0].size());
+        ASSERT_EQ(1, each->get_buffer()[0][0]);
+        ASSERT_EQ(1, each->get_buffer()[0][99]);
+        ASSERT_EQ(2, each->get_buffer()[0][100]);
+        ASSERT_EQ(2, each->get_buffer()[0][119]);
+    }
+}
+
+TEST(ClientMessageTest, the_bytes_inside_and_the_first_block_have_their_limits)
+{
+    constexpr auto INSIDE = protocol::ClientMessage::INLINE_DATA_SIZE;
+    constexpr auto BLOCK = protocol::ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+
+    protocol::ClientMessage fits;
+    fits.wr_ptr(INSIDE);
+    ASSERT_TRUE(has_its_bytes_inside(fits));
+    ASSERT_EQ(INSIDE, fits.get_buffer()[0].size());
+
+    protocol::ClientMessage too_long;
+    too_long.wr_ptr(INSIDE + 1);
+    ASSERT_FALSE(has_its_bytes_inside(too_long));
+    ASSERT_EQ(1U, too_long.get_buffer().size());
+
+    protocol::ClientMessage fills_block;
+    fills_block.wr_ptr(100);
+    fills_block.wr_ptr(BLOCK - 100);
+    ASSERT_EQ(1U, fills_block.get_buffer().size());
+    ASSERT_EQ(BLOCK, fills_block.get_buffer()[0].size());
+
+    protocol::ClientMessage beyond_block;
+    beyond_block.wr_ptr(100);
+    beyond_block.wr_ptr(BLOCK - 99);
+    ASSERT_EQ(2U, beyond_block.get_buffer().size());
+    ASSERT_LE(beyond_block.get_buffer()[0].capacity(), INSIDE);
+    ASSERT_EQ(100U, beyond_block.get_buffer()[0].size());
+    ASSERT_EQ(BLOCK - 99, beyond_block.get_buffer()[1].size());
+}
+
+TEST(ClientMessageTest, a_message_that_outgrows_itself_stays_in_one_buffer)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+    ASSERT_TRUE(has_its_bytes_inside(msg));
+
+    std::memset(msg.wr_ptr(500), 2, 500);
+
+    ASSERT_FALSE(has_its_bytes_inside(msg));
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(600U, msg.get_buffer()[0].size());
+    ASSERT_EQ(1, msg.get_buffer()[0][0]);
+    ASSERT_EQ(1, msg.get_buffer()[0][99]);
+    ASSERT_EQ(2, msg.get_buffer()[0][100]);
+    ASSERT_EQ(2, msg.get_buffer()[0][599]);
+
+    // The block has room for what a request usually has
+    const auto* block = msg.get_buffer()[0].data();
+    std::memset(msg.wr_ptr(400), 3, 400);
+    ASSERT_EQ(1U, msg.get_buffer().size());
+    ASSERT_EQ(block, msg.get_buffer()[0].data());
+    ASSERT_EQ(2, msg.get_buffer()[0][599]);
+    ASSERT_EQ(3, msg.get_buffer()[0][999]);
+}
+
+// The value goes to the buffer which the thread keeps for long values
+TEST(ClientMessageTest, a_long_value_after_a_short_message_has_its_own_buffer)
+{
+    protocol::ClientMessage msg;
+    std::memset(msg.wr_ptr(100), 1, 100);
+
+    std::memset(msg.wr_ptr(3000), 2, 3000);
+
+    ASSERT_EQ(2U, msg.get_buffer().size());
+    ASSERT_EQ(100U, msg.get_buffer()[0].size());
+    ASSERT_LE(msg.get_buffer()[0].capacity(),
+              protocol::ClientMessage::INLINE_DATA_SIZE);
+    ASSERT_EQ(1, msg.get_buffer()[0][0]);
+    ASSERT_EQ(1, msg.get_buffer()[0][99]);
+    ASSERT_EQ(3000U, msg.get_buffer()[1].size());
+    ASSERT_EQ(2, msg.get_buffer()[1][0]);
+    ASSERT_EQ(2, msg.get_buffer()[1][2999]);
+}
+
 TEST(ClientMessageTest, a_cleared_message_has_room_for_one_as_long)
 {
     protocol::ClientMessage msg;
@@ -4743,6 +5464,10 @@ TEST(ClientMessageTest, a_thread_reuses_the_long_buffer_of_a_message_it_freed)
     ASSERT_EQ(2U, second->get_buffer().size());
     ASSERT_EQ(2000U, second->get_buffer()[1].size());
     ASSERT_EQ(2, second->get_buffer()[1][1999]);
+    // With swap() in place of the assignment which takes the buffer of the
+    // thread, this fails with Boost 1.83 only: there, swap() called on an
+    // empty buffer that has its bytes inside leaves the block of the other
+    // one where it is. Later versions move the block.
     ASSERT_GE(second->get_buffer()[1].capacity(), 5000U);
 
     // a thread keeps one buffer, and this one is in use
@@ -4984,6 +5709,40 @@ TEST(ClientMessageTest, the_buffers_of_a_response_with_many_frames_double)
             ASSERT_EQ(static_cast<hazelcast::byte>(i), frame[4]);
         }
     }
+}
+
+// Only the first buffer of a message has room for a few bytes without a
+// block. Each later one is a block, or every short piece would get its own.
+TEST(ClientMessageTest, a_request_with_many_short_entries_has_few_buffers)
+{
+    constexpr auto BLOCK = protocol::ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+    constexpr size_t LONGEST_FRAME =
+      protocol::ClientMessage::SIZE_OF_FRAME_LENGTH_AND_FLAGS + 50;
+    std::vector<
+      std::pair<serialization::pimpl::data, serialization::pimpl::data>>
+      entries;
+    for (int i = 0; i < 1000; ++i) {
+        std::vector<hazelcast::byte> key(20), value(50);
+        key[8] = static_cast<hazelcast::byte>(i);
+        value[8] = static_cast<hazelcast::byte>(i >> 8);
+        entries.emplace_back(serialization::pimpl::data(std::move(key)),
+                             serialization::pimpl::data(std::move(value)));
+    }
+
+    auto msg = protocol::codec::map_putall_encode("map", entries, true);
+
+    // 82 KB. A block is full when the next frame has no room in it.
+    ASSERT_GT(msg.size(), 80U * 1000);
+    ASSERT_LE(msg.get_buffer().size(),
+              msg.size() / (BLOCK - LONGEST_FRAME) + 1);
+    for (const auto& each : msg.get_buffer()) {
+        ASSERT_GE(each.capacity(), BLOCK);
+    }
+
+    msg.wrap_for_read();
+    msg.skip_frame();
+    ASSERT_EQ("map", msg.get<std::string>());
+    ASSERT_EQ(entries, (msg.get<decltype(entries)>()));
 }
 
 TEST(ClientMessageTest, a_request_with_many_values_has_few_buffers)

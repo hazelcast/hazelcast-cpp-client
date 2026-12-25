@@ -296,11 +296,23 @@ public:
     ClientMessage& operator=(const ClientMessage&) = default;
     ClientMessage& operator=(ClientMessage&&) = default;
 
+    /**
+     * A message of up to this many bytes is kept in the message object
+     * itself: a request with a key and no value, or a response without a
+     * value. Such a request needs no block of its own beside its invocation,
+     * which the thread that runs a continuation would have to free.
+     *
+     * So the bytes of a message move when it grows beyond them, and when the
+     * message itself is moved: a pointer to them is to be used before
+     * anything else is added.
+     */
+    static constexpr size_t INLINE_DATA_SIZE = 128;
+
     // Most messages fit in one block, which then needs no allocation of its
     // own besides the bytes.
     /// The bytes of one or more frames. Not a std::vector, which can grow
     /// only by filling the new bytes with zeros.
-    using frame_buffer = boost::container::vector<byte>;
+    using frame_buffer = boost::container::small_vector<byte, INLINE_DATA_SIZE>;
     using buffer_type = boost::container::small_vector<frame_buffer, 1>;
 
     const buffer_type& get_buffer() const { return data_buffer_; }
@@ -357,9 +369,11 @@ public:
     }
 
     /**
-     * Adds a buffer with room for the bytes. A buffer longer than the expected
-     * block is the one which this thread kept from a message it freed, if
-     * that one is long enough.
+     * Makes room for the bytes at the end of the last buffer. A message which
+     * outgrows its own bytes moves into a block, so it stays in one buffer.
+     * Otherwise a buffer is added: one longer than the expected block is the
+     * one which this thread kept from a message it freed, if that one is long
+     * enough.
      */
     void add_buffer(size_t bytes_to_reserve);
 

@@ -77,15 +77,22 @@ public:
                                                int core_count);
 
     /**
-     * @param elapsed the time in which a response thread took its responses
-     * @param taken how many it took
-     * @param spin how long a response thread waits awake
-     * @return whether they came, on average, less than a tenth of the wait
-     * apart: only then the thread waits awake for the next ones
+     * Whether a response thread waits awake for its next responses. It does
+     * while they come close together: then to sleep and to be woken costs more
+     * than the wait. And only while it keeps its processor: a thread that the
+     * system pushes off runs where all processors are in use, and there the
+     * wait takes the time which the calling threads need.
+     *
+     * @param spin how long the thread waits awake at most
+     * @param elapsed the time in which the thread took the responses
+     * @param taken the number of these responses
+     * @param pushed_off how often the system took the processor from the
+     * thread in that time
      */
-    static bool come_close_together(std::chrono::nanoseconds elapsed,
-                                    int64_t taken,
-                                    std::chrono::microseconds spin);
+    static bool waits_awake(std::chrono::microseconds spin,
+                            std::chrono::nanoseconds elapsed,
+                            int64_t taken,
+                            int64_t pushed_off);
 
     void start();
 

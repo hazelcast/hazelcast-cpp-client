@@ -120,7 +120,8 @@ public:
     boost::shared_future<std::shared_ptr<T>> get_distributed_object(
       const std::string& name)
     {
-        return proxy_manager_.get_or_create_proxy<T>(T::SERVICE_NAME, name);
+        return proxy_manager_.get_or_create_proxy<T>(service_name_of<T>(),
+                                                     name);
     }
 
     /**
@@ -215,6 +216,14 @@ public:
     bool should_check_urgent_invocations() const;
 
 private:
+    /// T::SERVICE_NAME as a string, which a call would have to allocate
+    template<typename T>
+    static const std::string& service_name_of()
+    {
+        static const std::string name(T::SERVICE_NAME);
+        return name;
+    }
+
     client_config client_config_;
     client_properties client_properties_;
     spi::ClientContext client_context_;

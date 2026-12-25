@@ -2721,7 +2721,7 @@ Following are the descriptions of all configuration elements:
   - `OBJECT`: Data will be stored in deserialized form.
  - `set_invalidate_on_change`: Specifies whether the cached entries are evicted when the entries are updated or removed in members. Its default value is true.
  - `set_time_to_live_seconds`: Maximum number of seconds for each entry to stay in the Near Cache. Entries that are older than this period are automatically evicted from the Near Cache. Regardless of the eviction policy used, `timeToLiveSeconds` still applies. Any integer between 0 and `INT32_MAX`. 0 means infinite. Its default value is 0.
- - `set_max_idle_seconds`: Maximum number of seconds each entry can stay in the Near Cache as untouched (not read). Entries that are not read more than this period are removed from the Near Cache. Any integer between 0 and `INT32_MAX`. 0 means infinite. Its default value is 0. 
+ - `set_max_idle_seconds`: Maximum number of seconds each entry can stay in the Near Cache as untouched (not read). Entries that are not read more than this period are removed from the Near Cache. An entry that was read can stay up to one second longer. Any integer between 0 and `INT32_MAX`. 0 means infinite. Its default value is 0. 
  - `set_eviction_config`: Eviction policy configuration. The following can be set on this config:
     - `set_eviction`: Specifies the eviction behavior when you use High-Density Memory Store for your Near Cache. It has the following attributes:
         - `set_eviction_policy`: Eviction policy configuration. Available values are as follows:

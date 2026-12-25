@@ -40,6 +40,7 @@ const std::string ClientTypes::CPP = "CPP";
 
 constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
 constexpr size_t ClientMessage::LARGEST_REUSED_LENGTH;
+constexpr size_t ClientMessage::INLINE_DATA_SIZE;
 constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{
@@ -106,18 +107,32 @@ ClientMessage::leave_last_buffer_to_thread()
     if (last.capacity() > spare.buffer.capacity() &&
         last.capacity() <= LARGEST_SPARE_BUFFER) {
         last.clear();
-        last.swap(spare.buffer);
+        spare.buffer = std::move(last);
     }
 }
 
 void
 ClientMessage::add_buffer(size_t bytes_to_reserve)
 {
+    if (data_buffer_.size() == 1 &&
+        data_buffer_[0].capacity() <= INLINE_DATA_SIZE &&
+        data_buffer_[0].size() + bytes_to_reserve <= EXPECTED_DATA_BLOCK_SIZE) {
+        data_buffer_[0].reserve(EXPECTED_DATA_BLOCK_SIZE);
+        return;
+    }
     data_buffer_.emplace_back();
+    // Only the first bytes of a message stay inside it. A later buffer with
+    // room for 128 bytes would make a buffer of each short piece of a long
+    // request.
+    if (data_buffer_.size() == 1 && bytes_to_reserve <= INLINE_DATA_SIZE) {
+        return;
+    }
     if (bytes_to_reserve > EXPECTED_DATA_BLOCK_SIZE &&
         !spare_buffer_destroyed &&
         spare.buffer.capacity() >= bytes_to_reserve) {
-        data_buffer_.back().swap(spare.buffer);
+        // Not swap(): with Boost 1.83, swap() called on an empty buffer that
+        // has its bytes inside leaves the block of the other one where it is
+        data_buffer_.back() = std::move(spare.buffer);
     } else {
         data_buffer_.back().reserve(
           (std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));

@@ -426,25 +426,66 @@ TEST(ResponseThreadSpinTest, is_chosen_unless_it_is_configured)
     ASSERT_EQ(us(100), spin(-1, 0));
 }
 
-TEST(ResponseThreadSpinTest, is_used_if_the_responses_come_close_together)
+TEST(ResponseThreadSpinTest, waits_awake_while_responses_come_close_together)
 {
     using us = std::chrono::microseconds;
-    using ns = std::chrono::nanoseconds;
-    auto close = &spi::impl::ClientResponseHandler::come_close_together;
-    const ns window = std::chrono::milliseconds(4);
-
-    // 10 us and 8 us apart, with a wait of 100 us
-    ASSERT_FALSE(close(window, 400, us(100)));
-    ASSERT_TRUE(close(window, 500, us(100)));
-    // Never without a wait
-    ASSERT_FALSE(close(window, 1000 * 1000, us(0)));
+    using ms = std::chrono::milliseconds;
+    auto waits = &spi::impl::ClientResponseHandler::waits_awake;
+    // A gap of 10 us at most between two responses
+    ASSERT_TRUE(waits(us(100), ms(4), 401, 0));
+    ASSERT_FALSE(waits(us(100), ms(4), 400, 0));
+    ASSERT_FALSE(waits(us(100), ms(4), 0, 0));
+    ASSERT_FALSE(waits(us(0), ms(4), 100000, 0));
     // A wait of less than ten microseconds is a wait as well: 80 ns apart
     for (int micros = 1; micros < 10; ++micros) {
-        ASSERT_TRUE(close(window, 50 * 1000, us(micros))) << micros;
+        ASSERT_TRUE(waits(us(micros), ms(4), 50 * 1000, 0)) << micros;
     }
     // 800 ns apart, with a tenth of the wait at 500 ns
-    ASSERT_FALSE(close(window, 5000, us(5)));
+    ASSERT_FALSE(waits(us(5), ms(4), 5000, 0));
 }
+
+TEST(ResponseThreadSpinTest, does_not_wait_awake_when_pushed_off_its_processor)
+{
+    using us = std::chrono::microseconds;
+    using ms = std::chrono::milliseconds;
+    auto waits = &spi::impl::ClientResponseHandler::waits_awake;
+    ASSERT_TRUE(waits(us(100), ms(4), 4000, 0));
+    ASSERT_FALSE(waits(us(100), ms(4), 4000, 1));
+    ASSERT_FALSE(waits(us(100), ms(4), 4000, 50));
+}
+
+#ifdef __linux__
+TEST(ResponseThreadSpinTest, counts_how_often_a_thread_is_pushed_off)
+{
+    // Two busy threads on one core: the system takes it from each of them
+    // for the other one
+    std::atomic<bool> counted{ false };
+    auto busy = [&counted]() {
+        cpu_set_t cores;
+        ASSERT_EQ(0, sched_getaffinity(0, sizeof(cores), &cores));
+        int first = 0;
+        while (!CPU_ISSET(first, &cores)) {
+            ++first;
+        }
+        CPU_ZERO(&cores);
+        CPU_SET(first, &cores);
+        ASSERT_EQ(0, sched_setaffinity(0, sizeof(cores), &cores));
+
+        auto before = hazelcast::util::times_pushed_off_its_processor();
+        auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!counted && std::chrono::steady_clock::now() < deadline) {
+            if (hazelcast::util::times_pushed_off_its_processor() > before) {
+                counted = true;
+            }
+        }
+    };
+    std::thread other(busy);
+    std::thread(busy).join();
+    other.join();
+    ASSERT_TRUE(counted);
+}
+#endif
 
 TEST(UserExecutorSizeTest, is_two_for_each_core_and_at_least_eight)
 {

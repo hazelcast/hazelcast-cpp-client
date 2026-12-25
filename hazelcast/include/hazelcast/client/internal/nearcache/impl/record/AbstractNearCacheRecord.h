@@ -88,9 +88,12 @@ public:
 
     void set_access_time(int64_t access_time) override
     {
-        // Every read of a popular key comes here. Within one millisecond the
-        // time is the same, and then the threads can share the cache line.
-        if (access_time_.load(std::memory_order_relaxed) != access_time) {
+        // Every read of a popular key comes here. As long as no thread writes,
+        // the threads share the cache line of the record. So the time is
+        // written once a second. The Java client keeps it in seconds, too.
+        const int64_t last = access_time_.load(std::memory_order_relaxed);
+        if (last == NearCacheRecord<V>::TIME_NOT_SET || access_time < last ||
+            access_time - last >= ACCESS_TIME_PRECISION_MILLIS) {
             access_time_.store(access_time, std::memory_order_relaxed);
         }
     }
@@ -120,7 +123,12 @@ public:
     {
         if (max_idle_milli_seconds > 0) {
             if (access_time_ > NearCacheRecord<V>::TIME_NOT_SET) {
-                return access_time_ + max_idle_milli_seconds < now;
+                // The last read can be later than the time that was written.
+                // A record that is read must not expire, so it may stay a
+                // second longer.
+                return access_time_ + (ACCESS_TIME_PRECISION_MILLIS - 1) +
+                         max_idle_milli_seconds <
+                       now;
             } else {
                 return creation_time_ + max_idle_milli_seconds < now;
             }
@@ -142,6 +150,11 @@ public:
     }
 
 protected:
+    enum : int64_t
+    {
+        ACCESS_TIME_PRECISION_MILLIS = 1000
+    };
+
     std::shared_ptr<V> value_;
     int64_t creation_time_;
     int64_t sequence_;

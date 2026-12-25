@@ -4658,6 +4658,31 @@ TEST_F(client_invocation_test, keeps_a_request_given_by_reference_inside)
     client.shutdown().get();
 }
 
+// The thread which runs a continuation frees what the calling thread
+// allocated, so a call without a value takes one block for both
+TEST_F(client_invocation_test, keeps_the_bytes_of_a_short_request_inside)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+
+    auto request = protocol::codec::client_ping_encode();
+    const auto length = request.get_buffer()[0].size();
+    ASSERT_LE(length, protocol::ClientMessage::INLINE_DATA_SIZE);
+    auto invocation =
+      spi::impl::ClientInvocation::create(context, request, "ping");
+    auto message = invocation->get_client_message();
+
+    ASSERT_EQ(1U, message->get_buffer().size());
+    ASSERT_EQ(length, message->get_buffer()[0].size());
+    const auto first_byte = reinterpret_cast<std::uintptr_t>(invocation.get());
+    const auto bytes_at =
+      reinterpret_cast<std::uintptr_t>(message->get_buffer()[0].data());
+    ASSERT_GE(bytes_at, first_byte);
+    ASSERT_LT(bytes_at, first_byte + sizeof(spi::impl::ClientInvocation));
+
+    client.shutdown().get();
+}
+
 // A retry can come while the request of the attempt before is still in the
 // queue of a connection
 TEST_F(client_invocation_test, a_call_lends_its_queue_entry_once_at_a_time)
@@ -5613,6 +5638,34 @@ TEST(sharded_map_test, removals_beside_many_readers_free_the_values_in_groups)
     ASSERT_GT(500U, most);
 }
 
+TEST(sharded_map_test, a_removal_which_frees_now_does_not_wait_for_others)
+{
+    const int count = 12;
+    idle_readers readers(200);
+    util::sharded_map<int, int> map;
+    std::vector<std::weak_ptr<int>> values;
+    for (int i = 0; i < count; ++i) {
+        auto value = std::make_shared<int>(i);
+        values.push_back(value);
+        map.put(i, std::move(value));
+    }
+
+    for (int i = 0; i < count - 2; ++i) {
+        map.remove(i, true);
+        ASSERT_TRUE(values[i].expired());
+    }
+
+    // Beside a thread which reads, the value stays for the next removal
+    {
+        util::read_section section;
+        map.remove(count - 2, true);
+        ASSERT_FALSE(values[count - 2].expired());
+    }
+    map.remove(count - 1, true);
+    ASSERT_TRUE(values[count - 2].expired());
+    ASSERT_TRUE(values[count - 1].expired());
+}
+
 TEST(sharded_map_test, is_read_while_other_threads_write)
 {
     const int keys = 500;
@@ -6113,6 +6166,52 @@ TEST(sharded_map_test, counts_the_entries_which_threads_add_and_remove)
 
     ASSERT_EQ(static_cast<size_t>(threads * keys_per_thread / 2), map.size());
     ASSERT_EQ(map.size(), map.entry_set().size());
+}
+
+namespace {
+using near_cache_record =
+  internal::nearcache::impl::record::NearCacheDataRecord;
+
+std::unique_ptr<near_cache_record>
+create_near_cache_record(int64_t creation_time)
+{
+    return std::unique_ptr<near_cache_record>(
+      new near_cache_record(std::make_shared<serialization::pimpl::data>(),
+                            creation_time,
+                            near_cache_record::TIME_NOT_SET));
+}
+} // namespace
+
+TEST(near_cache_record_test, writes_the_access_time_once_a_second)
+{
+    auto record = create_near_cache_record(10000);
+    record->set_access_time(10300);
+    ASSERT_EQ(10300, record->get_last_access_time());
+    record->set_access_time(11299);
+    ASSERT_EQ(10300, record->get_last_access_time());
+    record->set_access_time(11300);
+    ASSERT_EQ(11300, record->get_last_access_time());
+
+    // The clock was set back
+    record->set_access_time(9000);
+    ASSERT_EQ(9000, record->get_last_access_time());
+}
+
+TEST(near_cache_record_test, is_not_idle_before_its_time)
+{
+    const int64_t max_idle = 1000;
+    auto record = create_near_cache_record(10000);
+    // Not read yet
+    ASSERT_FALSE(record->is_idle_at(max_idle, 11000));
+    ASSERT_TRUE(record->is_idle_at(max_idle, 11001));
+
+    // The second read is not written
+    record->set_access_time(10000);
+    record->set_access_time(10999);
+    ASSERT_FALSE(record->is_idle_at(max_idle, 11999));
+    ASSERT_TRUE(record->is_idle_at(max_idle, 12000));
+
+    ASSERT_FALSE(record->is_idle_at(0, 100000));
 }
 
 /**

@@ -184,6 +184,21 @@ hazelcast_client::get_local_endpoint() const
 
 hazelcast_client::~hazelcast_client() = default;
 
+hazelcast_client::hazelcast_client(const hazelcast_client& other) = default;
+
+hazelcast_client&
+hazelcast_client::operator=(const hazelcast_client& other) = default;
+
+// Without these a future of new_client() kept a copy of the client after
+// get(), for as long as its shared state lived. The thread that Boost started
+// for new_client() holds that state until it ends. An application that
+// destroyed its client before then did not shut it down: that thread did,
+// later.
+hazelcast_client::hazelcast_client(hazelcast_client&& other) noexcept = default;
+
+hazelcast_client&
+hazelcast_client::operator=(hazelcast_client&& other) noexcept = default;
+
 cp::cp_subsystem&
 hazelcast_client::get_cp_subsystem()
 {
@@ -483,27 +498,22 @@ template<>
 boost::shared_future<std::shared_ptr<imap>>
 hazelcast_client_instance_impl::get_distributed_object(const std::string& name)
 {
-    auto nearCacheConfig = client_config_.get_near_cache_config(name);
-    if (nearCacheConfig) {
-        return spi::impl::on_user_executor(
-                 proxy_manager_
-                   .get_or_create_proxy<
-                     map::NearCachedClientMapProxy<serialization::pimpl::data,
-                                                   serialization::pimpl::data>>(
-                     imap::SERVICE_NAME, name)
-                   .then(boost::launch::sync,
-                         [=](boost::shared_future<
-                             std::shared_ptr<map::NearCachedClientMapProxy<
-                               serialization::pimpl::data,
-                               serialization::pimpl::data>>> f) {
-                             return std::static_pointer_cast<imap>(f.get());
-                         }),
-                 execution_service_->share_user_executor())
-          .share();
-    } else {
-        return proxy_manager_.get_or_create_proxy<imap>(imap::SERVICE_NAME,
-                                                        name);
+    // A proxy that exists was made as the configuration said, with or without
+    // a near cache: the configuration is not looked up again
+    auto ready =
+      proxy_manager_.ready_proxy_future<imap>(service_name_of<imap>(), name);
+    if (ready.valid()) {
+        return ready;
     }
+    if (client_config_.get_near_cache_config(name)) {
+        return proxy_manager_.get_or_create_proxy<
+          imap,
+          map::NearCachedClientMapProxy<serialization::pimpl::data,
+                                        serialization::pimpl::data>>(
+          service_name_of<imap>(), name);
+    }
+    return proxy_manager_.get_or_create_proxy<imap>(service_name_of<imap>(),
+                                                    name);
 }
 
 const std::shared_ptr<logger>&

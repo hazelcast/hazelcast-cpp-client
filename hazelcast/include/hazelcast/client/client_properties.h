@@ -255,8 +255,10 @@ public:
      * sleeps. A thread that is awake takes the next response at once, and the
      * IO thread which hands it over needs no system call to wake it. A thread
      * waits awake only while its responses come, on average, less than a tenth
-     * of this time apart; a client with little to do sleeps at once. With 0 a
-     * response thread never waits awake.
+     * of this time apart; a client with little to do sleeps at once. On Linux
+     * it also stops for a few milliseconds whenever the system has taken its
+     * processor for another thread: then all processors are in use, and the
+     * calling threads need them. With 0 a response thread never waits awake.
      *
      * The default is -1: 100, or 0 if the client may use at most 4 CPU cores,
      * where a thread that waits awake takes one from the calling threads. The

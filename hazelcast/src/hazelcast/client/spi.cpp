@@ -102,7 +102,94 @@ lifecycle_event::get_state() const
 namespace spi {
 ProxyManager::ProxyManager(ClientContext& context)
   : client_(context)
+  , cached_futures_(std::make_shared<std::atomic<std::size_t>>(0))
 {
+}
+
+constexpr std::size_t ProxyManager::FUTURE_STRIPES;
+constexpr std::size_t ProxyManager::MAX_CACHED_FUTURES;
+
+ProxyManager::ready_proxy::ready_proxy(
+  std::shared_ptr<ClientProxy> proxy,
+  std::shared_ptr<std::atomic<std::size_t>> cached_futures)
+  : proxy_(std::move(proxy))
+  , cached_futures_(std::move(cached_futures))
+{
+}
+
+ProxyManager::ready_proxy::~ready_proxy()
+{
+    std::unique_ptr<slot_type[]> slots(slots_.load(std::memory_order_relaxed));
+    for (std::size_t i = 0; slots && i < FUTURE_STRIPES; ++i) {
+        if (auto* cached = slots[i].load(std::memory_order_relaxed)) {
+            delete cached;
+            cached_futures_->fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+ProxyManager::ready_proxy::slot_type*
+ProxyManager::ready_proxy::slot_of_this_thread() const
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe =
+      next_stripe.fetch_add(1) % FUTURE_STRIPES;
+    auto* slots = slots_.load(std::memory_order_acquire);
+    return slots ? slots + stripe : nullptr;
+}
+
+bool
+ProxyManager::ready_proxy::has_room() const
+{
+    return cached_futures_->load(std::memory_order_relaxed) <
+           MAX_CACHED_FUTURES;
+}
+
+bool
+ProxyManager::ready_proxy::reserve_future()
+{
+    auto kept = cached_futures_->load(std::memory_order_relaxed);
+    do {
+        if (kept >= MAX_CACHED_FUTURES) {
+            return false;
+        }
+    } while (!cached_futures_->compare_exchange_weak(
+      kept, kept + 1, std::memory_order_relaxed));
+    return true;
+}
+
+ProxyManager::ready_proxy::cached_future*
+ProxyManager::ready_proxy::put(std::unique_ptr<cached_future> added)
+{
+    if (!slots_.load(std::memory_order_acquire)) {
+        std::unique_ptr<slot_type[]> slots(new slot_type[FUTURE_STRIPES]);
+        for (std::size_t i = 0; i < FUTURE_STRIPES; ++i) {
+            slots[i].store(nullptr, std::memory_order_relaxed);
+        }
+        slot_type* none = nullptr;
+        if (slots_.compare_exchange_strong(none,
+                                           slots.get(),
+                                           std::memory_order_release,
+                                           std::memory_order_relaxed)) {
+            slots.release();
+        }
+    }
+    // Nothing throws from here on: the future is kept with what is reserved
+    // for it, or that is given back
+    if (!reserve_future()) {
+        return nullptr;
+    }
+    cached_future* other = nullptr;
+    if (slot_of_this_thread()->compare_exchange_strong(
+          other,
+          added.get(),
+          std::memory_order_release,
+          std::memory_order_acquire)) {
+        return added.release();
+    }
+    // Another thread of the stripe was first
+    cached_futures_->fetch_sub(1, std::memory_order_relaxed);
+    return other;
 }
 
 void
@@ -158,10 +245,8 @@ ProxyManager::clear()
 size_t
 ProxyManager::proxy_key_hash::operator()(const proxy_key& key) const
 {
-    std::hash<std::string> hash;
-    auto seed = hash(key.service);
-    boost::hash_combine(seed, hash(key.name));
-    return seed;
+    // The objects of one name are few, whatever their services are
+    return std::hash<std::string>()(key.name);
 }
 
 size_t
@@ -227,7 +312,8 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
         if (it != proxies_.end() && it->second.has_value() &&
             it->second.get() == registeredProxy) {
             proxies_.erase(it);
-            ready_proxies_.remove(objectNamespace);
+            // With its futures, which count for the limit of the client
+            ready_proxies_.remove(objectNamespace, true);
         } else {
             // Another thread destroyed it meanwhile, or the client shuts down
             registeredProxy.reset();
@@ -1406,13 +1492,15 @@ constexpr int SPINS_PER_GAP = 10;
 } // namespace
 
 bool
-ClientResponseHandler::come_close_together(std::chrono::nanoseconds elapsed,
-                                           int64_t taken,
-                                           std::chrono::microseconds spin)
+ClientResponseHandler::waits_awake(std::chrono::microseconds spin,
+                                   std::chrono::nanoseconds elapsed,
+                                   int64_t taken,
+                                   int64_t pushed_off)
 {
     // Divided as nanoseconds: in whole microseconds a wait of less than ten
     // would leave no gap at all
-    return elapsed < taken * (std::chrono::nanoseconds(spin) / SPINS_PER_GAP);
+    return pushed_off == 0 &&
+           elapsed < taken * (std::chrono::nanoseconds(spin) / SPINS_PER_GAP);
 }
 
 void
@@ -1421,18 +1509,20 @@ ClientResponseHandler::run(int thread_index)
     handler_of_this_thread = this;
     auto& q = *queues_[thread_index];
     std::vector<ResponseEntry> batch;
-    // Whether the responses of this thread came close together lately, found
-    // from the number of them over a few milliseconds
+    // Whether the responses of this thread came close together lately and it
+    // kept its processor, found over a few milliseconds
     const std::chrono::nanoseconds window = std::chrono::milliseconds(4);
     bool close_together = false;
     int64_t taken = 0;
+    auto pushed_off_before = util::times_pushed_off_its_processor();
     auto window_start = std::chrono::steady_clock::now();
     while (true) {
         // Waits awake first, but only while the responses come close
         // together. A sleeping thread costs its waker a system call and the
         // response the time to wake it, which is then more than the wait
         // costs. When the responses come far apart the wait would only use
-        // CPU time.
+        // CPU time, and when all processors are in use it would take that
+        // time from the callers.
         if (close_together) {
             auto spin_until = std::chrono::steady_clock::now() + spin_;
             while (!q.pending.load(std::memory_order_acquire) &&
@@ -1459,7 +1549,10 @@ ClientResponseHandler::run(int thread_index)
         auto now = std::chrono::steady_clock::now();
         auto elapsed = now - window_start;
         if (elapsed >= window) {
-            close_together = come_close_together(elapsed, taken, spin_);
+            auto pushed_off = util::times_pushed_off_its_processor();
+            close_together = waits_awake(
+              spin_, elapsed, taken, pushed_off - pushed_off_before);
+            pushed_off_before = pushed_off;
             taken = 0;
             window_start = now;
         }

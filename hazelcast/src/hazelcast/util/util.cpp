@@ -34,6 +34,7 @@
 #include <thread>
 #ifdef __linux__
 #include <sched.h>
+#include <sys/resource.h>
 #endif
 
 #include <boost/concept_check.hpp>
@@ -733,6 +734,18 @@ get_available_core_count()
     // Without control groups there is no quota. The count is 0 if unknown.
     const auto quota = get_cpu_quota("/proc/self/cgroup", "/sys/fs/cgroup");
     return quota > 0 && (count == 0 || quota < count) ? quota : count;
+}
+
+int64_t
+times_pushed_off_its_processor()
+{
+#if defined(__linux__) && defined(RUSAGE_THREAD)
+    rusage usage;
+    if (getrusage(RUSAGE_THREAD, &usage) == 0) {
+        return static_cast<int64_t>(usage.ru_nivcsw);
+    }
+#endif
+    return 0;
 }
 
 int32_t

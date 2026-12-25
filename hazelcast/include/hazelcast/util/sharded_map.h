@@ -162,8 +162,13 @@ public:
         return previous;
     }
 
-    /// @return the removed value, null if there was none
-    std::shared_ptr<V> remove(const K& key)
+    /**
+     * @param frees_now whether the call looks at all threads which read, so
+     * that the entry is freed by this call unless one of them reads at this
+     * moment. For a value which holds much.
+     * @return the removed value, null if there was none
+     */
+    std::shared_ptr<V> remove(const K& key, bool frees_now = false)
     {
         auto mixed = mix(Hash()(key));
         auto& shard = shard_of(mixed);
@@ -185,7 +190,7 @@ public:
             size_.fetch_sub(1, std::memory_order_relaxed);
         }
         auto value = removed->value;
-        free_later(std::move(removed));
+        free_later(std::move(removed), frees_now);
         return value;
     }
 
@@ -387,10 +392,10 @@ private:
     }
 
     void free_later(std::unique_ptr<removed_objects::object> removed,
-                    bool is_table = false)
+                    bool has_many_objects = false)
     {
         if (removed) {
-            removed_.add(std::move(removed), is_table);
+            removed_.add(std::move(removed), has_many_objects);
         }
     }
 
