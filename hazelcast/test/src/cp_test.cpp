@@ -1731,16 +1731,18 @@ TEST_F(basic_session_semaphore_test, test_failed_calls_release_the_session)
     auto group_id = cp_structure_->get_group_id();
     auto& session_manager =
       spi::ClientContext(*client_).get_proxy_session_manager();
-    auto acquire_count = [&]() {
-        return session_manager.get_session_acquire_count(
-          group_id, session_manager.get_session(group_id));
-    };
 
     ASSERT_THROW(cp_structure_->acquire(2).get(),
                  exception::distributed_object_destroyed);
+    auto session = session_manager.get_session(group_id);
     ASSERT_NE(
       ::hazelcast::cp::internal::session::proxy_session_manager::NO_SESSION_ID,
-      session_manager.get_session(group_id));
+      session);
+    // 0 also if the session is gone or another one, so that is asked first
+    auto acquire_count = [&]() {
+        EXPECT_EQ(session, session_manager.get_session(group_id));
+        return session_manager.get_session_acquire_count(group_id, session);
+    };
     EXPECT_EQ(0, acquire_count());
 
     ASSERT_THROW(cp_structure_->try_acquire(3).get(),
@@ -1763,6 +1765,26 @@ TEST_F(basic_session_semaphore_test, test_failed_calls_release_the_session)
     ASSERT_THROW(cp_structure_->reduce_permits(1).get(),
                  exception::distributed_object_destroyed);
     EXPECT_EQ(0, acquire_count());
+}
+
+TEST_F(basic_session_semaphore_test, test_failed_call_needs_no_semaphore_object)
+{
+    ASSERT_TRUE(cp_structure_->init(0).get());
+    auto name = cp_structure_->get_name();
+    auto group_id = cp_structure_->get_group_id();
+
+    // Waits for a permit, and nobody else holds the object. Reading the
+    // released object shows only with AddressSanitizer.
+    auto acquired = cp_structure_->acquire();
+    cp_structure_.reset();
+    client_->get_cp_subsystem().get_semaphore(name).get()->destroy().get();
+
+    ASSERT_THROW(acquired.get(), exception::iexception);
+    auto& session_manager =
+      spi::ClientContext(*client_).get_proxy_session_manager();
+    ASSERT_EQ(0,
+              session_manager.get_session_acquire_count(
+                group_id, session_manager.get_session(group_id)));
 }
 
 TEST_F(basic_session_semaphore_test, test_acquire_on_multiple_proxies)

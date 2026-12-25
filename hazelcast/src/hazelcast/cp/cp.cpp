@@ -1215,6 +1215,9 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
         auto start = std::chrono::steady_clock::now();
         auto use_timeout = timeout >= std::chrono::milliseconds::zero();
         auto session_id = session_manager_.acquire_session(group_id_, permits);
+        // For a failed call, whose semaphore object may be gone by then
+        auto* sessions = &session_manager_;
+        auto group_id = group_id_;
         auto request =
           client::protocol::codec::semaphore_acquire_encode(group_id_,
                                                             object_name_,
@@ -1261,8 +1264,7 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
                     }
                     return std::make_pair(false, false);
                 } catch (...) {
-                    session_manager_.release_session(
-                      group_id_, session_id, permits);
+                    sessions->release_session(group_id, session_id, permits);
                     throw;
                 }
             });
@@ -1334,6 +1336,9 @@ session_semaphore::drain_permits()
     auto do_drain_once = ([=]() {
         auto session_id =
           session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
+        // For a failed call, whose semaphore object may be gone by then
+        auto* sessions = &session_manager_;
+        auto group_id = group_id_;
         auto request = client::protocol::codec::semaphore_drain_encode(
           group_id_, object_name_, session_id, thread_id, invocation_uid);
         return client::spi::impl::ClientInvocation::create(
@@ -1351,8 +1356,8 @@ session_semaphore::drain_permits()
                     session_manager_.invalidate_session(group_id_, session_id);
                     return -1;
                 } catch (...) {
-                    session_manager_.release_session(
-                      group_id_, session_id, DRAIN_SESSION_ACQ_COUNT);
+                    sessions->release_session(
+                      group_id, session_id, DRAIN_SESSION_ACQ_COUNT);
                     throw;
                 }
             });
@@ -1375,6 +1380,9 @@ session_semaphore::do_change_permits(int32_t delta)
 {
     auto session_id =
       session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
+    // For a failed call, whose semaphore object may be gone by then
+    auto* sessions = &session_manager_;
+    auto group_id = group_id_;
     auto thread_id = get_thread_id();
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
@@ -1393,8 +1401,8 @@ session_semaphore::do_change_permits(int32_t delta)
                     session_manager_.invalidate_session(group_id_, session_id);
                     throw_illegal_state_exception(std::current_exception());
                 } catch (...) {
-                    session_manager_.release_session(
-                      group_id_, session_id, DRAIN_SESSION_ACQ_COUNT);
+                    sessions->release_session(
+                      group_id, session_id, DRAIN_SESSION_ACQ_COUNT);
                     throw;
                 }
             });
