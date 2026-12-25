@@ -1652,6 +1652,33 @@ TEST_F(SocketOptionsTest, testConfiguration)
 
     client.shutdown().get();
 }
+
+TEST_F(SocketOptionsTest, testBufferSizeThatIsNotSetOnTheSocket)
+{
+    HazelcastServer instance(default_server_factory());
+
+    for (int buffer_size : { 0, -1 }) {
+        client_config config;
+        config.get_network_config()
+          .get_socket_options()
+          .set_buffer_size_in_bytes(buffer_size);
+        config.get_connection_strategy_config()
+          .get_retry_config()
+          .set_cluster_connect_timeout(std::chrono::seconds(10));
+
+        auto connected = hazelcast::new_client(std::move(config));
+        ASSERT_EQ(boost::future_status::ready,
+                  connected.wait_for(boost::chrono::seconds(60)))
+          << "buffer size " << buffer_size;
+        auto client = connected.get();
+        auto map = client.get_map(get_test_name()).get();
+        // More than one read
+        const std::string value(1000 * 1000, 'x');
+        map->put(1, value).get();
+        ASSERT_EQ(value, (map->get<int, std::string>(1).get().value()));
+        client.shutdown().get();
+    }
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
