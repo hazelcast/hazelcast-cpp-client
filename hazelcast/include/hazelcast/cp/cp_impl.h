@@ -17,6 +17,7 @@
 #pragma once
 
 #include <unordered_map>
+#include <boost/thread/lock_types.hpp>
 #include <boost/thread/shared_mutex.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/thread/future.hpp>
@@ -124,7 +125,10 @@ private:
     std::unordered_map<key_type, int64_t, boost::hash<key_type>> thread_ids_;
     std::shared_ptr<boost::asio::steady_timer> heartbeat_timer_;
 
-    session_state& get_or_create_session(const raft_group_id& group_id);
+    // The caller holds the lock, and uses the returned state only under it.
+    session_state& get_or_create_session(
+      const raft_group_id& group_id,
+      boost::upgrade_lock<boost::shared_mutex>& read_lock);
 
     std::unordered_map<raft_group_id, session_state>::iterator
     create_new_session(const raft_group_id& group_id);

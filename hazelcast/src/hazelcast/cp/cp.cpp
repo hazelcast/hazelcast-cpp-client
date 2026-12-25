@@ -590,8 +590,9 @@ fenced_lock::lock_and_get_fence()
               return result;
           }
           // iterate in the user thread
-          for (result = do_lock_once().get(); result == INVALID_FENCE;) {
-          }
+          do {
+              result = do_lock_once().get();
+          } while (result == INVALID_FENCE);
           return result;
       });
 }
@@ -728,6 +729,9 @@ fenced_lock::try_lock_and_get_fence()
 boost::future<int64_t>
 fenced_lock::try_lock_and_get_fence(std::chrono::milliseconds timeout)
 {
+    // the server takes a negative timeout as no limit
+    timeout = (std::max)(timeout, std::chrono::milliseconds::zero());
+
     auto thread_id = util::get_current_thread_id();
     auto invocation_uid = get_context().random_uuid();
 
@@ -1211,9 +1215,19 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
 
+    auto use_timeout = timeout >= std::chrono::milliseconds::zero();
+    auto start = std::chrono::steady_clock::now();
+    auto get_time_left = [=]() {
+        using namespace std::chrono;
+        if (!use_timeout) {
+            return timeout;
+        }
+        auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start);
+        return (std::max)(timeout - elapsed, milliseconds::zero());
+    };
+
     auto do_try_acquire_once = ([=]() {
-        auto start = std::chrono::steady_clock::now();
-        auto use_timeout = timeout >= std::chrono::milliseconds::zero();
+        auto time_left = get_time_left();
         auto session_id = session_manager_.acquire_session(group_id_, permits);
         auto request =
           client::protocol::codec::semaphore_acquire_encode(group_id_,
@@ -1222,7 +1236,7 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
                                                             thread_id,
                                                             invocation_uid,
                                                             permits,
-                                                            timeout.count());
+                                                            time_left.count());
         return client::spi::impl::ClientInvocation::create(
                  context_, request, object_name_)
           ->invoke()
@@ -1232,19 +1246,16 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
                 try {
                     auto acquired = f.get().get_first_fixed_sized_field<bool>();
                     if (!acquired) {
-                        session_manager_.release_session(group_id_, session_id);
+                        session_manager_.release_session(
+                          group_id_, session_id, permits);
                     }
                     // first bool means acquired or not, second bool means if
                     // should try again
                     return std::make_pair(acquired, false);
                 } catch (client::exception::session_expired&) {
                     session_manager_.invalidate_session(group_id_, session_id);
-                    if (use_timeout &&
-                        (timeout - (std::chrono::steady_clock::now() - start) <=
-                         std::chrono::milliseconds::zero())) {
-                        return std::make_pair(false, false);
-                    }
-                    return std::make_pair(false, true);
+                    return std::make_pair(
+                      false, !use_timeout || get_time_left().count() > 0);
                 } catch (client::exception::wait_key_cancelled&) {
                     session_manager_.release_session(
                       group_id_, session_id, permits);
@@ -1340,33 +1351,35 @@ session_semaphore::drain_permits()
             [=](boost::future<client::protocol::ClientMessage> f) {
                 try {
                     auto count = f.get().get_first_fixed_sized_field<int32_t>();
-                    session_manager_.release_session(
-                      group_id_, session_id, DRAIN_SESSION_ACQ_COUNT - count);
-                    return count;
+                    // a semaphore can have a negative number of permits, the
+                    // session holds none of them then
+                    session_manager_.release_session(group_id_,
+                                                     session_id,
+                                                     DRAIN_SESSION_ACQ_COUNT -
+                                                       (std::max)(count, 0));
+                    return std::make_pair(count, true);
                 } catch (client::exception::session_expired&) {
                     session_manager_.invalidate_session(group_id_, session_id);
-                    return -1;
+                    return std::make_pair(int32_t(0), false);
                 }
             });
     });
 
-    return do_drain_once().then(
-      boost::launch::sync, [=](boost::future<int32_t> f) {
-          int32_t count = f.get();
-          if (count != -1) {
-              return count;
-          }
-          while ((count = do_drain_once().get()) == -1) {
-          }
-          return count;
-      });
+    // the number of permits, and whether the session was open
+    return do_drain_once().then(boost::launch::sync,
+                                [=](boost::future<std::pair<int32_t, bool>> f) {
+                                    auto result = f.get();
+                                    while (!result.second) {
+                                        result = do_drain_once().get();
+                                    }
+                                    return result.first;
+                                });
 }
 
 boost::future<void>
 session_semaphore::do_change_permits(int32_t delta)
 {
-    auto session_id =
-      session_manager_.acquire_session(group_id_, DRAIN_SESSION_ACQ_COUNT);
+    auto session_id = session_manager_.acquire_session(group_id_);
     auto thread_id = get_thread_id();
     auto invocation_uid =
       get_context().get_hazelcast_client_implementation()->random_uuid();
