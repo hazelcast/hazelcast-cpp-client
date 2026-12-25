@@ -169,8 +169,8 @@ public:
 
     void remove_event_handler(int64_t correlation_id);
 
-    friend std::ostream& operator<<(std::ostream& os,
-                                    const Connection& connection);
+    friend std::ostream HAZELCAST_API& operator<<(std::ostream& os,
+                                                  const Connection& connection);
 
     ReadHandler read_handler;
 

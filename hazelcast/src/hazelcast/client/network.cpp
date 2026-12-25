@@ -126,18 +126,20 @@ ClientConnectionManagerImpl::start()
     int core_count = util::get_available_core_count();
     int io_thread_count = find_thread_count(
       configured_io_thread_count, smart_routing_enabled_, core_count);
+    const char* purpose = "read, and up to as many to write";
+#ifdef HZ_BUILD_WITH_SSL
+    if (client_.get_client_config()
+          .get_network_config()
+          .get_ssl_config()
+          .is_enabled()) {
+        purpose = "read and write with TLS";
+    }
+#endif // HZ_BUILD_WITH_SSL
     HZ_LOG(logger_,
            info,
            (boost::format("%1% IO thread(s) to %2%. %3% is %4%, the client "
                           "may use %5% CPU core(s), smart routing is %6%.") %
-            io_thread_count %
-            (client_.get_client_config()
-                 .get_network_config()
-                 .get_ssl_config()
-                 .is_enabled()
-               ? "read and write with TLS"
-               : "read, and up to as many to write") %
-            props.get_io_thread_count().get_name() %
+            io_thread_count % purpose % props.get_io_thread_count().get_name() %
             configured_io_thread_count % core_count %
             (smart_routing_enabled_ ? "on" : "off"))
              .str());

@@ -9983,7 +9983,15 @@ TEST_P(map_response_processing_test,
     constexpr std::size_t few = 10;
 
     ASSERT_TRUE(set_reader_busy(true));
-    ASSERT_EQ(has_threads() ? 0U : few, count_by_reader_in_one_read(few));
+    auto by_reader = count_by_reader_in_one_read(few);
+    if (!has_threads()) {
+        ASSERT_EQ(few, by_reader);
+    } else if (!is_dynamic()) {
+        ASSERT_EQ(0U, by_reader);
+    } else {
+        // One that comes with a read of its own is delivered by the reader
+        ASSERT_GT(few / 2, by_reader);
+    }
 
     ASSERT_TRUE(set_reader_busy(false));
     ASSERT_EQ(has_threads() && !is_dynamic() ? 0U : few,
