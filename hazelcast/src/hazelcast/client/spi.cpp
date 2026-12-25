@@ -916,8 +916,9 @@ ClientInvocationServiceImpl::notify_connection_closed(
             to_fail.push_back(entry);
         }
     });
+    // A call that waits only for its backup must stay registered: the ack is
+    // looked up by the id. The others are removed when they are notified.
     for (auto& p : to_fail) {
-        deregister_invocation(p.first);
         p.second->notify_exception(
           p.first,
           std::make_exception_ptr(boost::enable_current_exception(
