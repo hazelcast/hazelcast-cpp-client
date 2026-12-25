@@ -962,6 +962,11 @@ private:
                                        boost::uuids::uuid invocation_uid,
                                        std::chrono::milliseconds timeout);
 
+    boost::future<int64_t> try_lock_and_get_fence(
+      int64_t thread_id,
+      boost::uuids::uuid invocation_uid,
+      std::chrono::milliseconds timeout);
+
     boost::future<bool> do_unlock(int64_t session_id,
                                   int64_t thread_id,
                                   boost::uuids::uuid invocation_uid);
