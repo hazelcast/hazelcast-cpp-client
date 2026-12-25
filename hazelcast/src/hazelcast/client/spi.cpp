@@ -120,7 +120,17 @@ ProxyManager::destroy()
                          se.what()));
         }
     }
-    proxies_.clear();
+    shut_down_proxies_.swap(proxies_);
+}
+
+void
+ProxyManager::release_proxies()
+{
+    proxy_map released;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        released.swap(shut_down_proxies_);
+    }
 }
 
 boost::future<void>
@@ -412,6 +422,8 @@ lifecycle_service::shutdown()
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
         client_context_.get_client_execution_service().shutdown();
+        // The threads which run what follows a call have ended
+        client_context_.get_proxy_manager().release_proxies();
         client_context_.get_serialization_service().dispose();
         shutdown_completed_latch_.count_down();
     } catch (std::exception& e) {
@@ -2210,8 +2222,8 @@ ClientInvocation::execute()
             << (invoke_count_ - MAX_FAST_INVOCATION_COUNT),
           std::chrono::duration_cast<std::chrono::milliseconds>(retry_pause_)
             .count());
-        retry_timer_ = execution_service_->schedule(
-          command, std::chrono::milliseconds(delayMillis));
+        execution_service_->schedule(command,
+                                     std::chrono::milliseconds(delayMillis));
     }
 }
 
@@ -2469,22 +2481,12 @@ ClientInvocation::complete_call_id_sequence()
 {
     auto id_seq = call_id_sequence_;
     auto self = shared_from_this();
-    auto& user_executor = execution_service_->get_user_executor();
-    if (user_executor.closed()) {
-        return invocation_promise_.get_future().then(
-          boost::launch::sync,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    } else {
-        return invocation_promise_.get_future().then(
-          user_executor,
-          [self, id_seq](boost::future<protocol::ClientMessage> f) {
-              id_seq->complete();
-              return f.get();
-          });
-    }
+    return invocation_promise_.get_future().then(
+      execution_service_->get_user_executor(),
+      [self, id_seq](boost::future<protocol::ClientMessage> f) {
+          id_seq->complete();
+          return f.get();
+      });
 }
 
 ClientContext&
@@ -3046,7 +3048,7 @@ listener_service_impl::register_listener(
         return register_listener_internal(listener_message_codec, handler);
     });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3059,7 +3061,7 @@ listener_service_impl::deregister_listener(boost::uuids::uuid registration_id)
     boost::packaged_task<bool()> task(
       [=]() { return deregister_listener_internal(registration_id); });
     auto f = task.get_future();
-    boost::asio::post(registration_executor_->get_executor(), std::move(task));
+    registration_executor_->submit(std::move(task));
     return f;
 }
 
@@ -3146,6 +3148,12 @@ listener_service_impl::register_listener_internal(
   std::shared_ptr<ListenerMessageCodec> listener_message_codec,
   std::shared_ptr<client::impl::BaseEventHandler> handler)
 {
+    if (!client_context_.get_lifecycle_service().is_running()) {
+        BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+          "listener_service_impl::register_listener_internal",
+          "Client is not active"));
+    }
+
     auto user_registration_id = client_context_.random_uuid();
 
     std::shared_ptr<listener_registration> registration(
