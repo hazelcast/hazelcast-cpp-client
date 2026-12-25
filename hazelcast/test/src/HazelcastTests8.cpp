@@ -2079,6 +2079,92 @@ TEST_F(IssueTest, shutdown_should_destroy_client_with_no_copy_left)
     ASSERT_TRUE(client_alive.expired());
 }
 
+TEST_F(IssueTest, add_listener_after_shutdown_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto id = map->add_entry_listener(entry_listener(), false);
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, add_listener_while_shutting_down_throws)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    boost::future<boost::uuids::uuid> id;
+    hz.add_lifecycle_listener(lifecycle_listener().on_shutting_down(
+      [&]() { id = map->add_entry_listener(entry_listener(), false); }));
+
+    hz.shutdown().get();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(120)));
+    ASSERT_THROW(id.get(), exception::hazelcast_client_not_active);
+}
+
+TEST_F(IssueTest, remove_unknown_listener_after_shutdown_returns_false)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    hz.shutdown().get();
+
+    auto removed =
+      map->remove_entry_listener(boost::uuids::random_generator()());
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_FALSE(removed.get());
+}
+
+TEST_F(IssueTest, remove_listener_after_shutdown_returns_true)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    auto map = hz.get_map(get_test_name()).get();
+    auto id = map->add_entry_listener(entry_listener(), false).get();
+    hz.shutdown().get();
+
+    auto removed = map->remove_entry_listener(id);
+
+    ASSERT_EQ(boost::future_status::ready,
+              removed.wait_for(boost::chrono::seconds(120)));
+    ASSERT_TRUE(removed.get());
+}
+
+TEST_F(IssueTest, execute_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().execute(
+      [&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+TEST_F(IssueTest, schedule_after_shutdown_runs_the_work)
+{
+    HazelcastServer server(default_server_factory());
+    auto hz = new_client().get();
+    hz.shutdown().get();
+
+    bool ran = false;
+    spi::ClientContext(hz).get_client_execution_service().schedule(
+      [&ran]() { ran = true; }, std::chrono::milliseconds(1));
+
+    ASSERT_TRUE(ran);
+}
+
 TEST_F(IssueTest, testIssue753)
 {
     HazelcastServer server(default_server_factory());
