@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cstdlib>
 #include <unordered_set>
 
@@ -451,8 +452,20 @@ ClientConnectionManagerImpl::fire_connection_removed_event(
 
 void
 ClientConnectionManagerImpl::shutdown_with_external_thread(
-  std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl)
+  logger::level level,
+  const std::string& reason)
 {
+    if (!client_.get_lifecycle_service().is_running()) {
+        // The application shuts the client down
+        return;
+    }
+
+    if (logger_.enabled(level)) {
+        logger_.log(level, reason);
+    }
+
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl =
+      client_.get_hazelcast_client_implementation();
     std::thread([=] {
         std::shared_ptr<client::impl::hazelcast_client_instance_impl>
           clientInstance = client_impl.lock();
@@ -482,8 +495,6 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
         return;
     }
 
-    std::weak_ptr<client::impl::hazelcast_client_instance_impl> c =
-      client_.get_hazelcast_client_implementation();
     boost::asio::post(executor_->get_executor(), [=]() {
         try {
             do_connect_to_cluster();
@@ -501,13 +512,11 @@ ClientConnectionManagerImpl::submit_connect_to_cluster_task()
             }
 
         } catch (std::exception& e) {
-            HZ_LOG(logger_,
-                   warning,
-                   boost::str(boost::format("Could not connect to any cluster, "
-                                            "shutting down the client: %1%") %
-                              e.what()));
-
-            shutdown_with_external_thread(c);
+            shutdown_with_external_thread(
+              logger::level::warning,
+              boost::str(boost::format("Could not connect to any cluster, "
+                                       "shutting down the client: %1%") %
+                         e.what()));
         }
     });
 }
@@ -992,10 +1001,9 @@ ClientConnectionManagerImpl::trigger_cluster_reconnection()
 {
     if (reconnect_mode_ ==
         config::client_connection_strategy_config::reconnect_mode::OFF) {
-        HZ_LOG(
-          logger_, info, "RECONNECT MODE is off. Shutting down the client.");
         shutdown_with_external_thread(
-          client_.get_hazelcast_client_implementation());
+          logger::level::info,
+          "RECONNECT MODE is off. Shutting down the client.");
         return;
     }
 
@@ -1068,6 +1076,17 @@ ClientConnectionManagerImpl::client_initialized_on_cluster() const
     std::lock_guard<std::recursive_mutex> guard{ client_state_mutex_ };
 
     return client_state_ == client_state::INITIALIZED_ON_CLUSTER;
+}
+
+bool
+ClientConnectionManagerImpl::running_in_this_thread() const
+{
+    return (executor_ && executor_->running_in_this_thread()) ||
+           std::any_of(io_contexts_.begin(),
+                       io_contexts_.end(),
+                       [](const std::unique_ptr<boost::asio::io_context>& io) {
+                           return io->get_executor().running_in_this_thread();
+                       });
 }
 
 void

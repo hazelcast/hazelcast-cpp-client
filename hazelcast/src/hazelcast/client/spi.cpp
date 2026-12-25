@@ -405,11 +405,15 @@ lifecycle_service::start()
 void
 lifecycle_service::shutdown()
 {
+    // The last copy of the client can go away before this function returns
+    auto client = client_context_.get_hazelcast_client_implementation();
+
     bool expected = true;
     if (!active_.compare_exchange_strong(expected, false)) {
         shutdown_completed_latch_.wait();
         return;
     }
+    shutdown_thread_ = std::this_thread::get_id();
     try {
         fire_lifecycle_event(lifecycle_event::SHUTTING_DOWN);
         client_context_.get_proxy_session_manager().shutdown();
@@ -425,6 +429,7 @@ lifecycle_service::shutdown()
         // The threads which run what follows a call have ended
         client_context_.get_proxy_manager().release_proxies();
         client_context_.get_serialization_service().dispose();
+        shutdown_thread_ = std::thread::id();
         shutdown_completed_latch_.count_down();
     } catch (std::exception& e) {
         HZ_LOG(
@@ -434,6 +439,7 @@ lifecycle_service::shutdown()
             boost::format(
               "An exception occured during LifecycleService shutdown. %1%") %
             e.what()));
+        shutdown_thread_ = std::thread::id();
         shutdown_completed_latch_.count_down();
     }
 }
@@ -547,12 +553,19 @@ lifecycle_service::is_running()
     return active_;
 }
 
-lifecycle_service::~lifecycle_service()
+bool
+lifecycle_service::running_in_this_thread() const
 {
-    if (active_) {
-        shutdown();
-    }
+    return shutdown_thread_.load() == std::this_thread::get_id() ||
+           client_context_.get_client_execution_service()
+             .running_in_this_thread() ||
+           client_context_.get_connection_manager().running_in_this_thread() ||
+           client_context_.get_invocation_service().running_in_this_thread() ||
+           client_context_.get_client_listener_service()
+             .running_in_this_thread();
 }
+
+lifecycle_service::~lifecycle_service() = default;
 
 void
 lifecycle_service::wait_for_initial_membership_event() const
@@ -991,6 +1004,17 @@ ClientInvocationServiceImpl::invoke(
     return send(invocation, connection);
 }
 
+bool
+ClientInvocationServiceImpl::running_in_this_thread() const
+{
+    return response_handler_ && response_handler_->running_in_this_thread();
+}
+
+namespace {
+/// Set in the threads of a response handler
+thread_local const ClientResponseHandler* handler_of_this_thread = nullptr;
+} // namespace
+
 ClientResponseHandler::ClientResponseHandler(
   ClientInvocationServiceImpl& invocation_service,
   logger& lg,
@@ -1054,6 +1078,7 @@ ClientResponseHandler::accept(std::shared_ptr<protocol::ClientMessage> message)
 void
 ClientResponseHandler::run(int thread_index)
 {
+    handler_of_this_thread = this;
     auto& q = *queues_[thread_index];
     while (running_.load()) {
         ResponseEntry entry;
@@ -1074,6 +1099,12 @@ ClientResponseHandler::run(int thread_index)
     for (auto& e : q.entries) {
         process_response(e);
     }
+}
+
+bool
+ClientResponseHandler::running_in_this_thread() const
+{
+    return handler_of_this_thread == this;
 }
 
 void
@@ -1671,6 +1702,19 @@ util::hz_thread_pool&
 ClientExecutionServiceImpl::get_schema_replication_executor()
 {
     return *schema_replication_executor_;
+}
+
+bool
+ClientExecutionServiceImpl::running_in_this_thread() const
+{
+    for (auto* pool : { internal_executor_.get(),
+                        user_executor_.get(),
+                        schema_replication_executor_.get() }) {
+        if (pool && pool->running_in_this_thread()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void
@@ -3119,6 +3163,17 @@ listener_service_impl::handle_client_message(
                          e.what() % *event_message));
         }
     }
+}
+
+bool
+listener_service_impl::running_in_this_thread() const
+{
+    for (auto* pool : { event_executor_.get(), registration_executor_.get() }) {
+        if (pool && pool->running_in_this_thread()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void

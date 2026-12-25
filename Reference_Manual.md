@@ -1063,7 +1063,7 @@ As the final step, if you are done with your client, you can shut it down as sho
 client.shutdown().get();
 ```
 
-The client object destructor also shuts down the client upon destruction if you do not explicitly call the shutdown method.
+If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
 
 ## 7.2. C++ Client Operation Modes
 
