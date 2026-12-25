@@ -129,7 +129,16 @@ public:
 
     std::shared_ptr<connection::Connection> get_send_connection() const;
 
+    /**
+     * Returns when the request was written to a connection for the first time,
+     * or when the call failed before that.
+     */
     void wait_invoked() const;
+
+    /**
+     * The request was written to a connection.
+     */
+    void set_invoked();
 
     void set_send_connection(
       const std::shared_ptr<connection::Connection>& send_connection);

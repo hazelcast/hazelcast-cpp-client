@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -41,6 +42,7 @@
 #include <hazelcast/client/exception/protocol_exceptions.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/hazelcast_json_value.h>
+#include <hazelcast/client/iexecutor_service.h>
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
@@ -52,6 +54,7 @@
 #include <hazelcast/client/query/predicates.h>
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/protocol/codec/codecs.h>
+#include <hazelcast/client/serialization/generic_record_builder.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
@@ -69,6 +72,7 @@
 #include "TestHelperFunctions.h"
 #include "serialization/Serializables.h"
 #include "CountDownLatchWaiter.h"
+#include "executor/tasks/Tasks.h"
 #include "remote_controller_client.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
@@ -4271,6 +4275,12 @@ protected:
           }));
     }
 
+    // Whether wait_invoked() returns
+    static bool invoked_or_failed(const invocation_ptr& invocation)
+    {
+        return invocation->invoked_or_exception_set_;
+    }
+
     static HazelcastServer* member_;
 };
 
@@ -4402,6 +4412,87 @@ TEST_F(client_invocation_test,
           // Every call that waits for a backup is over this timeout
           service.check_backup_timeouts(std::chrono::milliseconds(-1));
       });
+    client.shutdown().get();
+}
+
+// A task whose request the client has not written yet, as while the request
+// waits for a retry, for its connection or for the schema of the task. A cancel
+// that the member gets before the task is answered with false, and the task
+// runs.
+TEST_F(client_invocation_test, cancel_of_a_task_is_sent_after_the_task)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    const auto name = get_test_name();
+    const int partition_id = 0;
+    const auto task_id = context.random_uuid();
+
+    auto request = protocol::codec::executorservice_submittopartition_encode(
+      name,
+      task_id,
+      context.get_serialization_service().to_data(
+        executor::tasks::CancellationAwareTask{ INT64_MAX }));
+    auto submit =
+      spi::impl::ClientInvocation::create(context, request, name, partition_id);
+    EXPECT_FALSE(invoked_or_failed(submit));
+
+    boost::promise<boost::optional<bool>> result;
+    auto result_future = result.get_future();
+    iexecutor_service::executor_promise<bool> task(
+      result_future, task_id, partition_id, {}, context, submit);
+    auto cancelled =
+      std::async(std::launch::async, [&task]() { return task.cancel(true); });
+
+    // The time in which a cancel that does not wait would get its answer
+    ASSERT_EQ(std::future_status::timeout,
+              cancelled.wait_for(std::chrono::seconds(1)));
+
+    auto response = submit->invoke();
+    ASSERT_TRUE(cancelled.get());
+    ASSERT_THROW(response.get(), exception::cancellation);
+
+    client.shutdown().get();
+}
+
+// The schema of a value goes to the cluster before the request. When that
+// fails, the request is never written, and nobody may wait for it.
+TEST_F(client_invocation_test,
+       wait_invoked_returns_when_the_schema_was_not_sent)
+{
+    auto config = get_config();
+    config.set_property(client_properties::MAX_CONCURRENT_INVOCATIONS, "10");
+    config.set_property(client_properties::BACKPRESSURE_BACKOFF_TIMEOUT_MILLIS,
+                        "0");
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext context{ client };
+    const auto name = get_test_name();
+
+    // No call is accepted any more, so the schema cannot be sent
+    auto sequence = context.get_call_id_sequence();
+    int taken = 0;
+    try {
+        for (;;) {
+            sequence->next();
+            ++taken;
+        }
+    } catch (exception::hazelcast_overload&) {
+    }
+
+    auto value = serialization::generic_record::generic_record_builder{ name }
+                   .set_int32("id", 1)
+                   .build();
+    auto request = protocol::codec::queue_offer_encode(
+      name, context.get_serialization_service().to_data(value), 0);
+    auto call = spi::impl::ClientInvocation::create(context, request, name, 0);
+    EXPECT_FALSE(invoked_or_failed(call));
+
+    ASSERT_THROW(call->invoke().get(), exception::hazelcast_overload);
+    ASSERT_TRUE(invoked_or_failed(call));
+    call->wait_invoked();
+
+    for (; taken > 0; --taken) {
+        sequence->complete();
+    }
     client.shutdown().get();
 }
 
