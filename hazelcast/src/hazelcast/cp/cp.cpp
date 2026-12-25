@@ -73,7 +73,7 @@ raft_proxy_factory::create_semaphore(raft_group_id&& group_id,
       client::protocol::codec::semaphore_getsemaphoretype_encode(proxy_name);
     auto is_sessionless = client::spi::impl::ClientInvocation::create(
                             context_, request, object_name)
-                            ->invoke()
+                            ->invoke_for_client()
                             .get()
                             .get_first_fixed_sized_field<bool>();
     if (is_sessionless) {
@@ -202,7 +202,10 @@ cp_proxy::on_destroy()
 {
     auto request = cpgroup_destroycpobject_encode(
       group_id_, get_service_name(), object_name_);
-    invoke(request).get();
+    client::spi::impl::ClientInvocation::create(
+      get_context(), request, object_name_)
+      ->invoke_for_client()
+      .get();
 }
 
 const raft_group_id&
