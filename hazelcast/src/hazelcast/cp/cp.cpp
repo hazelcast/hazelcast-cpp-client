@@ -1260,6 +1260,10 @@ session_semaphore::try_acquire_for_millis(int32_t permits,
                             .str()));
                     }
                     return std::make_pair(false, false);
+                } catch (...) {
+                    session_manager_.release_session(
+                      group_id_, session_id, permits);
+                    throw;
                 }
             });
     });
@@ -1346,6 +1350,10 @@ session_semaphore::drain_permits()
                 } catch (client::exception::session_expired&) {
                     session_manager_.invalidate_session(group_id_, session_id);
                     return -1;
+                } catch (...) {
+                    session_manager_.release_session(
+                      group_id_, session_id, DRAIN_SESSION_ACQ_COUNT);
+                    throw;
                 }
             });
     });
@@ -1384,6 +1392,10 @@ session_semaphore::do_change_permits(int32_t delta)
                 } catch (client::exception::session_expired&) {
                     session_manager_.invalidate_session(group_id_, session_id);
                     throw_illegal_state_exception(std::current_exception());
+                } catch (...) {
+                    session_manager_.release_session(
+                      group_id_, session_id, DRAIN_SESSION_ACQ_COUNT);
+                    throw;
                 }
             });
 }

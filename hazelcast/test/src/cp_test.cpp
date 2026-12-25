@@ -1723,6 +1723,48 @@ TEST_F(basic_session_semaphore_test, test_destroy)
                  exception::distributed_object_destroyed);
 }
 
+TEST_F(basic_session_semaphore_test, test_failed_calls_release_the_session)
+{
+    // the member refuses every call of a destroyed semaphore
+    cp_structure_->destroy().get();
+
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager =
+      spi::ClientContext(*client_).get_proxy_session_manager();
+    auto acquire_count = [&]() {
+        return session_manager.get_session_acquire_count(
+          group_id, session_manager.get_session(group_id));
+    };
+
+    ASSERT_THROW(cp_structure_->acquire(2).get(),
+                 exception::distributed_object_destroyed);
+    ASSERT_NE(
+      ::hazelcast::cp::internal::session::proxy_session_manager::NO_SESSION_ID,
+      session_manager.get_session(group_id));
+    EXPECT_EQ(0, acquire_count());
+
+    ASSERT_THROW(cp_structure_->try_acquire(3).get(),
+                 exception::distributed_object_destroyed);
+    EXPECT_EQ(0, acquire_count());
+
+    ASSERT_THROW(
+      cp_structure_->try_acquire_for(std::chrono::seconds(1), 4).get(),
+      exception::distributed_object_destroyed);
+    EXPECT_EQ(0, acquire_count());
+
+    ASSERT_THROW(cp_structure_->drain_permits().get(),
+                 exception::distributed_object_destroyed);
+    EXPECT_EQ(0, acquire_count());
+
+    ASSERT_THROW(cp_structure_->increase_permits(1).get(),
+                 exception::distributed_object_destroyed);
+    EXPECT_EQ(0, acquire_count());
+
+    ASSERT_THROW(cp_structure_->reduce_permits(1).get(),
+                 exception::distributed_object_destroyed);
+    EXPECT_EQ(0, acquire_count());
+}
+
 TEST_F(basic_session_semaphore_test, test_acquire_on_multiple_proxies)
 {
     hazelcast_client client2(
