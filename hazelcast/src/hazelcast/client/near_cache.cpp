@@ -141,8 +141,12 @@ KeyStateMarkerImpl::force_unmark(const serialization::pimpl::data& key)
 void
 KeyStateMarkerImpl::init()
 {
+    // A read that is under way keeps its mark until it completes. With the mark
+    // free another read could take it, and hide from the first one that its
+    // value is old.
     for (int i = 0; i < mark_count_; ++i) {
-        marks_[i] = UNMARKED;
+        int expected = MARKED;
+        marks_[i].compare_exchange_strong(expected, REMOVED);
     }
 }
 
