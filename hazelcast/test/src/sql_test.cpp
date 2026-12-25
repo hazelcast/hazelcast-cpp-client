@@ -1083,6 +1083,73 @@ TEST_F(SqlTest, sql_result_public_apis_should_throw_after_close)
     EXPECT_THROW_FN(execution_2(), sql::hazelcast_sql_exception, handler);
 }
 
+TEST_F(SqlTest, results_and_pages_can_outlive_the_client)
+{
+    // `TABLE` clause is not supported before 5.0.0
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    std::shared_ptr<sql::sql_result> result;
+    std::shared_ptr<sql::sql_result> open_result;
+    std::shared_ptr<sql::sql_page> page;
+    std::shared_ptr<sql::sql_page> fetched_page;
+
+    {
+        auto short_lived = new_client(get_config()).get();
+        auto& service = short_lived.get_sql();
+
+        result =
+          service.execute("SELECT * FROM TABLE(generate_stream(100))").get();
+        open_result =
+          service.execute("SELECT * FROM TABLE(generate_stream(100))").get();
+        page = service.execute("SELECT CAST('foo' AS OBJECT), 'bar'")
+                 .get()
+                 ->iterator()
+                 .next()
+                 .get();
+
+        sql::sql_statement two_pages(
+          short_lived,
+          "SELECT CAST('foo' AS OBJECT) FROM TABLE(generate_series(1, 20))");
+        two_pages.cursor_buffer_size(10);
+        auto pages = service.execute(two_pages).get()->iterator();
+        pages.next().get();
+        fetched_page = pages.next().get();
+        ASSERT_EQ(
+          "foo", fetched_page->rows().at(0).get_object<std::string>(0).value());
+    }
+    // the client is destroyed at this point
+
+    auto& row = page->rows().at(0);
+    EXPECT_THROW(row.get_object<std::string>(0),
+                 exception::hazelcast_client_not_active);
+    EXPECT_EQ("bar", row.get_object<std::string>(1).value());
+    EXPECT_THROW(fetched_page->rows().at(0).get_object<std::string>(0),
+                 exception::hazelcast_client_not_active);
+
+    auto it = result->iterator();
+    // the first page came with the result
+    EXPECT_NO_THROW(it.next().get());
+    EXPECT_THROW_FN(it.next().get(),
+                    sql::hazelcast_sql_exception,
+                    [](const sql::hazelcast_sql_exception& e) {
+                        EXPECT_EQ("The client is destroyed", e.get_message());
+                    });
+
+    EXPECT_NO_THROW(result->close().get());
+    EXPECT_THROW_FN(
+      it.has_next(),
+      sql::hazelcast_sql_exception,
+      [](const sql::hazelcast_sql_exception& e) {
+          EXPECT_EQ(
+            static_cast<int32_t>(sql::impl::sql_error_code::CANCELLED_BY_USER),
+            e.code());
+      });
+
+    // the destructor closes the result
+    open_result.reset();
+}
+
 TEST_F(SqlTest, statement_with_params)
 {
     // `SELECT` query without FROM clause is not supported before 5,0,0
