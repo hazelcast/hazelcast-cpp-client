@@ -72,6 +72,16 @@ current_time_millis();
 HAZELCAST_API int64_t
 current_time_nanos();
 
+/**
+ * Returns a random number below the bound. The generator belongs to the
+ * calling thread and has a random seed of its own, unlike rand().
+ *
+ * @param bound greater than 0
+ * @return a random number from 0 up to, but without, the bound
+ */
+HAZELCAST_API int32_t
+random_below(int32_t bound);
+
 int32_t HAZELCAST_API
 get_available_core_count();
 
