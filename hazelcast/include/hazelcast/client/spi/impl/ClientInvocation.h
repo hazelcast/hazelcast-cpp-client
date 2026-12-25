@@ -146,6 +146,8 @@ public:
     friend std::ostream& operator<<(std::ostream& os,
                                     const ClientInvocation& invocation);
 
+    friend class ClientInvocationServiceImpl;
+
     friend class ::hazelcast::client::test::client_invocation_test;
 
     boost::promise<protocol::ClientMessage>& get_promise();
