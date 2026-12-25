@@ -55,6 +55,7 @@
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
+#include <hazelcast/client/spi/impl/ClientInvocationServiceImpl.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/CallIdSequenceWithoutBackpressure.h>
 #include <hazelcast/client/spi/impl/sequence/FailFastCallIdSequence.h>
@@ -4306,6 +4307,101 @@ TEST_F(client_invocation_test,
     ASSERT_EQ(0, count_drop_logs(mtx, logs, logger::level::warning));
     ASSERT_EQ(1, count_drop_logs(mtx, logs, logger::level::finest));
 
+    client.shutdown().get();
+}
+
+// The response of a call can arrive while notify_connection_closed() fails the
+// calls of its connection one by one. If the call still waits for its backup,
+// it has to stay registered: the ack is looked up in the registry, and the
+// backup timeout goes through it. end_call gets the call that waits, and has
+// to complete it.
+void
+check_response_while_connection_closes(
+  hazelcast_client& client,
+  const std::function<void(spi::impl::ClientInvocationServiceImpl&,
+                           spi::impl::ClientInvocation&)>& end_call)
+{
+    spi::ClientContext context{ client };
+    auto& service = context.get_invocation_service();
+    auto connection = context.get_connection_manager().get_random_connection();
+    ASSERT_TRUE(connection);
+
+    // Two calls in flight on the connection. Negative ids are not used by the
+    // client itself.
+    const int64_t ids[] = { -1, -2 };
+    std::shared_ptr<spi::impl::ClientInvocation> calls[2];
+    boost::future<bool> failed[2];
+    for (int i = 0; i < 2; ++i) {
+        auto request = protocol::codec::client_ping_encode();
+        request.set_correlation_id(ids[i]);
+        calls[i] = spi::impl::ClientInvocation::create(
+          context, request, "ping", connection);
+        service.register_invocation(ids[i], calls[i]);
+        calls[i]->set_send_connection(connection);
+    }
+    for (int i = 0; i < 2; ++i) {
+        // Runs inside notify_connection_closed(), as soon as this call has
+        // failed: the primary of the other call answers, with one backup. It
+        // runs at the end of the test for a call that never completed, when
+        // the other one may be gone.
+        std::weak_ptr<spi::impl::ClientInvocation> other = calls[1 - i];
+        const int64_t other_id = ids[1 - i];
+        failed[i] = calls[i]->get_promise().get_future().then(
+          boost::launch::sync,
+          [other, other_id](boost::future<protocol::ClientMessage> f) {
+              auto response = std::make_shared<protocol::ClientMessage>(
+                protocol::codec::client_ping_encode());
+              response->set_correlation_id(other_id);
+              // a response has its number of backups at this place
+              response->set_partition_id(1);
+              if (auto call = other.lock()) {
+                  call->notify(response);
+              }
+              return f.has_exception();
+          });
+    }
+
+    service.notify_connection_closed(connection, "test");
+
+    // The order of the two calls is not defined
+    const int first = failed[0].is_ready() ? 0 : 1;
+    const int second = 1 - first;
+    ASSERT_TRUE(failed[first].is_ready());
+    ASSERT_TRUE(failed[first].get());
+    ASSERT_FALSE(service.get_invocation(ids[first]));
+
+    ASSERT_FALSE(failed[second].is_ready());
+    auto waiting = service.get_invocation(ids[second]);
+    ASSERT_TRUE(waiting) << "nothing can complete the call any more";
+
+    end_call(service, *waiting);
+    ASSERT_TRUE(failed[second].is_ready());
+    ASSERT_FALSE(failed[second].get());
+    ASSERT_FALSE(service.get_invocation(ids[second]));
+}
+
+TEST_F(client_invocation_test,
+       call_answered_while_the_connection_closes_ends_with_the_backup_ack)
+{
+    auto client = new_client(get_config()).get();
+    check_response_while_connection_closes(
+      client,
+      [](spi::impl::ClientInvocationServiceImpl&,
+         spi::impl::ClientInvocation& call) { call.notify_backup(); });
+    client.shutdown().get();
+}
+
+TEST_F(client_invocation_test,
+       call_answered_while_the_connection_closes_ends_with_the_backup_timeout)
+{
+    auto client = new_client(get_config()).get();
+    check_response_while_connection_closes(
+      client,
+      [](spi::impl::ClientInvocationServiceImpl& service,
+         spi::impl::ClientInvocation&) {
+          // Every call that waits for a backup is over this timeout
+          service.check_backup_timeouts(std::chrono::milliseconds(-1));
+      });
     client.shutdown().get();
 }
 
