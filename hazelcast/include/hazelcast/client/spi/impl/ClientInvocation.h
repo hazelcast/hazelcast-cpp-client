@@ -117,6 +117,13 @@ public:
 
     boost::future<protocol::ClientMessage> invoke_urgent();
 
+    /**
+     * Blocks until the response arrives. Unlike invoke_urgent().get(), it needs
+     * no thread of the user executor: all of them can be waiting for the
+     * caller.
+     */
+    protocol::ClientMessage invoke_urgent_and_wait();
+
     void run();
 
     virtual const std::string get_name() const;
@@ -216,6 +223,8 @@ private:
       int partition = UNASSIGNED_PARTITION,
       const std::shared_ptr<connection::Connection>& conn = nullptr,
       boost::uuids::uuid uuid = boost::uuids::nil_uuid());
+
+    void send_urgent();
 
     void invoke_on_selection();
 
