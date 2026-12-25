@@ -49,6 +49,7 @@
 #include <hazelcast/client/multi_map.h>
 #include <hazelcast/client/pipelining.h>
 #include <hazelcast/client/proxy/PNCounterImpl.h>
+#include <hazelcast/client/proxy/SerializingProxy.h>
 #include <hazelcast/client/query/predicates.h>
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/protocol/codec/codecs.h>
@@ -260,6 +261,56 @@ TEST_F(CallIdSequenceWithBackpressureTest, whenComplete_thenTailIncrements)
 
     ASSERT_EQ(oldSequence, sequence.get_last_call_id());
     ASSERT_EQ(oldTail + 1, sequence.get_tail());
+}
+
+} // namespace test
+} // namespace client
+} // namespace hazelcast
+
+namespace hazelcast {
+namespace client {
+namespace test {
+
+namespace {
+struct serializing_proxy : public proxy::SerializingProxy
+{
+    using proxy::SerializingProxy::then_optional;
+};
+
+boost::future<boost::optional<std::string>>
+to_optional_string(boost::future<int> f)
+{
+    return serializing_proxy::then_optional(
+      std::move(f), [](boost::future<int> f) {
+          auto i = f.get();
+          return boost::make_optional(i != 0, std::to_string(i));
+      });
+}
+} // namespace
+
+// If the futures are made by then(), this aborts with Boost 1.91 and later in a
+// build with assertions.
+TEST(OptionalFutureTest, an_empty_optional_is_a_value)
+{
+    for (int i : { 0, 1 }) {
+        auto expected = boost::make_optional(i != 0, std::to_string(i));
+        auto ready = to_optional_string(boost::make_ready_future(i));
+        ASSERT_EQ(expected, ready.get());
+
+        boost::promise<int> promise;
+        auto shared = to_optional_string(promise.get_future()).share();
+        ASSERT_FALSE(shared.is_ready());
+        promise.set_value(i);
+        ASSERT_TRUE(shared.is_ready());
+        ASSERT_EQ(expected, shared.get());
+    }
+}
+
+TEST(OptionalFutureTest, an_exception_is_passed_on)
+{
+    auto f = to_optional_string(boost::make_exceptional_future<int>(
+      exception::illegal_state("OptionalFutureTest", "expected")));
+    ASSERT_THROW(f.get(), exception::illegal_state);
 }
 
 } // namespace test
