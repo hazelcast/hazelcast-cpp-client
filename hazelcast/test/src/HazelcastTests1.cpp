@@ -1661,20 +1661,20 @@ TEST_P(tls_stream_test, tells_the_peer_why_it_refuses_the_certificate)
 {
     // the client trusts nobody
     auto connected = connect();
+    // By name: on Windows the library and the test each have a category object
+    const std::string ssl = boost::asio::error::get_ssl_category().name();
 
-    ASSERT_EQ(boost::asio::error::get_ssl_category(),
-              connected.first.category());
+    ASSERT_EQ(ssl, connected.first.category().name());
     if (!is_tls_1_3()) {
         // with TLS 1.3 the server is done before the client checks
-        ASSERT_EQ(boost::asio::error::get_ssl_category(),
-                  connected.second.category());
+        ASSERT_EQ(ssl, connected.second.category().name());
     } else {
         std::vector<unsigned char> at_server(1);
         boost::system::error_code ec = connected.second;
         if (!ec) {
             server_.read_some(boost::asio::buffer(at_server), ec);
         }
-        ASSERT_EQ(boost::asio::error::get_ssl_category(), ec.category());
+        ASSERT_EQ(ssl, ec.category().name());
     }
 }
 
