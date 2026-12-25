@@ -130,13 +130,14 @@ public:
     std::shared_ptr<connection::Connection> get_send_connection() const;
 
     /**
-     * Returns when the request was written to a connection for the first time,
-     * or when the call failed before that.
+     * Returns after the request was given to a connection for the first time,
+     * or after the call failed before that. Looks once per retry pause. Does
+     * not return for a call whose invoke() threw.
      */
     void wait_invoked() const;
 
     /**
-     * The request was written to a connection.
+     * The request was given to a connection.
      */
     void set_invoked();
 
