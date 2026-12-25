@@ -205,6 +205,12 @@ ClientContext::ClientContext(
 {
 }
 
+const std::shared_ptr<util::lifetime_guard>&
+ClientContext::get_lifetime_guard() const
+{
+    return hazelcast_client_.lifetime_guard_;
+}
+
 serialization::pimpl::SerializationService&
 ClientContext::get_serialization_service()
 {
@@ -421,6 +427,8 @@ lifecycle_service::shutdown()
         client_context_.get_client_listener_service().shutdown();
         client_context_.get_near_cache_manager().destroy_all_near_caches();
         fire_lifecycle_event(lifecycle_event::SHUTDOWN);
+        // The user threads still run: reading a value can wait for a call
+        client_context_.get_lifetime_guard()->close();
         client_context_.get_client_execution_service().shutdown();
         // The threads which run what follows a call have ended
         client_context_.get_proxy_manager().release_proxies();

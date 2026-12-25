@@ -1532,6 +1532,12 @@ SerializingProxy::get_partition_id(const serialization::pimpl::data& key)
     return partition_service_.get_partition_id(key);
 }
 
+std::shared_ptr<util::lifetime_guard>
+SerializingProxy::client_guard() const
+{
+    return client_context_.get_lifetime_guard();
+}
+
 boost::future<protocol::ClientMessage>
 SerializingProxy::invoke_on_partition(protocol::ClientMessage& request,
                                       int partition_id)
