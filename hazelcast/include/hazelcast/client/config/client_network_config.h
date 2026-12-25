@@ -56,7 +56,10 @@ public:
     /**
      * @param connectionTimeout Timeout value for nodes to accept client
      * connection requests. A zero value means wait until connection established
-     * or an error occurs. The resolution of time is up to milliseconds.
+     * or an error occurs. The resolution of time is up to milliseconds. The
+     * timeout bounds one connection attempt from the moment the address of the
+     * node is resolved: the TCP connect, the TLS handshake and the first bytes
+     * the client sends.
      *
      * @return itself client_network_config
      */
