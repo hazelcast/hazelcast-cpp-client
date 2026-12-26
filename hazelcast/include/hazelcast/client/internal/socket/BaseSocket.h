@@ -98,6 +98,13 @@ public:
     }
 #endif // HZ_BUILD_WITH_SSL
 
+    ~BaseSocket() override
+    {
+        // Frees the requests that were queued after the thread of the io
+        // context had ended. Nothing else takes them out of the queue.
+        fail_queued_writes();
+    }
+
     /**
      * Blocks the caller until the socket is connected or the attempt failed.
      * Every step runs in the strand of the socket, and so does the handler of
@@ -496,7 +503,7 @@ protected:
         attempt->outcome.set_value();
     }
 
-    // Always called from within the socket_strand_
+    // Always called from within the socket_strand_, or by the destructor
     void fail_queued_writes()
     {
         OutboundEntry* e;
