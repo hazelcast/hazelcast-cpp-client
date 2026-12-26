@@ -4,9 +4,11 @@
 flowchart TB
     p["caller queues<br/>its request"]:::caller --> q1(["Is somebody<br/>writing already?"])
     q1 -->|"yes"| a1["that writer<br/>takes it along"]:::shared
-    q1 -->|"no"| q2(["Are other callers active,<br/>or has this one more<br/>calls in flight?"])
+    q1 -->|"no"| q2(["Did callers meet<br/>in the last 100 ms?"])
     q2 -->|"yes"| w1["write thread writes"]:::writing
-    q2 -->|"no"| c1["caller writes"]:::caller
+    q2 -->|"no"| q3(["Has this caller other<br/>calls in flight?"])
+    q3 -->|"yes"| w1
+    q3 -->|"no"| c1["caller writes"]:::caller
     classDef caller fill:#ffd8a8,stroke:#e8590c,color:#1f2328
     classDef writing fill:#96f2d7,stroke:#099268,color:#1f2328
     classDef shared fill:#dee2e6,stroke:#868e96,color:#1f2328
@@ -39,7 +41,8 @@ write threads are ours.
   queue replaces the one in
   [`BaseSocket`](../../../hazelcast/include/hazelcast/client/internal/socket/BaseSocket.h).
 - **`write_threads`** gives a write thread three connections before the next thread gets one, or two
-  with TLS, where the writer also encrypts.
+  with TLS, where the writer also encrypts. There are never more write threads than reading threads, so
+  a client on up to 8 cores has one. We have not measured that with more than three members.
 - **`concurrency_detection`** remembers for 100 ms that callers met.
 - **`call_pattern`** counts the calls of a thread that it has not read yet. Such a thread leaves the
   write to the write thread, which sends several requests together. The count starts again after a
@@ -67,6 +70,8 @@ sequenceDiagram
 *How does the pause save system calls?*
 
 ## Key decisions
+
+Figures here are older series, the branch without and with the change, unless the text says otherwise.
 
 - **One write thread for every three connections.** Calls and processor time against Java:
 

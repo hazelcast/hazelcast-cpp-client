@@ -74,6 +74,8 @@ flowchart TB
 
 ## Key decisions
 
+Figures here are older series, the branch without and with the change, unless the text says otherwise.
+
 - **Derive from Boost's shared state.** Public signatures keep `boost::future`, and the dependence
   sits in one header. If Boost renames something, the client does not compile. If Boost changes the
   behaviour, we rely on the tests of the results. We checked Boost 1.83, 1.90 and 1.93.

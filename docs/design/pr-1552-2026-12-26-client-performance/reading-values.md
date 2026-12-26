@@ -16,9 +16,8 @@ flowchart LR
 On master a client thread copies the value out of the response and decodes it, and the caller frees
 it. All structures do this, some of them more than once.
 
-- **A continuation for each decoded value.** Against Java, 128 callers, on the branch without this
-  change: `put_if_absent` -53% calls and +280% time, `replace` -26% and +190%, `delete_entry` -54% and
-  +297%.
+- **A continuation for each decoded value.** Master against Java, 128 callers: `delete_entry` -65%
+  calls and +211% time, `replace` -59% and +189%.
 - **`boost::when_all` starts a thread for each `get_all` and `put_all`.** `get_all` of 10 keys has 20%
   of Java's throughput.
 - **A SQL page becomes a table of `boost::any`** before the caller sees a row. A `SELECT` by key has 44%
@@ -70,21 +69,20 @@ sequenceDiagram
 - **One change for all structures.** The proxies share the same helper, so PR 21 is one change repeated
   for each operation.
 
-Calls and processor time against Java, before and after the change (32 callers if not stated, 40
-hardware threads, 3 to 5 rounds):
+Calls and processor time against Java, final run (40 hardware threads, 32 callers if not stated):
 
-| Operation | Before | After |
+| Operation | Master | This design |
 |---|---|---|
-| `put_if_absent`, 128 callers | -53%, +280% | +7%, +1% |
-| `get_all` of 10 keys | -66%, +265% | -3%, -2% |
-| `put_all` of 10 entries | -55%, +267% | +14%, -36% |
-| map values, 10 of 10,000 | -1%, +48% | +4%, -16% |
-| `SELECT` by key (before is master) | -56%, +374% | +3%, +9% |
-| `pipelining`, one thread | -21%, -62% | +4%, -63% |
+| `delete_entry`, 128 callers | -65%, +211% | +18%, -9% |
+| `get_all` of 10 keys | -80%, +604% | -1%, -19% |
+| `put_all` of 10 entries | -69%, +207% | +16%, -47% |
+| map values, 10 of 10,000 | -21%, +208% | +1%, -28% |
+| `SELECT` by key | -56%, +396% | +3%, -17% |
+| `pipelining`, one thread | -79%, +223% | +4%, -63% |
 
-Time to write and read one object, without a cluster (one core, 5 rounds):
+Time to write and read one object without a cluster, the branch without and with PR 3 (one core, 5 rounds):
 
-| | Write, before and after | Read, before and after |
+| | Write, without and with | Read, without and with |
 |---|---|---|
 | IdentifiedDataSerializable | 303 and 145 ns | 389 and 237 ns |
 | Compact | 777 and 604 ns | 896 and 576 ns |
@@ -120,9 +118,9 @@ bring it.
 | PR | Title | Purpose | Size | Needs |
 |---|---|---|---|---|
 | 3 | Write and read serialized objects with less work | One store for each number, one lookup for each field, one buffer of the right size. One benchmark judges all three | 890 | - |
-| 5 | Pipeline calls without a thread for each call | One thread is level with Java, 8 threads twice as fast | 160 | - |
+| 5 | Pipeline calls without a thread for each call | One thread 4% ahead of Java, 8 threads twice as fast | 160 | - |
 | 10 | Read a value in the response, on the thread that asks for it | The decoder and the guard, first for the map | 430 | 9 |
-| 11 | Collect the responses of get_all and put_all without a thread for each call | The largest gain for its size | 300 | 10 |
-| 21 | Read collections, ringbuffers and map views where the caller asks | The same change for the other structures. List `get`: -34% to +4% against Java | 840 | 11, 12 |
-| 22 | Read a SQL result where the caller asks for it, with fewer allocations | `SELECT` by key: -56% to +3% against Java | 930 | 12, 20 |
-| 23 | Read the results of a transaction where the caller asks | 37.8K to 46.1K transactions per second, 243 to 113 µs | 215 | 21 |
+| 11 | Collect the responses of get_all and put_all without a thread for each call | The largest gain for its size: `get_all` -66% to -3% against Java, the branch without and with it | 300 | 10 |
+| 21 | Read collections, ringbuffers and map views where the caller asks | The same change for the other structures. List `get` against Java, final run: +1% (master -33%) | 840 | 11, 12 |
+| 22 | Read a SQL result where the caller asks for it, with fewer allocations | A page stays in the response, and a `SELECT` allocates less | 930 | 12, 20 |
+| 23 | Read the results of a transaction where the caller asks | 37.8K (master with #1506) to 46.1K transactions per second, 243 to 113 µs | 215 | 21 |

@@ -21,15 +21,16 @@ decrypts, encrypts, reads and writes. Each step is a turn of its event loop. We 
 `epoll_wait` calls per second, half of them for nothing. With 128 callers master reaches 31% of Java's
 throughput.
 
-The new write path alone does not help TLS. With all changes of the branch except this one, a `get` with
-128 callers was still 37% behind Java, and 69% behind on 8 processors.
+The other changes help TLS only in part. With all of them and without this one, a `get` with 128 callers
+was still 37% behind Java. On 8 processors nothing was gained: 69% behind.
 
 ## Java client reference
 
 Java puts a TLS handler into each of its two pipelines, so the input thread decrypts and the output
 thread encrypts. [`NioInboundPipeline`](https://github.com/hazelcast/hazelcast/blob/v5.7.0/hazelcast/src/main/java/com/hazelcast/internal/networking/nio/NioInboundPipeline.java)
 and [`NioOutboundPipeline`](https://github.com/hazelcast/hazelcast/blob/v5.7.0/hazelcast/src/main/java/com/hazelcast/internal/networking/nio/NioOutboundPipeline.java)
-run on different threads. We follow this structure.
+run on different threads. We follow this structure. The TLS handlers are not in the open source
+repository, so we link none.
 
 ## Design
 
@@ -45,8 +46,8 @@ run on different threads. We follow this structure.
 
 ## Key decisions
 
-- **Our own code between OpenSSL and the socket.** Calls and processor time against Java with TLS 1.3 and
-  AES-256-GCM (5 rounds, 3 members; "without" has every other change of the branch at that time):
+- **Our own code between OpenSSL and the socket.** Calls and processor time against Java, TLS 1.3 with
+  AES-256-GCM, 5 rounds, 3 members, earlier state ("without" has all other changes of that time):
 
   | Load | 40 hardware threads: master | without | with | 8 processors: master | with |
   |---|---|---|---|---|---|
@@ -65,7 +66,6 @@ run on different threads. We follow this structure.
 | Idea | Result | Why not |
 |---|---|---|
 | Keep Asio's stream and only improve the write path | with 8 processors and 128 callers 69% behind Java | one thread stays the limit |
-| One write thread for three connections, as without TLS | too few for `put` of 10 KB to three members | the writer also encrypts |
 
 ## Tests
 
@@ -79,9 +79,8 @@ run on different threads. We follow this structure.
 
 ## Risks
 
-- **An error here can cut or mix up requests.** An independent review found one such case on the branch:
-  a context that allows partial writes. It is corrected and has a test. Review the mutex, the partial
-  write and the new handshake of TLS 1.2 first.
+- **An error here can cut or mix up requests.** Review the mutex, the partial write and the new handshake of
+  TLS 1.2 first. A test covers a context that allows partial writes.
 - **Large values on up to 8 cores.** One reading thread also decrypts. With values of 10 KB and 128
   callers three threads gave 41 to 62% more throughput than one.
 - **Not measured:** OpenSSL other than 3.0, Windows, macOS.

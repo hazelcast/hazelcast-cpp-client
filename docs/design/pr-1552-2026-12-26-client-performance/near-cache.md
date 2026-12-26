@@ -18,7 +18,7 @@ flowchart TB
 
 ## Problem
 
-40 hardware threads, calls per second and processor time per call (5 rounds):
+Final run, 40 hardware threads, calls per second and processor time per call:
 
 | Load | Java | Master | This design |
 |---|---|---|---|
@@ -70,13 +70,16 @@ sequenceDiagram
 
 ## Key decisions
 
+Figures here are older series, the branch without and with the change, unless the text says otherwise.
+
 - **A map of our own.** A mutex for each of 128 shards gave 20 million hits per second with 32 callers,
   the map without locks 51 million, Java 47 (3 rounds, two series). `read_section` is the part to
   review most carefully.
-- **More marks, although some loads lose.** With one mark for each partition 10 to 43% of the misses lost
-  their mark and did not fill. Now 99% fill. The load with 10% writes and 128 callers gains 19 to 26%.
-  Loads that nearly always miss lose 4 to 29%, since each fill evicts another entry (5 rounds, two
-  hosts). They stay ahead of Java. PR 33 brings this and can be judged alone.
+- **More marks, although some loads lose.** With one mark for each partition 10 to 43% of the misses
+  lost their mark and did not fill. Now 99% fill. The load with 10% writes and 128 callers gains 19
+  to 26%. Loads that nearly always miss lose 7 to 29%, a `get_all` with half of its keys cached 4 to
+  5%, since each fill evicts another entry (5 rounds, two hosts). They stay ahead of Java. PR 33
+  brings this and can be judged alone.
 - **Own writes keep their second removal.** Without it an old value can stay after a repeated write. It
   costs about 4% of the calls at 10% writes.
 
@@ -110,11 +113,11 @@ sequenceDiagram
 | 7 | Write less to shared memory when the near cache has the value | Smaller record (128 to 80 bytes), fewer shared writes. On master the memory shows, the speed only after PR 30 | 190 | - |
 | 8 | Add a hash map that threads read without a lock | The base of PR 30 and 36. No gain alone | 850 | - |
 | 30 | Keep the near cache in a map that is read without a lock | Hits without a lock, eviction from a list. Misses with 128 callers: -23% to +121% against Java | 1,080 | 7, 8 |
-| 31 | Answer a hit of the near cache without a continuation | Completes the hit: from 1.1M to 51M per second with PR 8 and 30 | 340 | 12, 30 |
+| 31 | Answer a hit of the near cache without a continuation | Completes the hit: from 1.1M (master) to 51M per second, together with PR 8 and 30 | 340 | 12, 30 |
 | 32 | Fill the near cache where the response arrives | 37K to 227K misses per second | 630 | 31 |
 | 33 | Let a near cached get_all fill the near cache where the responses arrive | `get_all` with half of the keys cached: -14% to +152% against Java. More marks | 350 | 11, 32 |
 | 34 | Remove written keys from the near cache without a user thread | Own writes, `clear()`, `evict_all()`. Also ends calls that wait while the pool is full | 570 | 32 |
-| 35 | Read a replicated map as a map is read | One code for both. `get`: -33% to +5% against Java, hits 1.1M to 49M | 245 | 21, 34 |
+| 35 | Read a replicated map as a map is read | One code for both. Final run against Java: `get` +7% (master -32%), hits +22% | 245 | 21, 34 |
 
 PR 30 is above 1,000 lines. The map, the store and the eviction share one interface, and nearly half
 of the lines are removed ones.

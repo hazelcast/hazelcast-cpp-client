@@ -5,11 +5,11 @@
 | | |
 |---|---|
 | Client host | 40 hardware threads, two sockets, fixed clock, nothing else running. In the tables "40" means that the client may use all of them, "8" that it is bound to 8. The two are different hosts with the same processors |
-| Members | 3, each on a host of its own, version 5.7 |
-| Clients | C++ of master (411e9b7da), C++ with this design, Java client 5.7 on OpenJDK 21 |
+| Members | 3, each on a host of its own, version 5.7 (Enterprise for "40") |
+| Clients | C++ of master (411e9b7da), C++ with this design, Java client 5.7.1 Enterprise ("40") and 5.7.0 ("8") on OpenJDK 21 |
 | Build | Release, GCC 13, Boost 1.83, allocator of glibc, Linux 6.8 |
 | Data | 100,000 keys, values of 512 bytes if the table says nothing else |
-| Rounds | 5 rounds of 6 seconds for each load and client, after a warm-up of 3 seconds (Java 5). The order of the clients changes in each round. Figures are medians |
+| Rounds | 5 rounds of 6 seconds for each load and client, after a warm-up of 3 seconds (Java 5). 10 rounds for `get_map()` and the values of a replicated map. The order of the clients changes in each round. Figures are medians |
 | Processor time | User and system time of the whole client process, divided by its calls |
 | Spread | How far the rounds of a client differ. A smaller difference between two clients is no result |
 
@@ -63,6 +63,9 @@ exist only in the C++ program. One load is compared with two forms of the Java p
 | Time against master, median | -72% | -70% |
 | Behind master by more than the spread | none | none |
 
+Master gave no result for one load on "40", a near cached `get_all` with half of its keys cached. The
+largest loss against master inside the spread is reading the values of a replicated map: -10%, spread 16%.
+
 CP, SQL and others, 32 callers, 40 hardware threads, 5 rounds, measured later with the same method:
 
 | Load | Master against Java | This design against Java |
@@ -76,10 +79,14 @@ CP, SQL and others, 32 callers, 40 hardware threads, 5 rounds, measured later wi
 | Latch, count down | -7%, +106% | 0%, -30% |
 | Transaction with a queue | fails, see #1506 | +21%, -29% |
 | Transaction with a map | fails, see #1506 | +4%, -26% |
+| Continuation that nobody waits for, `launch::sync` | not in this run | +9%, -33% |
+| The same without a policy | not in this run | +8%, -29% |
+
+The last two rows have 4 callers with 64 `get` calls in flight each, and 8 rounds.
 
 ## Behind Java
 
-Every load whose median is behind, in calls or in processor time. **Bold** is more than the spread.
+Loads whose median is behind, in calls or in processor time. **Bold** is more than the spread.
 
 | Load, callers | Cores | Calls | Time | Spread of the calls |
 |---|---|---|---|---|
@@ -88,7 +95,6 @@ Every load whose median is behind, in calls or in processor time. **Bold** is mo
 | **Topic publish, 128** | 40 | -20% | +8% | 14% |
 | **`execute_on_keys()`, 32** | 8 | -1.9% | -39% | 1.4% |
 | the same | 40 | -1.6% | -39% | 5% |
-| get, one caller with 32 in flight | 40 | -20% | -54% | 31% |
 | Ringbuffer add, 128 | 40 | -7% | +3% | 35% |
 | Set contains, 128 | 40 | -3% | -3% | 22% |
 | PN counter add, 32 | 40, 8 | -2% | -22%, -25% | 14%, 4% |
@@ -104,20 +110,19 @@ Every load whose median is behind, in calls or in processor time. **Bold** is mo
 | Flake id, 32 | 40 | +13% | 5.5 times | not computed |
 | CP: try_lock, atomic get, set and increment, semaphore, 32 | 40 | -1% to -3% | -25% to -48% | not computed |
 
-One caller with 32 calls in flight was slow in 3 of 5 rounds on that host. It did not happen again in 25
-further rounds, where the C++ client was 9 to 11% ahead in the median. We take it for a disturbance and
-have not proven it.
+One load is left out: `get` with one caller and 32 calls in flight, 40 hardware threads. Its median in the
+final run is 20% behind (spread 31%), because 3 of 5 rounds were slow. In 25 later rounds no slow one came
+back, and the medians were 8 and 11% ahead. We do not know what disturbed the three rounds.
 
 **Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state
 ([tls.md](tls.md) has older figures).
 
 ## How to repeat it
 
-1. Use one client host and three member hosts, with a fixed clock and nothing else running.
-2. Write one program for each client with the same keys, the same random generator and the same latency
-   histogram. Read the processor time of the process from the operating system.
-3. Build master, the branch and the Java program. Let each print its commit and its settings.
-4. For each load run every program once in a round, change the order, and repeat for at least 5 rounds.
-   Take the median, and look at the spread before you look at the difference.
-5. Include a fixed rate far below the limit. It shows costs that a full load hides.
-6. For a pull request compare it with its base, and run the base twice in each round.
+The method above is the recipe. Our two benchmark programs are not in this repository. Points that
+we learned the hard way:
+
+- Let each program print its commit and its settings.
+- Look at the spread before you look at the difference.
+- Include a fixed rate far below the limit. It shows costs that a full load hides.
+- For a pull request compare it with its base, and run the base twice in each round.

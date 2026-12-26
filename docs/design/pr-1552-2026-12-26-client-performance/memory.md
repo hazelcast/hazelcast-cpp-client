@@ -72,6 +72,8 @@ flowchart LR
 
 ## Key decisions
 
+Figures here are older series, the branch without and with the change, unless the text says otherwise.
+
 | Change | Gain | Price |
 |---|---|---|
 | Anchors | 8% more asynchronous calls for 7% less time (5 rounds) | 48 KB for each client |
@@ -79,8 +81,13 @@ flowchart LR
 | Table of slots | 2 to 6% less time (5 rounds) | 64 KB for each client |
 | Ready futures | 98.6 million `get_map()` calls per second (10 rounds); Java 293 | up to 4.1 MB |
 | Short message in the object | 25% more calls for 15% less time: 4 callers, 64 continuations each (8 rounds) | none measured outside the spread |
-| Response into an old message | `put` with 32 callers 4% more calls (3 rounds); values of 1 KB with 128 callers 7 to 10% more on one host | at most 1,024 messages of 8 KB for each connection |
+| Response into an old message | `put` with 32 callers 4% more calls (3 rounds); values of 1 KB with 128 callers 7 to 10% more on one host | at most 1,024 messages of up to 8 KB for each connection |
 | Blocks return to their caller | 9% more calls for 15% less time: the same load (8 rounds) | `put` with 32 callers 2.7% more time; at most 131 KB for each thread |
+
+**One idle client** on a host with 40 cores uses about 0.9 MB of heap, and its process has 13.8 MB resident
+and 115 threads. The prices above come on top as far as a load needs them. A near cache adds 65 KB of marks,
+a TLS connection [about 80 KB](tls.md#key-decisions). A later change with its own ticket lowers the number
+of threads.
 
 | Idea | Result | Why not |
 |---|---|---|
@@ -88,18 +95,17 @@ flowchart LR
 | Keep one long request buffer and one long value for each thread | `put` of 1 KB: 1.4 to 4.3% less time; nothing at 512 bytes and 10 KB | [left out](split.md#left-out) |
 | Look up the class of a portable object without a lock | nothing in a whole call | [left out](split.md#left-out) |
 | Keep 64 old messages for each connection | asynchronous `put` 392K to 305K | a `put` holds its response until its backup is there |
-| Object name inside the invocation, larger lists in glibc | nothing | |
 
 ## Tests
 
-`ClientMessageTest` (no byte of a request stays unset), `ClientMessageBuilderTest`,
+`ClientMessageTest` (compares requests byte by byte), `ClientMessageBuilderTest`,
 `invocation_registry_test` (100,000 ids that collide), `partition_owner_test`, `proxy_lookup_test`,
 `thread_blocks_test`, `call_memory_test`.
 
 ## Risks
 
-- **Every byte of a request must be set now.** Old code could rely on zeros. The test above looks at each
-  request.
+- **Requests are no longer filled with zeros first,** so each encoder writes all of its fields. A
+  test compares the requests.
 - **Bytes inside the object move with it.** A pointer from `wr_ptr` is valid until the next write. We read
   all its callers by hand.
 - **PR 37 is a small allocator of our own.** Look at the end of a thread. AddressSanitizer needs marks to
@@ -111,7 +117,7 @@ flowchart LR
 
 | PR | Title | Purpose | Size | Needs |
 |---|---|---|---|---|
-| 2 | Build and read messages with fewer blocks | No zeros first, short messages in the object, responses into old messages | 350 | - |
+| 2 | Build and read messages with fewer blocks | No zeros first, short messages in the object, responses into old messages. The gain of the short message shows after PR 1 | 350 | - |
 | 20 | Start a call without writing to memory that all callers write | Anchors, lookup of owner and connection, table of slots, choice of a member. One measurement judges them: processor time with 128 callers | 705 | 1 |
 | 36 | Give a thread the same future again for an object that exists | `get_map()` in front of each operation: 0.6 to 98.6 million per second | 415 | 8, 12, 20 |
 | 37 | Hand the memory of a call back to the thread that made it | For programs with continuations that nobody waits for | 530 | 9 |

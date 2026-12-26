@@ -4,8 +4,8 @@
 flowchart TB
     s["you call then(f)<br/>on a future of the client"]:::caller --> q1(["Which policy?"])
     q1 -->|"launch::async"| n["a new thread"]:::other
-    q1 -->|"your executor"| y["your executor"]:::other
-    q1 -->|"none or<br/>launch::sync"| q3(["Does a thread wait in get()<br/>of the new future before<br/>the response arrives?"])
+    q1 -->|"your executor"| y["a pool thread hands f<br/>to your executor"]:::other
+    q1 -->|"none or<br/>launch::sync"| q3(["Does a thread call get() on<br/>the new future before a<br/>pool thread takes f?"])
     q3 -->|"yes"| c2["that thread runs f"]:::caller
     q3 -->|"no"| e["user executor runs f"]:::executor
     classDef caller fill:#ffd8a8,stroke:#e8590c,color:#1f2328
@@ -14,16 +14,17 @@ flowchart TB
 ```
 
 *Where does my continuation run? If the result is there already, `launch::sync` runs `f` at once on
-the thread that calls `then()`.*
+the thread that calls `then()`. While all pool threads are busy, your executor waits too.*
 
 ## Problem
 
 A continuation is code of the application and may block, so the reading thread must not run it.
 
 - **`then(f)` without a policy starts a thread for each call.** Our own examples use this form. With 32
-  callers it reaches 16% of Java's throughput, for 4.5 times the processor time.
-- **`then(launch::sync, f)` wakes a pool thread for each result.** With 128 callers it was 33% behind
-  Java, and three quarters of the profile were in the kernel.
+  callers it reaches 16% of Java's throughput, for 5.2 times the processor time
+  (master, final run).
+- **`then(launch::sync, f)` wakes a pool thread for each result.** With 128 callers the branch
+  without this change was 33% behind Java, with three quarters of the profile in the kernel.
 - **Calls of the client itself need the pool.** If all its threads wait, the client cannot reconnect or
   fetch a schema.
 
@@ -70,7 +71,8 @@ makes three.*
   ends on master and can block here. The change therefore comes with a major release, and
   `launch::async` brings the old behaviour back for a single call.
 
-Calls and processor time against Java's `thenApply` (40 hardware threads):
+Calls and processor time against Java's `thenApply`, in the series that decided (older, all options built
+on the branch, 3 rounds for each column, 40 hardware threads):
 
 | | 32 callers wait | 4 callers, nobody waits |
 |---|---|---|
@@ -79,7 +81,9 @@ Calls and processor time against Java's `thenApply` (40 hardware threads):
 | **the reader in `get()`** | +20%, -56% | |
 | **the pool with a shared wake-up** | | -11%, -15% |
 
-(3 rounds for each column, all built on the branch.)
+Today, with the later changes: 32 callers that wait make 22% more calls than Java for 58% less time (final
+run). Four callers with 64 calls in flight each, and nobody who waits, make 9% more for 33% less with
+`launch::sync`, and 8% more for 29% less without a policy (8 rounds, 3 members).
 
 | Idea | Result | Why not |
 |---|---|---|

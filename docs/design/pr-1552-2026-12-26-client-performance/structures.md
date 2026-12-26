@@ -27,16 +27,15 @@ user executor for that.
 | Flake id | -7%, nearly 8 times | a wake-up for each caller and batch |
 | Executor service, key owner | -20%, +66% | two continuations for each task |
 
-(40 hardware threads, 3 members, 5 rounds. CP calls wait for the members, so there the processor time
-tells more than the calls.)
+(Final measurement, 40 hardware threads, 3 members, 5 rounds. CP calls wait for the members, so
+there the processor time tells more than the calls.)
 
 ## Java client reference
 
-Java completes these calls on the thread that delivers the response or on its default executor.
 [`ClientPNCounterProxy`](https://github.com/hazelcast/hazelcast/blob/v5.7.0/hazelcast/src/main/java/com/hazelcast/client/impl/proxy/ClientPNCounterProxy.java)
-keeps the clock in a volatile field and stores only a newer one, without a lock. The session manager of
-Java takes a read lock for an open session. We follow the second fully; our clock keeps its mutex and is
-left alone when nothing changed.
+keeps the clock in a volatile field and stores only a newer one, without a lock. [`ProxySessionManager`](https://github.com/hazelcast/hazelcast/blob/v5.7.0/hazelcast/src/main/java/com/hazelcast/cp/internal/session/ProxySessionManager.java)
+takes a read lock for an open session. We follow the second; our clock keeps its mutex and is left alone
+when nothing changed.
 
 ## Design
 
@@ -57,11 +56,12 @@ left alone when nothing changed.
   want to remove. The price is a rule that no compiler checks: a handler takes no lock that somebody
   holds during a request. A review of our own code found one such lock in the session manager. It is
   gone.
-- **The session lock comes first and alone (PR 6).** It is 130 lines, needs no other part, and brings
-  most of the throughput: 61,800 to 94,600 lock and unlock calls per second, 99th percentile 2.7 to
-  0.5 ms (3 rounds, 32 callers). The handler then took the processor time from 54 to 33 µs.
+- **The session lock comes first and alone (PR 6).** It is 130 lines, needs no other part, and
+  brings most of the throughput: 61,800 to 94,600 lock and unlock calls per second, 99th percentile
+  2.7 to 0.5 ms (older series, the branch without and with it, 3 rounds, 32 callers). The handler
+  then took the processor time from 54 to 33 µs.
 
-This design against Java (32 callers, 5 rounds):
+This design against Java (final state, 32 callers, 5 rounds):
 
 | Operation | Calls | Processor time |
 |---|---|---|
@@ -73,10 +73,8 @@ This design against Java (32 callers, 5 rounds):
 | PN counter `get` | -13% | -13% |
 | Flake id | +13% | 5.5 times |
 
-| Idea | Result | Why not |
-|---|---|---|
-| Flake ids: a cursor without a lock in place of the shared pointer to the batch | 7.0 to 7.2 µs for an id where the present form has 6.6 | the lock was not the cost |
-| PN counter: response threads that do not wait awake | no change | one member is the limit |
+*Rejected* for flake ids: a cursor without a lock in place of the shared pointer to the batch. An id
+cost 7.0 to 7.2 µs, the present form 6.6.
 
 **Left open.** A PN counter and flake ids stay behind Java. For the counter a part is in the member: with
 fewer threads for client calls in the member, both clients gain a third or more. For flake ids it is the
@@ -102,8 +100,8 @@ wake-up of each waiting caller.
 | PR | Title | Purpose | Size | Needs |
 |---|---|---|---|---|
 | 6 | Share the lock of the CP session manager between readers | Callers of different locks no longer wait for each other | 130 | - |
-| 24 | Complete the calls of the executor service where the response arrives | -21% to +12% against Java | 140 | 10 |
-| 25 | Complete the calls of the CP atomics and the latch where the response arrives | From 1.4 to 2.1 times Java's processor time to 0.5 to 0.7 times | 555 | 10 |
+| 24 | Complete the calls of the executor service where the response arrives | -12% to +12% against Java, the branch without and with it; master -20% | 140 | 10 |
+| 25 | Complete the calls of the CP atomics and the latch where the response arrives | Master needs 1.4 to 2.1 times Java's processor time, this design 0.5 to 0.7 times | 555 | 10 |
 | 26 | Handle the responses of a PN counter where they arrive | Brings `handled_invocation_result` with its first user | 570 | 12 |
-| 27 | Handle the responses of the fenced lock and the semaphore where they arrive | Less processor time than Java, from twice and four times as much | 760 | 6, 26 |
-| 28 | Hand a batch of flake ids to the waiting callers directly | 8.4 to 6.5 µs for an id, 99th percentile 1.7 to 0.5 ms | 290 | 12 |
+| 27 | Handle the responses of the fenced lock and the semaphore where they arrive | Less processor time than Java; master needs twice and four times as much | 760 | 6, 26 |
+| 28 | Hand a batch of flake ids to the waiting callers directly | 8.4 to 6.5 µs for an id, 99th percentile 1.7 to 0.5 ms, the branch without and with it | 290 | 12 |

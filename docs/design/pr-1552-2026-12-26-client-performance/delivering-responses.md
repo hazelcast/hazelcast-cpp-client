@@ -53,6 +53,8 @@ a response thread.*
 
 ## Key decisions
 
+Figures here are older series, the branch without and with the change, unless the text says otherwise.
+
 - **16 responses for each read.** One read can bring hundreds, and the other connections of the thread
   would wait for them.
 
@@ -64,14 +66,17 @@ a response thread.*
   | 32 | 16.6 µs | 1,036 µs |
   | none | 16.4 µs | 2,964 µs |
 
-  (4 rounds on the left, 6 runs on another host on the right.) 8 and 16 are close. Beside bursts of
-  2,000 asynchronous calls 16 is worse than response threads only: 708 against 604 µs.
+  (4 rounds on the left, 6 runs on another host on the right.) 8 and 16 are close.
+  The table shows the one of four patterns where 16 beats response threads only. In the others it is 11
+  to 17% worse: 568 against 512 µs beside 500 blocked callers, 708 against 604 beside 2,000 asynchronous
+  calls, 1,830 against 1,643 beside 2,000 calls with a continuation. We accept that for 9 to 14% less
+  processor time.
 - **Wait awake only while responses come close together.** At 25,000 calls per second a fixed wait
   costs 179 µs for each call, the rule 100 µs, no wait 100 µs (5 rounds). Where the clock follows the
   load, a client without the wait loses 9% of its calls with 32 callers. With a constant clock the wait
   costs 2 to 4% processor time today.
-- **One reading thread on up to 8 cores.** With a quota of 8 cores, calls and time against Java (5
-  rounds):
+- **One reading thread on up to 8 cores.** Calls and time against Java, earlier state, quota of 8
+  cores (5 rounds):
 
   | | 3 reading threads | 1 reading thread |
   |---|---|---|
@@ -79,8 +84,9 @@ a response thread.*
   | get, 32 callers | +8%, +3% | **+7%, -5%** |
   | get of 10 KB, 32 callers | +43%, -4% | **-4%, -1%** |
 
-  Large values pay for it. An application that moves them on a small machine sets
-  `hazelcast.client.io.thread.count` to 3.
+  Large values pay for it. In the final run, bound to 8 processors, `get` of 10 KB with one reading
+  thread is 39% ahead of Java. We have not measured three threads in that state. An application that
+  moves them on a small machine sets `hazelcast.client.io.thread.count` to 3.
 
 | Idea | Result | Why not |
 |---|---|---|
@@ -98,9 +104,11 @@ burst of 300 responses in one read. `CpuQuotaTest`, `IoThreadCountTest`, `UserEx
 
 ## Risks
 
-- **The reading thread completes calls.** Nothing there may block. Read what runs on it in PR 17.
-- **The awake wait burns time for time.** It is the first part to drop if you do not want it. With
-  `hazelcast.client.response.thread.spin.micros=0` it is off.
+- **The reading thread completes calls.** Nothing there may block. On master the library hands each result
+  to the user executor first, so PR 17 can come before the core. Read in it what a failed call does on
+  this thread, and merge #1547 before it: a `disconnected` handler can run there today.
+- **The awake wait costs processor time to save waiting time.** It is the first part to drop if you
+  do not want it. With `hazelcast.client.response.thread.spin.micros=0` it is off.
 - **PR 18 was measured with write threads of their own.** It follows PR 14 for that reason.
 - **The gain of PR 29 is weak evidence:** single runs of 3 seconds, 9.6 to 7.0 µs for an event of a
   map with 4 listeners.
