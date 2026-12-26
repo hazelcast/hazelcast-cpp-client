@@ -3058,7 +3058,9 @@ protected:
             ASSERT_TRUE(nearCacheRecordStore->get(get_shared_key(i)));
         }
 
-        hazelcast::util::sleep(maxIdleSeconds + 1);
+        // The time of an access is kept to the second, so a record may stay a
+        // second longer
+        hazelcast::util::sleep(maxIdleSeconds + 2);
 
         for (int i = 0; i < DEFAULT_RECORD_COUNT; i++) {
             ASSERT_FALSE(nearCacheRecordStore->get(get_shared_key(i)));
