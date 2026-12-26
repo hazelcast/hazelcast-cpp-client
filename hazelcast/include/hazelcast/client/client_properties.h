@@ -190,7 +190,9 @@ public:
     static const std::string INVOCATION_TIMEOUT_SECONDS_DEFAULT;
 
     /**
-     * Number of the threads to handle the incoming event packets.
+     * Number of the threads to handle the incoming event packets. A client with
+     * a number below 1 is not created: new_client() fails with
+     * illegal_argument.
      */
     static const std::string EVENT_THREAD_COUNT;
     static const std::string EVENT_THREAD_COUNT_DEFAULT;

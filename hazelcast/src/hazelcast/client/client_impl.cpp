@@ -335,6 +335,15 @@ hazelcast_client_instance_impl::init_listener_service()
 {
     auto eventThreadCount = client_properties_.get_integer(
       client_properties_.get_event_thread_count());
+    // Each event of a partition is given to one of these threads by the
+    // remainder of the partition id divided by their number
+    if (eventThreadCount < 1) {
+        BOOST_THROW_EXCEPTION(exception::illegal_argument(
+          "hazelcast_client_instance_impl::init_listener_service",
+          (boost::format("%1% must be at least 1, but is %2%") %
+           client_properties::EVENT_THREAD_COUNT % eventThreadCount)
+            .str()));
+    }
     return std::make_shared<spi::impl::listener::listener_service_impl>(
       client_context_, eventThreadCount);
 }
