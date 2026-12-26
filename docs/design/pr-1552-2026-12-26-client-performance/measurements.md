@@ -113,6 +113,9 @@ One load is left out: `get` with one caller and 32 calls in flight, 40 hardware 
 final run is 20% behind (spread 31%), because 3 of 5 rounds were slow. In 25 later rounds no slow one came
 back, and the medians were 8 and 11% ahead. We do not know what disturbed the three rounds.
 
+The figures are from before two late changes: the PN counter reads without a lock, and the reading
+thread tries again to deliver. The later series of the PN counter is in the table.
+
 **Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state
 ([tls.md](tls.md) has older figures).
 
@@ -123,3 +126,8 @@ we learned the hard way:
 
 - Include a fixed rate far below the limit. It shows costs that a full load hides.
 - For a pull request compare it with its base, and run the base twice in each round.
+- A build can differ by up to 4% in processor time because its code lies at other addresses. Two
+  functions that nobody calls made `set` 3.8% dearer. A smaller difference needs a count of
+  instructions, or a second pair of builds with aligned functions.
+- A load at the limit of a rule needs more rounds. `get` with 8 callers and 64 in flight showed a loss
+  of 5.7% after 5 rounds and none after 20.

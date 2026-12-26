@@ -62,7 +62,7 @@ PR 20. PR 2, 3, 5, 6, 29, 36 and 37 are not in the picture.*
 | 14 | Write to a connection on another thread than the one that reads it | 465 | 1 | #1534 | [writing](writing-requests.md) |
 | 15 | Write a request on the calling thread while the client is not busy | 345 | 14 | - | [writing](writing-requests.md) |
 | 16 | Gather requests before they are sent | 425 | 11, 15 | - | [writing](writing-requests.md) |
-| 17 | Deliver the responses on the reading thread while it has time | 290 | 4, 15 | #1547 | [responses](delivering-responses.md) |
+| 17 | Deliver the responses on the reading thread while it has time | 310 | 4, 15 | #1547 | [responses](delivering-responses.md) |
 | 18 | Read and write a TLS connection on two threads | 720 | 15 | - | [TLS](tls.md) |
 | 19 | Size the thread pools by the cores that the process may use | 175 | 14, 18 | - | [responses](delivering-responses.md) |
 | 20 | Start a call without writing to memory that all callers write | 705 | 1 | #1512, #1531, #1539 | [memory](memory.md) |
@@ -127,11 +127,13 @@ needed on their own, also for 5.7.z. Merge these first, because the most depends
 - #1534 for PR 14, #1512, #1531 and #1539 for PR 20
 
 Some stand on each other: #1507, #1525, #1527. #1516, #1523, #1528. #1537, #1538. #1534, #1549. #1542
-needs #1516 and #1538. No pull request here depends on #1550.
+needs #1516 and #1538. No pull request here depends on #1550, #1551 or #1553.
 
 #1549 touches 22 product files and meets PR 20, 36 and most structures. We decide how the two fit together before
-PR 20 is opened. The branch that we measured does not contain #1539, #1541 to #1543 and #1545 to
-#1550. After they are in, the main loads have to be measured again.
+PR 20 is opened. The branch that we measured does not contain #1539, #1541 to #1543, #1545 to #1551
+and #1553. We merged them into it for a trial: both test suites pass, and `get` and `set` execute the
+same number of instructions within 0.3%. #1549 needed three additions there. After the fixes are in,
+the main loads have to be measured again.
 
 ## Left out
 
@@ -154,8 +156,8 @@ PR 20 is opened. The branch that we measured does not contain #1539, #1541 to #1
    stay ahead of Java. Do you agree?
 6. **Keep or leave out?** The awake wait in PR 4, where a response thread looks for work for up to 100
    µs before it sleeps: it costs 2 to 4% processor time with a fixed clock and saves 9% of the calls
-   where the clock follows the load. In about 1 of 10 runs a response thread stayed awake all the time,
-   for up to 20% more processor time; a [correction](delivering-responses.md#design) is being tested.
+   where the clock follows the load. PR 17 ends it when it lasts
+   [longer than it helps](delivering-responses.md#key-decisions).
    The latch in PR 25: a call that programs make rarely. The events in PR 29: weak evidence.
 7. **New defaults and properties** ([README](README.md#what-changes-for-an-application)): one reading
    thread on up to 8 cores. In the final run it is ahead of Java there, also with 10 KB (+39%); in an older

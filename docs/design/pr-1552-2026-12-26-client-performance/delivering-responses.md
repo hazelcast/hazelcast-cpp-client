@@ -37,12 +37,10 @@ a response thread.*
 
 - **`response_delivery`** compares the processor time of the reading thread with the clock every
   100 ms. Above 85% the response threads take over. The reading thread gets the work back when the
-  responses per second fall below 70% of the number at the change. It switches once a second at most.
-  **Open:** with this rule a reading thread that was busy once can leave its work to a response thread
-  for good, because under a steady load the responses never fall below 70%. That thread then waits
-  awake all the time. We saw a fifth thread at work in 13 of 150 runs of `set` with 32 callers, for up
-  to 20% more processor time and about 3% fewer calls. That the rule causes it is our reading and not
-  proven. We are testing a correction. It comes with PR 4 or 17, before they are opened.
+  responses per second fall below 70% of the number at the change.
+- **It tries again.** A steady load never falls below 70%, so one busy moment would hand the work over
+  for good. After a second the reading thread takes the work back for 100 ms, and keeps it if it needs
+  at most 75% of a processor. If not, the next try comes after 2 seconds, then 4, up to a minute.
 - **A batch for one thread.** What the reading thread leaves over goes to one response thread at the
   end of the read, with one lock and at most one wake-up.
   [`ClientResponseHandler`](../../../hazelcast/include/hazelcast/client/spi/impl/ClientResponseHandler.h)
@@ -79,7 +77,21 @@ Figures here are older series, the branch without and with the change, unless th
 - **Wait awake only while responses come close together.** At 25,000 calls per second a fixed wait
   costs 179 µs for each call, the rule 100 µs, no wait 100 µs (5 rounds). Where the clock follows the
   load, a client without the wait loses 9% of its calls with 32 callers. With a constant clock the wait
-  costs 2 to 4% processor time today, and up to 20% in the runs with the open problem above.
+  costs 2 to 4% processor time.
+- **Try again, at 75%.** Without the tries one disturbed window left a response thread awake until the
+  end of the run. We saw that in 13 of 150 runs of `set` with 32 callers. With such a window made on
+  purpose (10 runs on each of two hosts):
+
+  | `set`, 32 callers | awake to the end | time per call |
+  |---|---|---|
+  | no tries | 19 of 20 runs | 24.6 and 25.4 µs |
+  | **tries, limit 75%** | 0 of 20 | 20.8 and 22.0 µs |
+  | tries, limit 65% | 0 of 20 | 20.8 and 22.3 µs |
+
+  The tries do not prevent the state, they end it after about a second. In 1 of 80 normal runs a
+  response thread was still awake for most of the time. We suspect several busy moments in a row. We found no loss
+  that both hosts confirm: 13 loads on all cores and 13 on 8 processors, 10 rounds or more. The largest
+  on one host is 2.3% fewer calls, for near cache misses with 128 callers on 8 processors.
 - **One reading thread on up to 8 cores.** Calls and time against Java, earlier state, quota of 8
   cores (5 rounds):
 
@@ -96,6 +108,7 @@ Figures here are older series, the branch without and with the change, unless th
 | Idea | Result | Why not |
 |---|---|---|
 | The awake wait counts hand-overs, not responses | 5 to 14% fewer calls (2 rounds) | it never switched on |
+| A try passes at 85%, the limit for handing over | 6% fewer calls for `get` with 8 callers and 64 in flight (16 runs, one host) | just below 85% hardly any time is left for reading |
 | A moving average in place of counting over 4 ms | 254K where the fixed wait has 270K | it jumps around the limit |
 | A limit of 64 KB for each read | `get` of 10 KB: lead over Java down from 31% to 17% (3 rounds) | did not protect the other connections |
 
