@@ -64,6 +64,7 @@
 #include <hazelcast/client/serialization/pimpl/data_input.h>
 #include <hazelcast/client/serialization/pimpl/data_output.h>
 #include <hazelcast/client/serialization/serialization.h>
+#include <hazelcast/client/internal/socket/TcpSocket.h>
 #include <hazelcast/client/socket_interceptor.h>
 #include <hazelcast/client/socket.h>
 #include <hazelcast/client/spi/ClientContext.h>
@@ -1498,6 +1499,38 @@ protected:
 
 #endif
 };
+
+// The thread of the io context has ended, as at the shutdown of the client,
+// when an application thread connects.
+TEST(tcp_socket_connect_test, a_connect_on_a_stopped_io_context_fails)
+{
+    boost::asio::io_context io;
+    io.run();
+    ASSERT_TRUE(io.stopped());
+    boost::asio::ip::tcp::resolver resolver(io);
+    config::socket_options options;
+    std::chrono::milliseconds timeout(200);
+    internal::socket::TcpSocket socket(
+      io, address("127.0.0.1", 1), options, timeout, resolver);
+
+    // a connect that fails does not use the connection
+    auto outcome =
+      std::async(std::launch::async, [&socket]() { socket.connect(nullptr); });
+    const auto status = outcome.wait_for(std::chrono::seconds(30));
+    if (status != std::future_status::ready) {
+        // runs the steps, so that a failed test ends
+        io.restart();
+        io.run_for(std::chrono::seconds(30));
+    }
+
+    ASSERT_EQ(std::future_status::ready, status) << "the connect did not end";
+    try {
+        outcome.get();
+        FAIL() << "the connect did not fail";
+    } catch (const boost::system::system_error& e) {
+        ASSERT_EQ(boost::asio::error::operation_aborted, e.code());
+    }
+}
 
 TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
 {

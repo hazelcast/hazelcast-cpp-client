@@ -121,6 +121,18 @@ public:
         // Only the steps hold the attempt from here on, so that its promise
         // breaks and the caller wakes up if the io context drops them.
         attempt.reset();
+        // The thread of the io context ends when the client shuts down. The
+        // steps that are left then never run, and the context, which outlives
+        // the client's threads, does not drop them either.
+        while (outcome.wait_for(std::chrono::milliseconds(100)) !=
+               std::future_status::ready) {
+            if (io_.stopped() && outcome.wait_for(std::chrono::seconds(0)) !=
+                                   std::future_status::ready) {
+                throw boost::system::system_error(
+                  boost::asio::error::operation_aborted,
+                  "The client shut down during the attempt to connect");
+            }
+        }
         outcome.get();
     }
 
