@@ -528,6 +528,19 @@ protected:
     client_config client_config_;
 };
 
+TEST_F(ConfiguredBehaviourTest, client_needs_at_least_one_event_thread)
+{
+    for (const char* count : { "0", "-1" }) {
+        client_config config;
+        // So that no member is needed
+        config.get_connection_strategy_config().set_async_start(true);
+        config.set_property(client_properties::EVENT_THREAD_COUNT, count);
+        ASSERT_THROW(new_client(std::move(config)).get(),
+                     exception::illegal_argument)
+          << count;
+    }
+}
+
 TEST_F(ConfiguredBehaviourTest, testAsyncStartTrueNoCluster)
 {
     client_config_.get_connection_strategy_config().set_async_start(true);
