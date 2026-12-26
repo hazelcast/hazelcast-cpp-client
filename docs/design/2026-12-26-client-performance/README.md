@@ -1,0 +1,223 @@
+# Client performance: design and plan
+
+**Date:** 2026-12-26 \
+**Status:** Draft for review, documents only \
+**Release:** 6.0.0 \
+**Ticket:** CTT-1674 \
+**Builds on:** [#1410](../pr-1410-2026-03-05-cpp-io-thread-count-design.md) and
+[#1412](../pr-1412-2026-03-05-cpp-io-pipeline-sync-to-java-design.md)
+
+The C++ client of master is slower than the Java client on nearly every load that we measured, and
+it uses about three times the processor time for each call. We wrote and measured a set of changes
+on a branch. It is ahead of Java on most loads and uses less processor time. This pull request asks
+you to agree on two things before any code comes: the design, and the way we split it into
+[37 pull requests](split.md).
+
+## Problem
+
+32 threads read a map in a loop, `map->get<int, std::string>(key).get()`. Master makes 32% fewer
+calls per second than Java and needs 2.8 times the processor time for each. With 128 threads it
+reaches 38% of Java's throughput.
+
+We found four causes. Each has a measurement behind it.
+
+| Cause | Evidence | Topic |
+|---|---|---|
+| Too many thread switches: the response of one `get` passes through three threads of the client before the caller has its value | A prototype without them made 108K calls per second instead of 71K. Removing only one of the two gave nothing (one run on a laptop) | [Call and result](call-and-result.md), [responses](delivering-responses.md) |
+| A new thread for some calls: `then(f)` without a policy, `get_all`, `put_all` | `get_all` of 10 keys: 20% of Java's throughput, 7 times its processor time | [Continuations](continuations.md), [reading values](reading-values.md) |
+| Too few requests in each system call | 176K network segments per second where Java sends 123K | [Writing requests](writing-requests.md) |
+| Memory that all threads write, and blocks that another thread frees | A test build without the shared reference counts made 12% more asynchronous calls | [Memory](memory.md) |
+
+## Result
+
+Change in calls per second and in processor time per call. The client host has 40 hardware threads;
+in the two right columns the client may use 8 of them. Medians of 5 rounds, 3 members, values of
+512 bytes. [measurements.md](measurements.md) has the method and more loads.
+
+| Load | 40: against master | 40: against Java | 8: against master | 8: against Java |
+|---|---|---|---|---|
+| get, 32 callers | +53%, -72% | +4%, -22% | +112%, -68% | +14%, -10% |
+| put, 32 callers | +37%, -68% | +5%, -25% | +56%, -63% | +6%, -8% |
+| get, 128 callers | +223%, -74% | +22%, -14% | +256%, -72% | +16%, -6% |
+| put, 128 callers | +194%, -71% | +12%, -13% | +197%, -71% | +6%, -4% |
+| get of 10 KB, 32 callers | +74%, -82% | +9%, -29% | +190%, -81% | +39%, -22% |
+| get_all of 10 keys, 32 callers | +389%, -89% | -1%, -19% | +615%, -89% | +17%, -15% |
+| `get(k).then(f).get()`, 32 callers | +688%, -92% | +22%, -58% | +598%, -88% | +52%, -41% |
+| get at 25,000 calls per second | time -51% | time -33% | time -55% | time -35% |
+
+Over all 106 loads the median against Java is +7% calls and -22% processor time with 40 hardware
+threads, and +10% and -12% with 8. No load is behind master by more than the spread of its rounds.
+
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2da44e, #8c959f"}}}}%%
+xychart-beta horizontal
+  title "Calls per second, Java = 100"
+  x-axis ["get, 32 callers", "put, 32", "get, 128", "put, 128"]
+  y-axis "percent of Java" 0 --> 130
+  bar [104, 105, 122, 112]
+  bar [68, 77, 38, 38]
+```
+
+*How far is master from Java, and where does the design end? Green is this design, the grey bar
+inside it is master. 40 hardware threads.*
+
+## The way of a call, before and now
+
+```mermaid
+flowchart TB
+    subgraph before["master: four hand-overs"]
+        direction LR
+        c1["caller"]:::caller -->|"1"| io1["IO thread<br/>writes"]:::reading
+        io1 --> m1["member"]:::other
+        m1 --> io2["IO thread<br/>reads"]:::reading
+        io2 -->|"2"| r1["response<br/>thread"]:::response
+        r1 -->|"3"| e1["user<br/>executor"]:::executor
+        e1 -->|"4"| c2["caller has<br/>the value"]:::caller
+    end
+    subgraph after["this design: two hand-overs"]
+        direction LR
+        c3["caller"]:::caller -->|"1"| w1["write<br/>thread"]:::writing
+        w1 --> m2["member"]:::other
+        m2 --> rd["reading<br/>thread"]:::reading
+        rd -->|"2"| c4["caller decodes<br/>the value"]:::caller
+    end
+    before ~~~ after
+    classDef caller fill:#ffd8a8,stroke:#e8590c,color:#1f2328
+    classDef reading fill:#a5d8ff,stroke:#1971c2,color:#1f2328
+    classDef writing fill:#96f2d7,stroke:#099268,color:#1f2328
+    classDef response fill:#eebefa,stroke:#9c36b5,color:#1f2328
+    classDef executor fill:#ffec99,stroke:#f08c00,color:#1f2328
+    classDef other fill:#dee2e6,stroke:#868e96,color:#1f2328
+```
+
+*How many threads does a `get` pass through? A numbered arrow is a hand-over: one thread queues work
+and wakes another one. The reading thread never decodes a value and never runs code of the application.*
+
+These names hold in all documents:
+
+| Thread | What it does | How many |
+|---|---|---|
+| caller | Thread of the application that calls the client | yours |
+| reading thread | Reads the responses of its connections; #1410 calls it IO thread | 3, or 1 on up to 8 cores |
+| write thread (new) | Sends the requests of its connections | 1 for every 3 connections, 1 for every 2 with TLS |
+| response thread | Helps a reading thread that is busy | 4 |
+| user executor | Pool for continuations | 2 for each core, at least 8 |
+
+## Java client reference
+
+We took the structure from the Java client: the caller writes when it is alone, input and output
+have threads of their own, the caller decodes. We depart from it in four places, each because a
+measurement asked for it: the reading thread also delivers under load, the write thread waits 8 µs
+to gather requests, one write thread serves three connections, and a caller that waits for its
+continuation runs it. Each topic links the Java classes.
+
+## Key decisions
+
+1. **The result of a call is the shared state of the caller's future.** The reading thread
+   completes it and wakes the caller. A call needs no continuation inside the library.
+   `put_if_absent` with 128 callers went from 53% behind Java to 7% ahead.
+   *Rejected:* a future type of our own. It costs the same at run time and changes every public
+   signature. *Price:* we depend on `boost::detail::shared_state`.
+   [Call and result](call-and-result.md)
+2. **The caller decodes the value.** A deserializer runs in `get()`, on the thread that wants the
+   value. *Rejected:* decoding on a client thread, which costs a hand-over and blocks that thread
+   if a serializer waits. [Reading values](reading-values.md)
+3. **The caller writes only when it is alone.** Under load a write thread gathers requests.
+   *Rejected:* callers write small requests themselves under load; 10 to 19% fewer calls.
+   [Writing requests](writing-requests.md)
+4. **One write thread for every three connections.** With three members, a `get` with 128 callers
+   needs 17% less processor time than Java; with a thread for each connection it needs 1% less.
+   *Rejected:* one thread for all; with eight members it was up to 20% behind Java.
+   [Writing requests](writing-requests.md)
+5. **The reading thread delivers up to 16 responses of each read.** This saves 9 to 14% processor
+   time with 32 callers. *Rejected:* no limit; a small call beside bursts then waits up to four
+   times as long at the 99th percentile. [Responses](delivering-responses.md)
+6. **`then(f)` without a policy runs on the user executor, or on the caller that waits for it.**
+   That is 120% of Java's throughput where master has 16%. *Rejected:* a new thread for each, as
+   Boost does. *Price:* continuations that wait for each other can block the pool.
+   [Continuations](continuations.md)
+7. **A hit in the near cache writes no shared memory.** 60 million hits per second with 32 callers;
+   master has 1.1 million, Java 47. *Rejected:* a mutex for each of 128 shards, 20 million.
+   *Price:* a map of our own. [Near cache](near-cache.md)
+8. **One connection for each member stays.** A second one gave 2 to 3% for 512 bytes and 28% for
+   writes of 10 KB (2 rounds), and costs every member a socket and its buffers for each client. Java
+   has one by default too.
+
+## What changes for an application
+
+- **Compile again.** Classes in installed headers have another layout.
+- **`then(f)` without a policy** no longer gets a thread of its own. Give a continuation that
+  blocks `boost::launch::async`. [Which calls need care](continuations.md#what-an-application-has-to-know).
+- **A continuation can run on the thread that calls `get()`** and sees its locks and
+  `thread_local` data.
+- **Exceptions of a deserializer** come from `get()`. A future that is read after its client was
+  destroyed throws `hazelcast_client_not_active`.
+- **Defaults.** `hazelcast.client.io.thread.count` is -1 (was 3): one reading thread on up to 8
+  cores, else three. `hazelcast.client.response.thread.count` is 4 (was 2). The user executor counts
+  the cores that the process may use and no longer those of the host.
+- **New properties:** `hazelcast.client.response.thread.dynamic` and
+  `hazelcast.client.response.thread.spin.micros`.
+- **`get_all` and `put_all` at the call limit.** With `hazelcast.client.max.concurrent.invocations`
+  and no backoff timeout, a call that needs more requests than the limit always fails. Java has the
+  same rule.
+- **TLS** needs OpenSSL 1.1.0 or later.
+- **A `hazelcast_client` can be moved.** The source is empty afterwards; before, it was a copy.
+  This comes with the open fix #1534.
+
+## What is still slower than Java
+
+- **`get_map()` of a map that exists:** 99 million per second with 32 callers, Java 293. Keep the
+  map in a variable. The cause is the mutex in `boost::shared_future::get()`.
+- **`pn_counter::get()`:** 13% fewer calls with 32 callers, for 13% less processor time. With 128
+  callers 6% fewer calls for 14% more.
+- **Flake ids:** 13% more ids per second, for more than 5 times the processor time.
+- **`topic.publish()`, 128 callers, 40 hardware threads:** 20% behind in the median. Both clients
+  run on two levels there and are equal on the upper one. We do not know the cause.
+- **Four callers with 64 continuations each, nobody waits:** 12% behind (earlier state, two members,
+  24 hardware threads).
+- **An older host** with 24 hardware threads: `get` with 128 callers 4 to 6% behind for 6 to 12%
+  more processor time (earlier states, two members).
+
+[measurements.md](measurements.md#behind-java) lists every load that is behind, also by 1%.
+
+## Tests
+
+Every topic names its tests. Common to all: the suite of about 1,700 tests passes on the branch with
+AddressSanitizer and ThreadSanitizer. ThreadSanitizer reports a few races in the reference counting
+of `std::exception_ptr`, a kind that master has too. All 31 CI jobs pass on Linux, Windows and macOS.
+Stress programs made 61.6 million calls against real members while clients shut down and members
+were killed; no call hung, was lost or ran twice. That run is of an earlier state of the branch.
+
+## Risks
+
+| Risk | What limits it |
+|---|---|
+| A new Boost version changes `boost::detail::shared_state` | One header uses it. The open fix #1511 adds a nightly build with Boost 1.93. We tested 1.83, 1.90 and 1.93 |
+| Library code that blocks on the reading thread stops all its connections | Code of the application never runs there. For our own handlers only review and tests check it |
+| Continuations that wait for each other block the user executor | At least 8 threads, a warning in the log after 5 seconds, `boost::launch::async`, the manual |
+| Values such as 8 µs, 16 responses, 85% and 3 connections come from our hosts | Thread counts have properties, the pause turns itself off with late timers. The others are constants |
+| More code: queues, meters, tables, a map | Each part has unit tests without a member. A part that does not pay for itself can be left out, see [split.md](split.md) |
+| Speed on ARM, Windows and virtual machines | Not measured |
+
+## How to read and review
+
+New classes exist only on the branch. We write their names in code font without a link; the files
+come with the pull requests. Links lead to files of master. The draft #1533 builds the whole branch in
+the CI; look there for the code, but do not review it there.
+
+| Document | Read it if you review |
+|---|---|
+| [split.md](split.md) | the plan: order, sizes, open fixes, questions. **Everyone** |
+| [call-and-result.md](call-and-result.md) | the core. Read this first |
+| [writing-requests.md](writing-requests.md) | sockets, write threads |
+| [delivering-responses.md](delivering-responses.md) | response threads, thread counts, events |
+| [continuations.md](continuations.md) | `then()`, the user executor, public behaviour |
+| [reading-values.md](reading-values.md) | bulk calls, collections, SQL, transactions, serialization |
+| [structures.md](structures.md) | CP, PN counter, flake ids, executor service |
+| [near-cache.md](near-cache.md) | near cache, replicated map |
+| [tls.md](tls.md) | TLS |
+| [memory.md](memory.md) | allocations, shared memory, `get_map()` |
+| [measurements.md](measurements.md) | the figures |
+
+With little time, read this page, the pictures of the topics, and the questions at the end of
+[split.md](split.md#questions-for-the-reviewers).
