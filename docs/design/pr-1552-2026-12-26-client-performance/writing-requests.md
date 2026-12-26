@@ -98,14 +98,13 @@ Figures here are older series, the branch without and with the change, unless th
 |---|---|---|
 | Callers write small requests under load | 10 to 19% fewer calls (3 rounds) | the system call costs a busy caller more than the hand-over |
 | The reading thread writes small requests | 3 to 4% fewer calls (4 rounds) | it has to read |
-| The caller writes a socket that is seldom used | 2.4% less processor time | too little for one more rule |
 | A second thread for each IO context | asynchronous `get` of 10 KB 20% slower (3 rounds) | more processor time on every load |
 | The client finds the number of write threads itself | built and dropped | nothing it can measure tells a good number from a bad one |
-| A pause of 20 µs, or a pause without its meter | dropped | with timers 100 µs late an early form lost a third of the calls |
 
 ## Tests
 
 `outbound_queue_test` (order, one writer at a time), `write_threads_test`,
+`unwritten_requests_test` (a closed socket frees the requests that it has not written),
 `concurrency_detection_test`, `call_pattern_test`, `pause_meter_test` and `write_pause_test`. The
 tests set the clock themselves.
 
@@ -119,7 +118,7 @@ tests set the clock themselves.
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 14 | Write to a connection on another thread than the one that reads it | Write threads, and the queue that hands requests to them. Asynchronous `put` of 10 KB: 12 to 19% more calls | 465 | 1 |
 | 15 | Write a request on the calling thread while the client is not busy | A lone caller saves a thread switch | 345 | 14 |

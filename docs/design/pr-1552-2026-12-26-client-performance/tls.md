@@ -22,7 +22,10 @@ decrypts, encrypts, reads and writes. Each step is a turn of its event loop. We 
 throughput.
 
 The other changes help TLS only in part. With all of them and without this one, a `get` with 128 callers
-was still 37% behind Java. On 8 processors nothing was gained: 69% behind.
+was still 37% behind Java. On 8 processors, where the client then had one IO thread, a TLS client lost
+against master: `put` with 128 callers went from 63% to 77% behind Java, `put` of 10 KB with 32 callers
+from 14% to 44%. So the rule for few cores (PR 19) comes after this change, and until then a TLS client
+keeps its three IO threads. We have not measured that state on 8 processors.
 
 ## Java client reference
 
@@ -63,10 +66,6 @@ repository, so we link none.
   processor time for values up to 1 KB. A connection therefore needs about 80 KB, up to 0.35 MB after
   large batches, where master needs 68 KB.
 
-| Idea | Result | Why not |
-|---|---|---|
-| Keep Asio's stream and only improve the write path | with 8 processors and 128 callers 69% behind Java | one thread stays the limit |
-
 ## Tests
 
 - `tls_stream_test`: both directions at once, a full socket, a peer that closes, a context that lets
@@ -81,12 +80,13 @@ repository, so we link none.
 
 - **An error here can cut or mix up requests.** Review the mutex, the partial write and the new handshake of
   TLS 1.2 first. A test covers a context that allows partial writes.
-- **Large values on up to 8 cores.** One reading thread also decrypts. With values of 10 KB and 128
-  callers three threads gave 41 to 62% more throughput than one.
+- **Large values on up to 8 cores.** One reading thread also decrypts. With values of 10 KB three
+  threads gave 30 to 64% more throughput than one (32 and 128 callers, 3 rounds). A `get` then took 26
+  to 39% more processor time.
 - **Not measured:** OpenSSL other than 3.0, Windows, macOS.
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
-| 19 | Read and write a TLS connection on two threads | Two threads in place of one. The class means nothing without the socket that uses both directions, so they come together | 720 | 15 |
+| 18 | Read and write a TLS connection on two threads | Two threads in place of one. The class means nothing without the socket that uses both directions, so they come together | 720 | 15 |

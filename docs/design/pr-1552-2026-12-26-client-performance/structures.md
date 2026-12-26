@@ -71,24 +71,27 @@ This design against Java (final state, 32 callers, 5 rounds):
 | Atomic long and reference, 6 operations | -2% to +3% | -45% to -49% |
 | Executor service, key owner | +12% | -46% |
 | PN counter `get` (later series, 6 rounds) | -12% and -16% | -22% |
-| the same, 128 callers | +4% and +2% | -2% and 0% |
+| the same, 128 callers | +4% and +2%; 8 processors +13% and +6% | -2% and 0%; 8 processors -11% and -8% |
 | Flake id | +13% | 5.5 times |
 
 - **Flake ids: every waiting caller gets its id at once.** Java gives most ids to the threads that run and
-  lets the others wait. That saves wake-ups, and some callers wait very long. We built it to compare
-  (32 callers, 8 processors, 3 rounds):
+  lets the others wait, which saves wake-ups. We built that too, to compare (32 callers, 3 rounds on 8
+  processors, 5 on 40 hardware threads):
 
   | | Java | this design | like Java |
   |---|---|---|---|
-  | no pause: processor time for an id | 1.1 µs | 3.6 µs | 1.3 µs |
-  | no pause: 99.9th percentile | 49 ms | 0.6 ms | 14 ms |
-  | 100,000 ids per second: mean wait | 83 µs | 62 µs | 1,315 µs |
+  | 8, no pause: processor time for an id | 1.1 µs | 3.6 µs | 1.3 µs |
+  | 8, no pause: 99.9th percentile | 49 ms | 0.6 ms | 14 ms |
+  | 8, 100,000 ids per second: mean wait | 83 µs | 62 µs | 1,315 µs |
+  | 40, no pause: time for an id; 99.9th percentile | 1.2 µs; 0.5 ms | 6.2 µs; 0.7 ms | not measured |
+  | 40, 100,000 ids per second: mean wait | 137 µs | 58 µs | not measured |
 
-  We take the higher processor time. It shows only when all callers ask without a pause. *Also rejected:* a
-  cursor without a lock, 13% less time on one host and 28% more on another.
+  Two things decide: the shorter mean wait at a set rate, and the long waits of Java's way on small
+  machines. On 40 hardware threads Java has no such waits. We pay with processor time when all callers
+  ask without a pause.
 
-**Left open.** The `get` of a PN counter with 32 callers. Its median wait is that of Java, its 90th percentile
-twice as long. We suspect the queue for client calls in the member and did not prove it.
+**Left open.** The `get` of a PN counter with 32 callers. Its median wait is that of Java, its 90th
+percentile twice as long. We suspect the queue for client calls in the member and did not prove it.
 
 ## Tests
 
@@ -107,7 +110,7 @@ twice as long. We suspect the queue for client calls in the member and did not p
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 6 | Share the lock of the CP session manager between readers | Callers of different locks no longer wait for each other | 130 | - |
 | 24 | Complete the calls of the executor service where the response arrives | -12% to +12% against Java, the branch without and with it; master -20% | 140 | 10 |

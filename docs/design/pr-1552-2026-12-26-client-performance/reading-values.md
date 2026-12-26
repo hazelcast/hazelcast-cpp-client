@@ -69,7 +69,8 @@ sequenceDiagram
 - **One change for all structures.** The proxies share the same helper, so PR 21 is one change repeated
   for each operation.
 
-Calls and processor time against Java, final run (40 hardware threads, 32 callers if not stated):
+Calls and processor time against Java, final run, `SELECT` later with the same method (40
+hardware threads, 32 callers if not stated):
 
 | Operation | Master | This design |
 |---|---|---|
@@ -92,7 +93,6 @@ Time to write and read one object without a cluster, the branch without and with
 |---|---|---|
 | `get_all` with counted responses on master, without the new result | 12 to 25% fewer calls (5 rounds) | the counting pays only on top of PR 9 and 10 |
 | `pipelining` goes on at any finished call, as in Java | +84% against Java with 8 threads, where the form before it had +103% | more processor time |
-| Numbers with `resize` and `memcpy` | 0.5% more instructions for a `put` | one comparison and one store is cheaper |
 | A buffer filled with zeros ahead, up to 1 KB | byte array of 512 bytes 15% slower to write | the limit is 256 bytes |
 
 ## Tests
@@ -115,7 +115,7 @@ bring it.
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 3 | Write and read serialized objects with less work | One store for each number, one lookup for each field, one buffer of the right size. One benchmark judges all three | 890 | - |
 | 5 | Pipeline calls without a thread for each call | One thread 4% ahead of Java, 8 threads twice as fast | 160 | - |

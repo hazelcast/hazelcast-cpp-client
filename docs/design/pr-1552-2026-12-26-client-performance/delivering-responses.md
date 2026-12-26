@@ -38,6 +38,11 @@ a response thread.*
 - **`response_delivery`** compares the processor time of the reading thread with the clock every
   100 ms. Above 85% the response threads take over. The reading thread gets the work back when the
   responses per second fall below 70% of the number at the change. It switches once a second at most.
+  **Open:** with this rule a reading thread that was busy once can leave its work to a response thread
+  for good, because under a steady load the responses never fall below 70%. That thread then waits
+  awake all the time. We saw a fifth thread at work in 13 of 150 runs of `set` with 32 callers, for up
+  to 20% more processor time and about 3% fewer calls. That the rule causes it is our reading and not
+  proven. We are testing a correction. It comes with PR 4 or 17, before they are opened.
 - **A batch for one thread.** What the reading thread leaves over goes to one response thread at the
   end of the read, with one lock and at most one wake-up.
   [`ClientResponseHandler`](../../../hazelcast/include/hazelcast/client/spi/impl/ClientResponseHandler.h)
@@ -74,7 +79,7 @@ Figures here are older series, the branch without and with the change, unless th
 - **Wait awake only while responses come close together.** At 25,000 calls per second a fixed wait
   costs 179 µs for each call, the rule 100 µs, no wait 100 µs (5 rounds). Where the clock follows the
   load, a client without the wait loses 9% of its calls with 32 callers. With a constant clock the wait
-  costs 2 to 4% processor time today.
+  costs 2 to 4% processor time today, and up to 20% in the runs with the open problem above.
 - **One reading thread on up to 8 cores.** Calls and time against Java, earlier state, quota of 8
   cores (5 rounds):
 
@@ -93,7 +98,6 @@ Figures here are older series, the branch without and with the change, unless th
 | The awake wait counts hand-overs, not responses | 5 to 14% fewer calls (2 rounds) | it never switched on |
 | A moving average in place of counting over 4 ms | 254K where the fixed wait has 270K | it jumps around the limit |
 | A limit of 64 KB for each read | `get` of 10 KB: lead over Java down from 31% to 17% (3 rounds) | did not protect the other connections |
-| One response thread on 8 processors | 25% fewer `get` calls with 512 callers | too few at the top |
 
 ## Tests
 
@@ -109,15 +113,16 @@ burst of 300 responses in one read. `CpuQuotaTest`, `IoThreadCountTest`, `UserEx
   this thread, and merge #1547 before it: a `disconnected` handler can run there today.
 - **The awake wait costs processor time to save waiting time.** It is the first part to drop if you
   do not want it. With `hazelcast.client.response.thread.spin.micros=0` it is off.
-- **PR 18 was measured with write threads of their own.** It follows PR 14 for that reason.
+- **PR 19 was measured with write threads of their own,** so it follows PR 14. It follows PR 18 because
+  one thread for both directions of TLS [is slower than master](tls.md#problem) on 8 processors.
 - **The gain of PR 29 is weak evidence:** single runs of 3 seconds, 9.6 to 7.0 µs for an event of a
   map with 4 listeners.
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 4 | Hand the responses of one read over together and wait awake while more come | One lock and one wake-up for a read. `get` with 32 callers 233K to 277K, `put` 160K to 179K | 380 | - |
-| 17 | Deliver the responses on the reading thread while it has time | One hand-over less under load: 9 to 14% less processor time with 32 callers | 290 | 4, 15 |
-| 18 | Size the thread pools by the cores that the process may use | With a quota of 4 CPUs, 128 callers: 10 to 13% more calls for 9 to 12% less time | 175 | 14 |
+| 17 | Deliver the responses on the reading thread while it has time | One hand-over less under load: 9 to 14% less processor time with 32 callers, measured on top of the core; before PR 9 expect less | 290 | 4, 15 |
+| 19 | Size the thread pools by the cores that the process may use | With a quota of 4 CPUs, 128 callers: 10 to 13% more calls for 9 to 12% less time | 175 | 14, 18 |
 | 29 | Give the events that arrive together to the listeners in one task | Less work for each event | 170 | - |

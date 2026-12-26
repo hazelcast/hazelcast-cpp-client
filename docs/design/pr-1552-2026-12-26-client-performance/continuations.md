@@ -115,7 +115,7 @@ run). Four callers with 64 calls in flight each, and nobody who waits, make 9% m
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 12 | Run a continuation without a launch policy on the user executor | One rule for all futures, with the shared wake-up. It has no smaller form: half of it leaves some futures with the old behaviour | 850 | 10 |
 | 13 | Keep the client working when all user threads wait | Its own calls end without the pool, and it logs a warning. A fix, no gain in speed | 360 | 12 |

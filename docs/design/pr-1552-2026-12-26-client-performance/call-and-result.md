@@ -98,7 +98,6 @@ Figures here are older series, the branch without and with the change, unless th
   exceptions, dropped futures, a reader between two attempts of a delivery.
 - `client_invocation_test`: a retry leaves the request alone that it sent before; one call has one
   outcome when a response and a closing connection race.
-- `unwritten_requests_test`: a call whose request never left the queue ends too.
 
 ## Risks
 
@@ -108,7 +107,7 @@ Figures here are older series, the branch without and with the change, unless th
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 1 | Keep the request and the state of a call inside its invocation | Fewer blocks for each call, and one owner | 340 | - |
 | 9 | Complete a call without a second thread | The reading thread completes the future; first for calls that return nothing or a number | 950 | 1 |

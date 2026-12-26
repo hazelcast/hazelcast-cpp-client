@@ -88,7 +88,6 @@ Figures here are older series, the branch without and with the change, unless th
 | Evict on the caller, as Java | 16 to 29% more calls on one host, for 32 to 62% more processor time | nothing gained on the other host |
 | Skip the events of own writes | 6 points more calls against Java at 10% writes, 32 callers | an old value can stay after a repeated write |
 | Complete own writes in a continuation | 9% behind Java for 33% more time | the arrival costs less: 5% behind, 7% more time |
-| Evict two entries of one sample | 1 to 20% fewer calls (one series) | also changes which entries go |
 
 ## Tests
 
@@ -108,7 +107,7 @@ Figures here are older series, the branch without and with the change, unless th
 
 ## Pull requests of this topic
 
-| PR | Title | Purpose | Size | Needs |
+| PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 7 | Write less to shared memory when the near cache has the value | Smaller record (128 to 80 bytes), fewer shared writes. On master the memory shows, the speed only after PR 30 | 190 | - |
 | 8 | Add a hash map that threads read without a lock | The base of PR 30 and 36. No gain alone | 850 | - |
@@ -118,6 +117,3 @@ Figures here are older series, the branch without and with the change, unless th
 | 33 | Let a near cached get_all fill the near cache where the responses arrive | `get_all` with half of the keys cached: -14% to +152% against Java. More marks | 350 | 11, 32 |
 | 34 | Remove written keys from the near cache without a user thread | Own writes, `clear()`, `evict_all()`. Also ends calls that wait while the pool is full | 570 | 32 |
 | 35 | Read a replicated map as a map is read | One code for both. Final run against Java: `get` +7% (master -32%), hits +22% | 245 | 21, 34 |
-
-PR 30 is above 1,000 lines. The map, the store and the eviction share one interface, and nearly half
-of the lines are removed ones.

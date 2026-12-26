@@ -1,12 +1,12 @@
 # The split into pull requests
 
-37 pull requests, about 18,200 changed lines of product code and 12,500 of tests. The numbers give the order
-of merging.
+37 pull requests with about 18,200 changed lines of product code. Tests come on top, about two lines for
+each three. The numbers give the order of merging.
 
 **All sizes are estimates.** We gave each line of the final difference to the commit that wrote it,
-and each commit to a pull request. Lines that a later one replaces are not in the sum, so count on
-up to a third more: the method said 259 lines for PR 1, and the branch that we built has 340. A
-plain diff of the whole branch against master gives more, 19,665 product and 15,603 test lines. It
+and each commit to a pull request. Lines that a later one replaces are not in the sum, so a pull
+request can have up to a third more: the method said 259 lines for PR 1, and the branch that we built
+has 340. A plain diff of the whole branch against master gives 19,918 product and 15,646 test lines. It
 also holds the open fixes (about 1,200 product lines) and three parts that we [leave out](#left-out)
 (about 300).
 
@@ -21,10 +21,9 @@ flowchart LR
     end
     subgraph net["network"]
         direction LR
-        n14["14 write<br/>threads"] --> n18["18 cores"]
-        n14 --> n15["15 caller<br/>writes"] --> n16["16 gather"]
+        n14["14 write<br/>threads"] --> n15["15 caller<br/>writes"] --> n16["16 gather"]
         n15 --> n17["17 reading thread<br/>delivers"]
-        n15 --> n19["19 TLS"]:::big
+        n15 --> n18["18 TLS"]:::big --> n19["19 cores"]
         n4["4 batches"] --> n17
     end
     subgraph structs["structures"]
@@ -34,6 +33,7 @@ flowchart LR
         k["7, 8, then 30 to 35"]
     end
     c1 --> n14
+    c1 --> m20["20 shared<br/>memory"]
     c11 --> n16
     c12 --> structs
     c12 --> near
@@ -41,10 +41,10 @@ flowchart LR
 ```
 
 *What has to come before what? Main lines only, the table has all needs. A thick border marks a pull
-request that needs the most careful review. PR 24 and 25 need only PR 10. PR 2, 3, 5, 6, 20, 29, 36
-and 37 are not in the picture.*
+request that needs the most careful review. PR 24 and 25 need only PR 10. PR 22 and 36 also wait for
+PR 20. PR 2, 3, 5, 6, 29, 36 and 37 are not in the picture.*
 
-| PR | Title | Size | Needs | Open fixes first | Topic |
+| PR | Title | Product lines | Needs | Open fixes first | Topic |
 |---|---|---|---|---|---|
 | 1 | Keep the request and the state of a call inside its invocation | 340 | - | - | [call](call-and-result.md) |
 | 2 | Build and read messages with fewer blocks | 350 | - | - | [memory](memory.md) |
@@ -63,9 +63,9 @@ and 37 are not in the picture.*
 | 15 | Write a request on the calling thread while the client is not busy | 345 | 14 | - | [writing](writing-requests.md) |
 | 16 | Gather requests before they are sent | 425 | 11, 15 | - | [writing](writing-requests.md) |
 | 17 | Deliver the responses on the reading thread while it has time | 290 | 4, 15 | #1547 | [responses](delivering-responses.md) |
-| 18 | Size the thread pools by the cores that the process may use | 175 | 14 | - | [responses](delivering-responses.md) |
-| 19 | Read and write a TLS connection on two threads | 720 | 15 | - | [TLS](tls.md) |
-| 20 | Start a call without writing to memory that all callers write | 705 | 1 | #1509, #1531, #1539 | [memory](memory.md) |
+| 18 | Read and write a TLS connection on two threads | 720 | 15 | - | [TLS](tls.md) |
+| 19 | Size the thread pools by the cores that the process may use | 175 | 14, 18 | - | [responses](delivering-responses.md) |
+| 20 | Start a call without writing to memory that all callers write | 705 | 1 | #1512, #1531, #1539 | [memory](memory.md) |
 | 21 | Read collections, ringbuffers and map views where the caller asks | 840 | 11, 12 | #1520, #1538, #1543 | [values](reading-values.md) |
 | 22 | Read a SQL result where the caller asks for it, with fewer allocations | 930 | 12, 20 | #1509, #1510, #1513, #1514, #1535, #1538, #1539 | [values](reading-values.md) |
 | 23 | Read the results of a transaction where the caller asks | 215 | 21 | #1506, #1532 | [values](reading-values.md) |
@@ -91,10 +91,11 @@ and 37 are not in the picture.*
    and show little gain alone.
 2. **Neighbours share one** if they change the same area, follow each other, and one measurement judges
    them.
-3. **About 1,000 lines is the upper end,** and above 600 there is a reason:
-   removed or moved lines (3, 22, 30, 32), one change repeated (21), or a class that means nothing without
-   its user (8, 9, 12, 19, 26). PR 20 and 27 hold parts that could stand alone: 20 because one measurement
-   judges them, 27 because the lock and the semaphore take the same change.
+3. **About 1,000 lines by this estimate is the upper end,** and above 600 there is a reason: removed or
+   moved lines (3, 22, 32, and 30, where map, store and eviction also share one interface), one change
+   repeated (21), or a class that means nothing without its user (8, 9, 12, 18, 26). PR 20 and 27 hold
+   parts that could stand alone: 20 because one measurement judges them, 27 because the lock and the
+   semaphore take the same change.
 4. **Each one is measured on its base before it is opened.** Nearly all gains in these documents were
    measured on the branch, on top of other changes.
 5. **After the last one the tree equals the branch** without the three parts below and with the open
@@ -105,15 +106,16 @@ and 37 are not in the picture.*
 - **Now, without any open fix:** 1, 2, 3, 4, 5, 7, 8. With their fixes also 6 and 29.
 - **One reviewer for 9, 10 and 12,** one after the other. Nothing else for that person.
 - **The network side** (14 to 19) runs beside it with a second reviewer. Only 16 needs the core.
-- **After 12:** 21, 24, 25, 26 and 28 side by side; 22 after 20, 23 after 21, 27 after 6 and 26. The near
-  cache (30 to 35) one after the other.
+- **20 and 37** beside the core: 20 after 1, 37 after 9.
+- **After 12:** 21, 24, 25, 26 and 28 side by side; 22 and 36 after 20, 23 after 21, 27 after 6 and 26.
+  The near cache (30 to 35) one after the other.
 - **At most six open at a time.** Many of them touch `spi.cpp`, `ClientInvocation.h`,
   `SerializingProxy.h` and `imap.h`, and each merge brings conflicts to the rest.
 
 The longest chain has 8: 1, 9, 10, 12, 31, 32, 34, 35.
 
-**Good places to stop and measure:** after 11 the maps are fast, after 21 the collections, after 19 the
-network side is complete.
+**Good places to stop and measure:** after 11 `get`, `put` and the bulk calls of a map are fast, after
+21 the collections. After 19 the network side is complete.
 
 ## Open fixes that come first
 
@@ -122,7 +124,7 @@ needed on their own, also for 5.7.z. Merge these first, because the most depends
 
 - #1511, #1512, #1531, #1532 for PR 9, #1536 for PR 10 and 11
 - #1537, then #1538 for PR 12 and most structures
-- #1534 for PR 14, #1539 and #1509 for PR 20
+- #1534 for PR 14, #1512, #1531 and #1539 for PR 20
 
 Some stand on each other: #1507, #1525, #1527. #1516, #1523, #1528. #1537, #1538. #1534, #1549. #1542
 needs #1516 and #1538. No pull request here depends on #1550.
@@ -148,12 +150,13 @@ PR 20 is opened. The branch that we measured does not contain #1539, #1541 to #1
    per second against 20 million worth 850 lines?
 5. **About 16,000 marks for a near cache, not one for each partition** ([PR 33](near-cache.md)). A
    mark says that a read is under way; two keys with one mark stop each other from being kept. 10%
-   writes with 128 callers gain 19 to 26%, loads that nearly always miss lose 7 to 29%. Do you
-   agree?
-6. **Keep or leave out?** The awake wait in PR 4, where a response thread looks for work for up to 100 µs
-   before it sleeps: it costs 2 to 4% processor time with a fixed clock and saves 9% of the calls where
-   the clock follows the load. The latch in PR 25: a call that programs make rarely. The events in PR 29:
-   weak evidence.
+   writes with 128 callers gain 19 to 26%, loads that nearly always miss lose 7 to 29% and
+   stay ahead of Java. Do you agree?
+6. **Keep or leave out?** The awake wait in PR 4, where a response thread looks for work for up to 100
+   µs before it sleeps: it costs 2 to 4% processor time with a fixed clock and saves 9% of the calls
+   where the clock follows the load. In about 1 of 10 runs a response thread stayed awake all the time,
+   for up to 20% more processor time; a [correction](delivering-responses.md#design) is being tested.
+   The latch in PR 25: a call that programs make rarely. The events in PR 29: weak evidence.
 7. **New defaults and properties** ([README](README.md#what-changes-for-an-application)): one reading
    thread on up to 8 cores. In the final run it is ahead of Java there, also with 10 KB (+39%); in an older
    series three threads were faster still with 10 KB. Is one the right default?

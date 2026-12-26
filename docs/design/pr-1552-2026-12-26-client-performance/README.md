@@ -110,17 +110,17 @@ These names hold in all documents:
 
 - **Awake wait:** a response thread looks for more work for a moment before it sleeps.
 - **Mark:** a note that a read of a near cache key is under way. Without its mark a value is not kept.
-- **Before and after:** results of the finished design come from one final run and compare it with
-  master and Java. A figure for a single change is older. It compares the branch without and with
-  that change, not master, unless the text says so.
+- **Before and after:** results of the finished design come from one final run, or from a later one with
+  the same method where the table says so, and compare it with master and Java. A figure for a single
+  change is older and compares the branch without and with it, unless the text names master.
 
 ## Java client reference
 
 We took the structure from the Java client: the caller writes when it is alone, input and output
-have threads of their own, the caller decodes. We depart from it in four places, each because a
+have threads of their own, the caller decodes. There are four main departures, each because a
 measurement asked for it: the reading thread also delivers under load, the write thread waits 8 µs
 to gather requests, one write thread serves three connections, and a caller that waits for its
-continuation runs it. Each topic links the Java classes.
+continuation runs it. The topics name smaller ones, such as flake ids, and link the Java classes.
 
 ## Key decisions
 
@@ -153,9 +153,9 @@ continuation runs it. Each topic links the Java classes.
    master has 1.1 million, Java 47. *Rejected:* a mutex for each of 128 shards. It gave 20 million where
    the first form of this map gave 51.
    *Price:* a map of our own. [Near cache](near-cache.md)
-8. **One connection for each member stays.** A second one gave 2 to 3% for 512 bytes and 28% for
-   writes of 10 KB (2 rounds), and costs every member a socket and its buffers for each client. Java
-   has one by default too.
+8. **One connection for each member stays.** A second one gave 2 to 3% more calls with 512 bytes and 28%
+   more writes of 10 KB (2 rounds), and costs every member a socket and its buffers for each client.
+   Java has one by default too.
 
 ## What changes for an application
 
@@ -188,7 +188,7 @@ continuation runs it. Each topic links the Java classes.
 - **`get_map()` of a map that exists:** 99 million per second with 32 callers, Java 293. Keep the
   map in a variable. The cause is the mutex in `boost::shared_future::get()`.
 - **`pn_counter::get()`, 32 callers, 40 hardware threads:** 12 to 16% fewer calls for 22% less
-  processor time. On 8 it is level, and with 128 callers it is ahead on both.
+  processor time, level on 8. With 128 callers it is level on 40 and 6 to 13% ahead on 8.
 - **Flake ids, 32 callers that never pause:** 13% more ids per second, for more than 5 times the
   processor time. We keep that [on purpose](structures.md#key-decisions).
 - **`topic.publish()`, 128 callers, 40 hardware threads:** 20% behind in the median. Both clients
@@ -196,13 +196,14 @@ continuation runs it. Each topic links the Java classes.
 - **An older host** with 24 hardware threads: `get` with 128 callers 4 to 6% behind for 6 to 12%
   more processor time (earlier states, two members).
 
-[measurements.md](measurements.md#behind-java) lists the loads that are behind.
+All loads that are behind: [measurements.md](measurements.md#behind-java).
 
 ## Tests
 
 Every topic names its tests. The suite of about 1,700 tests passes on the branch with
 AddressSanitizer and ThreadSanitizer. ThreadSanitizer reports a few races in the reference counting
-of `std::exception_ptr`, a kind that master has too. All 31 CI jobs pass on Linux, Windows and macOS.
+of `std::exception_ptr`, a kind that master has too. All 31 CI jobs passed on Linux,
+Windows and macOS before the last change, the one of the PN counter.
 Stress programs made 61.6 million calls against real members while clients shut down and members
 were killed; no call hung, was lost or ran twice. That run is of an earlier state of the branch.
 
@@ -213,8 +214,9 @@ were killed; no call hung, was lost or ran twice. That run is of an earlier stat
 | A new Boost version changes `boost::detail::shared_state` | One header uses it. The open fix #1511 adds a nightly build with Boost 1.93. We tested 1.83, 1.90 and 1.93 |
 | Library code that blocks on the reading thread stops all its connections | Continuations and deserializers never run there. A log handler, the destructor of a value whose future is dropped during the delivery and, until #1547 is merged, the `disconnected` handler of a lifecycle listener can. For our own handlers only review and tests check it |
 | Continuations that wait for each other block the user executor | At least 8 threads, a warning in the log after 5 seconds, `boost::launch::async`, the manual |
-| Values such as 8 µs, 16 responses, 85% and 3 connections come from our hosts | The pause turns itself off with late timers. The others are constants |
+| Values such as the pause of 8 µs, 16 responses for each read, 85% for a busy reading thread and 3 connections for each write thread come from our hosts | The pause turns itself off with late timers. The others are constants |
 | More code: queues, meters, tables, a map | Each part has unit tests without a member. A part that does not pay for itself can be left out, see [split.md](split.md) |
+| A response thread can stay awake all the time: about 1 of 10 runs of `set` with 32 callers, up to 20% more processor time | [Open](delivering-responses.md#design). A correction is being tested and comes with PR 4 or 17 |
 | Something goes wrong in production | `response.thread.dynamic=false` gives the responses back to the response threads, `boost::launch::async` gives a continuation its own thread, both as on master. The write path and the near cache have no switch |
 | Only on Linux: the sleep on a futex, the 8 µs pause, the count of cores by affinity and quota, the end of the awake wait on a full host | Other systems use the condition variable, no pause, the cores of the host. Where a system does not tell the processor time of a thread, response threads deliver under load |
 | Speed on ARM, Windows and virtual machines | Not measured |

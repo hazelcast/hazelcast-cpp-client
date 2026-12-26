@@ -121,7 +121,5 @@ back, and the medians were 8 and 11% ahead. We do not know what disturbed the th
 The method above is the recipe. Our two benchmark programs are not in this repository. Points that
 we learned the hard way:
 
-- Let each program print its commit and its settings.
-- Look at the spread before you look at the difference.
 - Include a fixed rate far below the limit. It shows costs that a full load hides.
 - For a pull request compare it with its base, and run the base twice in each round.
