@@ -155,6 +155,26 @@ public:
 private:
     client::impl::hazelcast_client_instance_impl& hazelcast_client_;
 };
+
+/**
+ * A member of a service that the client owns and that an application may
+ * copy, as in `auto sql = client.get_sql()`. The service of the client does
+ * not hold the client, a copy of it does: a call after the last
+ * hazelcast_client is gone finds a client that is shut down.
+ */
+class HAZELCAST_API client_holder
+{
+public:
+    explicit client_holder(ClientContext& context);
+
+    client_holder(const client_holder& other);
+
+    client_holder& operator=(const client_holder&) = delete;
+
+private:
+    ClientContext& context_;
+    std::shared_ptr<client::impl::hazelcast_client_instance_impl> client_;
+};
 } // namespace spi
 } // namespace client
 } // namespace hazelcast

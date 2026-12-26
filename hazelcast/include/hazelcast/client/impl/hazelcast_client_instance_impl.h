@@ -203,6 +203,9 @@ public:
 
     cp::cp_subsystem& get_cp_subsystem();
 
+    /// Releases the locks that the CP subsystem keeps
+    void release_cp_locks();
+
     sql::sql_service& get_sql();
 
     void send_state_to_cluster();

@@ -723,7 +723,9 @@ TransactionalObject::get_timeout() const
 transaction_context::transaction_context(
   spi::impl::ClientTransactionManagerServiceImpl& transaction_manager,
   const transaction_options& txn_options)
-  : options_(txn_options)
+  : client_(
+      transaction_manager.get_client().get_hazelcast_client_implementation())
+  , options_(txn_options)
   , txn_connection_(transaction_manager.connect())
   , transaction_(options_, transaction_manager.get_client(), txn_connection_)
 {

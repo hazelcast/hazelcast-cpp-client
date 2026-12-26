@@ -49,6 +49,9 @@ public:
 
     boost::asio::thread_pool::executor_type get_executor() const;
 
+    /** If the calling thread is one of this pool. */
+    bool running_in_this_thread() const;
+
 private:
     std::unique_ptr<boost::asio::thread_pool> pool_;
     std::atomic<bool> closed_{ false };

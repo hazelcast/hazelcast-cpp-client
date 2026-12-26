@@ -22,6 +22,7 @@
 
 #include "hazelcast/util/SynchronizedMap.h"
 #include "hazelcast/client/proxy/ProxyImpl.h"
+#include "hazelcast/client/spi/ClientContext.h"
 #include "hazelcast/client/exception/protocol_exceptions.h"
 
 namespace hazelcast {
@@ -1324,12 +1325,31 @@ public:
     {
         auto proxy_name = without_default_group_name(name);
         auto object_name = object_name_for_proxy(proxy_name);
+        // No shutdown waits for the thread of the continuation, which uses
+        // this factory: it keeps the client
+        auto client = context_.get_hazelcast_client_implementation();
         return get_group_id(proxy_name, object_name)
-          .then([=](boost::future<raft_group_id> f) {
+          .then([this, client, proxy_name, object_name](
+                  boost::future<raft_group_id> f) {
               auto group_id = f.get();
               return create<T>(std::move(group_id), proxy_name, object_name);
           });
     }
+
+    /**
+     * Gives the lock of the name. The factory keeps it for the next call,
+     * unless the client is shut down.
+     */
+    std::shared_ptr<fenced_lock> create_fenced_lock(
+      raft_group_id&& group_id,
+      const std::string& proxy_name,
+      const std::string& object_name);
+
+    /**
+     * Releases the locks at the end of the shutdown. A lock holds the client,
+     * which is freed when the application has dropped the lock too.
+     */
+    void release_locks();
 
 private:
     client::spi::ClientContext& context_;
@@ -1353,11 +1373,6 @@ private:
         return std::make_shared<T>(
           proxy_name, context_, std::move(group_id), object_name);
     }
-
-    std::shared_ptr<fenced_lock> create_fenced_lock(
-      raft_group_id&& group_id,
-      const std::string& proxy_name,
-      const std::string& object_name);
 
     template<typename T,
              typename = typename std::enable_if<

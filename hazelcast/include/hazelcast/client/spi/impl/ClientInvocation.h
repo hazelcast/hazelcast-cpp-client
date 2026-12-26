@@ -135,9 +135,16 @@ public:
 
     std::shared_ptr<protocol::ClientMessage> get_client_message() const;
 
-    const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
-    get_event_handler() const;
+    /**
+     * @return null if there is none, or if nobody owns it any more
+     */
+    std::shared_ptr<EventHandler<protocol::ClientMessage>> get_event_handler()
+      const;
 
+    /**
+     * The invocation does not own the handler: the caller has to keep it until
+     * the call has ended. Called before the invocation is started.
+     */
     void set_event_handler(
       const std::shared_ptr<EventHandler<protocol::ClientMessage>>&
         event_handler);
@@ -177,7 +184,13 @@ private:
     std::atomic_bool invoked_or_exception_set_{ false };
     boost::atomic_shared_ptr<std::weak_ptr<connection::Connection>>
       send_connection_;
-    std::shared_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
+    /**
+     * Not owned. While the client shuts down, a request can stay in the queue
+     * of a socket, and this invocation with it, until the client is freed. A
+     * listener can hold an object of the client, and that holds the client,
+     * which would never be freed then.
+     */
+    std::weak_ptr<EventHandler<protocol::ClientMessage>> event_handler_;
     std::atomic<int64_t> invoke_count_;
     boost::promise<protocol::ClientMessage> invocation_promise_;
     bool urgent_;

@@ -73,7 +73,11 @@ public:
                   })
             .share();
 
-        proxies_.insert({ ns, proxy_future });
+        // A proxy holds the client. One that is created after destroy() is
+        // not kept, since nothing would release it.
+        if (!shut_down_) {
+            proxies_.insert({ ns, proxy_future });
+        }
         return convert_to_concrete_proxy_future<T>(proxy_future);
     }
 
@@ -125,6 +129,8 @@ private:
     ClientContext& client_;
     /// Shut down, but not released yet
     proxy_map shut_down_proxies_;
+    /// If destroy() has run. Guarded by lock_.
+    bool shut_down_{ false };
 };
 } // namespace spi
 } // namespace client
