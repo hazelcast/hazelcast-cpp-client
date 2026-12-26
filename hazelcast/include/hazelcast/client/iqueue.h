@@ -114,7 +114,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> take()
     {
-        return to_object<E>(proxy::IQueueImpl::take_data());
+        return invoke_and_get_object<E>(take_request(), partition_id_);
     }
 
     /**
@@ -126,7 +126,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> poll(std::chrono::milliseconds timeout)
     {
-        return to_object<E>(proxy::IQueueImpl::poll_data(timeout));
+        return invoke_and_get_object<E>(poll_request(timeout), partition_id_);
     }
 
     /**
@@ -160,7 +160,7 @@ public:
     template<typename E>
     boost::future<size_t> drain_to(std::vector<E>& elements)
     {
-        return to_object_drain(proxy::IQueueImpl::drain_to_data(), elements);
+        return invoke_and_drain(elements, drain_to_request(), partition_id_);
     }
 
     /**
@@ -174,8 +174,8 @@ public:
     boost::future<size_t> drain_to(std::vector<E>& elements,
                                    size_t max_elements)
     {
-        return to_object_drain(proxy::IQueueImpl::drain_to_data(max_elements),
-                               elements);
+        return invoke_and_drain(
+          elements, drain_to_request(max_elements), partition_id_);
     }
 
     /**
@@ -199,7 +199,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> peek()
     {
-        return to_object<E>(proxy::IQueueImpl::peek_data());
+        return invoke_and_get_object<E>(peek_request(), partition_id_);
     }
 
     /**
@@ -209,7 +209,8 @@ public:
     template<typename E>
     boost::future<std::vector<E>> to_array()
     {
-        return to_object_vector<E>(proxy::IQueueImpl::to_array_data());
+        return invoke_and_get_object_vector<E>(to_array_request(),
+                                               partition_id_);
     }
 
     /**

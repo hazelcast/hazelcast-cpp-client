@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <random>
@@ -24,7 +25,9 @@
 #include <mutex>
 #include <boost/asio.hpp>
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
+#include <boost/unordered/concurrent_flat_map.hpp>
 
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/util/ConcurrentSet.h"
 #include "hazelcast/client/lifecycle_event.h"
@@ -72,6 +75,10 @@ namespace security {
 class credentials;
 }
 
+namespace test {
+class map_response_processing_test;
+}
+
 namespace connection {
 class Connection;
 
@@ -107,6 +114,11 @@ public:
 
     std::vector<std::shared_ptr<Connection>> get_active_connections();
 
+    /**
+     * The pointer may be a handle of the calling thread, which goes away when
+     * the connections change. A weak pointer has to be made from
+     * shared_from_this() of the connection.
+     */
     std::shared_ptr<Connection> get_connection(boost::uuids::uuid uuid);
 
     bool is_alive();
@@ -116,6 +128,7 @@ public:
     void add_connection_listener(
       const std::shared_ptr<ConnectionListener>& connection_listener);
 
+    /// @see get_connection about weak pointers
     std::shared_ptr<Connection> get_random_connection();
 
     /**
@@ -128,12 +141,21 @@ public:
      * </ol>
      */
     std::shared_ptr<connection::Connection> connection_for_sql(
-      std::function<boost::optional<member>()>
+      std::function<boost::optional<boost::uuids::uuid>()>
         member_of_large_same_version_group,
       std::function<boost::optional<member>(boost::uuids::uuid)>
         get_cluster_member);
 
     boost::uuids::uuid get_client_uuid() const;
+
+    /**
+     * @param configured_count the property; with 0 or less the count is chosen
+     * @param core_count the CPU cores that the client may use, 0 if unknown
+     * @return the number of threads that read
+     */
+    static int find_thread_count(int configured_count,
+                                 bool smart_routing,
+                                 int core_count);
 
     /**
      * Check the connected state and user connection strategy configuration to
@@ -154,6 +176,8 @@ public:
     bool client_initialized_on_cluster() const;
 
     void connect_to_all_cluster_members();
+
+    bool running_in_this_thread() const;
 
     enum class client_state
     {
@@ -192,6 +216,135 @@ public:
                                                   client_state);
 
 private:
+    friend class ::hazelcast::client::test::map_response_processing_test;
+
+    /// @return the member that the load balancer chooses, none without members
+    boost::optional<boost::uuids::uuid> next_member();
+
+    /**
+     * The connections by member. Every invocation reads it, so readers must
+     * not share a lock: the map gives each thread its own.
+     */
+    class connection_map
+    {
+        using map_type =
+          boost::concurrent_flat_map<boost::uuids::uuid,
+                                     std::shared_ptr<Connection>,
+                                     boost::hash<boost::uuids::uuid>>;
+
+    public:
+        using value_type = map_type::value_type;
+
+        /**
+         * Locks only the stripe of the calling thread and counts a reference
+         * on the stripe's own handle of the connection, so a thread which
+         * invokes writes to no memory that the other threads write to.
+         */
+        std::shared_ptr<Connection> get(boost::uuids::uuid uuid) const
+        {
+            auto& s = stripes_[stripe_of_this_thread()];
+            std::lock_guard<std::mutex> guard(s.mutex);
+            for (const auto& e : s.connections) {
+                if (e.first == uuid) {
+                    return e.second;
+                }
+            }
+            std::shared_ptr<Connection> connection;
+            map_.cvisit(uuid,
+                        [&](const value_type& e) { connection = e.second; });
+            if (!connection) {
+                return connection;
+            }
+            // A handle with a reference count of its own
+            auto holder =
+              std::make_shared<std::shared_ptr<Connection>>(connection);
+            s.connections.emplace_back(
+              uuid, std::shared_ptr<Connection>(holder, connection.get()));
+            return s.connections.back().second;
+        }
+
+        void put(boost::uuids::uuid uuid,
+                 const std::shared_ptr<Connection>& connection)
+        {
+            std::lock_guard<std::mutex> guard(write_mutex_);
+            map_.insert_or_assign(uuid, connection);
+            changed();
+        }
+
+        /// Removes the entry only if it holds this connection
+        bool remove(boost::uuids::uuid uuid,
+                    const std::shared_ptr<Connection>& connection)
+        {
+            std::lock_guard<std::mutex> guard(write_mutex_);
+            bool removed = map_.erase_if(uuid, [&](const value_type& e) {
+                return e.second == connection ||
+                       (e.second && connection && *e.second == *connection);
+            }) > 0;
+            changed();
+            return removed;
+        }
+
+        std::vector<std::shared_ptr<Connection>> values() const
+        {
+            std::vector<std::shared_ptr<Connection>> result;
+            map_.cvisit_all(
+              [&](const value_type& e) { result.push_back(e.second); });
+            return result;
+        }
+
+        std::vector<value_type> entry_set() const
+        {
+            std::vector<value_type> result;
+            map_.cvisit_all([&](const value_type& e) { result.push_back(e); });
+            return result;
+        }
+
+        bool empty() const { return empty_.load(std::memory_order_acquire); }
+
+        void clear()
+        {
+            std::lock_guard<std::mutex> guard(write_mutex_);
+            map_.clear();
+            changed();
+        }
+
+    private:
+        static constexpr std::size_t STRIPES = 256;
+
+        struct stripe
+        {
+            std::mutex mutex;
+            std::vector<
+              std::pair<boost::uuids::uuid, std::shared_ptr<Connection>>>
+              connections;
+            // Keeps two stripes on different cache lines
+            char padding[128];
+        };
+
+        static std::size_t stripe_of_this_thread()
+        {
+            static std::atomic<std::size_t> next_stripe{ 0 };
+            thread_local const std::size_t stripe =
+              next_stripe.fetch_add(1) % STRIPES;
+            return stripe;
+        }
+
+        /// Called with write_mutex_ after the map changed
+        void changed()
+        {
+            empty_.store(map_.empty(), std::memory_order_release);
+            for (auto& s : stripes_) {
+                std::lock_guard<std::mutex> guard(s.mutex);
+                s.connections.clear();
+            }
+        }
+
+        map_type map_;
+        std::mutex write_mutex_;
+        std::atomic<bool> empty_{ true };
+        mutable std::array<stripe, STRIPES> stripes_;
+    };
+
     static constexpr size_t EXECUTOR_CORE_POOL_SIZE = 10;
     static constexpr int32_t CLIENT = 1;
     static const endpoint_qualifier PUBLIC_ENDPOINT_QUALIFIER;
@@ -226,8 +379,8 @@ private:
 
     void connect_to_all_members();
 
-    static void shutdown_with_external_thread(
-      std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_impl);
+    void shutdown_with_external_thread(logger::level level,
+                                       const std::string& reason);
 
     void do_connect_to_cluster();
 
@@ -277,12 +430,13 @@ private:
       const std::shared_ptr<Connection>& connection,
       auth_response& response);
 
-    int find_thread_count(int configured_thread_count) const;
-
     std::atomic_bool alive_;
     logger& logger_;
     std::chrono::milliseconds connection_timeout_millis_;
     spi::ClientContext& client_;
+    /// Of the second half of the contexts. Before them, since a handler that is
+    /// left over in a context can have the last pointer to a connection.
+    std::unique_ptr<internal::socket::write_threads> write_threads_;
     std::vector<std::unique_ptr<boost::asio::io_context>> io_contexts_;
     std::vector<std::unique_ptr<boost::asio::ip::tcp::resolver>> io_resolvers_;
     std::unique_ptr<internal::socket::SocketFactory> socket_factory_;
@@ -312,14 +466,13 @@ private:
     boost::chrono::milliseconds authentication_timeout_;
     std::vector<std::string> labels_;
     load_balancer& load_balancer_;
+    /// The turn of the default load balancer
+    std::atomic<size_t> next_member_{ 0 };
     wait_strategy wait_strategy_;
 
     // following fields are updated inside synchronized(clientStateMutex)
     mutable std::recursive_mutex client_state_mutex_;
-    util::SynchronizedMap<boost::uuids::uuid,
-                          Connection,
-                          boost::hash<boost::uuids::uuid>>
-      active_connections_;
+    connection_map active_connections_;
     util::SynchronizedMap<int32_t, Connection> active_connection_ids_;
 #ifdef __linux__
     // default support for 16 byte atomics is missing for linux

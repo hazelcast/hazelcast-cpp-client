@@ -53,11 +53,13 @@ public:
      *
      * @return the value of {@link Evictable} entry or record or whatever
      */
-    virtual std::shared_ptr<E> get_evictable() const
-    {
-        assert(0);
-        return std::shared_ptr<E>();
-    }
+    virtual const std::shared_ptr<E>& get_evictable() const = 0;
+
+    /**
+     * To be called for a candidate which is used after the end of the samples
+     * it was chosen from.
+     */
+    virtual void keep() {}
 };
 } // namespace eviction
 } // namespace internal

@@ -18,7 +18,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 
 #include <boost/smart_ptr/atomic_shared_ptr.hpp>
@@ -26,6 +28,7 @@
 #include <boost/thread/future.hpp>
 
 #include "hazelcast/client/impl/id_batch.h"
+#include "hazelcast/client/spi/impl/invocation_result.h"
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
@@ -47,11 +50,10 @@ namespace impl {
  *
  *  - lock-free fast path while the current batch has IDs;
  *  - single-flight batch fetch: concurrent callers that hit an exhausted
- *    batch coalesce onto one outstanding request (no thundering herd);
- *  - the remote caller thread that fetches the batch range and its retry loop
- *    run on the user executor, so the caller thread and IO threads are
- *    never blocked (after the client shuts down the fetch runs on the caller
- *    thread and fails at once);
+ *    batch wait for one outstanding request (no thundering herd);
+ *  - the thread which receives the batch hands its IDs to the waiting callers
+ *    in the order of their calls, and only then offers the rest to new
+ *    callers. A waiting caller never competes for an ID, so it cannot starve;
  *  - Always returns a valid id (different from INT64_MIN)
  *
  * The batch supplier is injected, mirroring Java's IdBatchSupplier "separate
@@ -60,12 +62,30 @@ namespace impl {
 class HAZELCAST_API auto_batcher
 {
 public:
-    using id_batch_supplier = std::function<boost::future<id_batch>(int32_t)>;
+    using batch_handler = std::function<void(id_batch)>;
+    using exception_handler = std::function<void(const boost::exception_ptr&)>;
+    /**
+     * Fetches a batch of the given size and calls one of the handlers, once
+     * and on any thread. The handlers do not block. An exception which the
+     * supplier throws counts as a call of the exception handler.
+     */
+    using id_batch_supplier =
+      std::function<void(int32_t, batch_handler, exception_handler)>;
+    using owner_getter = std::function<std::shared_ptr<void>()>;
 
+    /**
+     * @param get_owner returns what this batcher is a part of. The batcher
+     * keeps it while a fetch is under way, since the application can drop it
+     * meanwhile. Without it the caller keeps the batcher.
+     */
     auto_batcher(int32_t batch_size,
                  std::chrono::milliseconds validity,
-                 util::hz_thread_pool& executor,
-                 id_batch_supplier supplier);
+                 std::shared_ptr<util::hz_thread_pool> executor,
+                 id_batch_supplier supplier,
+                 owner_getter get_owner = nullptr);
+
+    /// The callers which still wait get a broken promise
+    ~auto_batcher();
 
     /**
      * Returns the next ID from the current batch, or fetches a new batch from
@@ -99,30 +119,39 @@ private:
         std::atomic<int32_t> num_returned_;
     };
 
+    using waiter = boost::shared_ptr<spi::impl::direct_state<int64_t>>;
+
+    /// Called by the one thread which set fetching_
+    void fetch();
+
     /**
-     * Tries to satisfy one caller: fast path, otherwise joins (or starts) the
-     * single in-flight batch fetch and completes the promise from its
-     * continuation. A caller that loses the race for an ID from the fresh
-     * batch is retried by submitting this function to the executor again, so
-     * every retry starts from an empty stack while the executor is open. The
-     * retry must never be
-     * expressed as a nested future (then().unwrap() returning new_id()):
-     * each lost round would add one more unwrap layer to the caller's
-     * future and Boost completes such a chain recursively, which overflowed
-     * the executor thread's stack under contention (issue #1491).
+     * Serves the waiting callers from the batch. If there are more of them
+     * than IDs, the next fetch starts on the executor: not from here, since a
+     * supplier which calls its handler right away would nest the calls. Only a
+     * closed executor runs it here; the fetch then fails and ends that.
      */
-    void try_get_id(const boost::shared_ptr<boost::promise<int64_t>>& p);
+    void batch_arrived(id_batch batch);
+
+    void fetch_failed(const boost::exception_ptr& exception);
+
+    /// Runs the continuations of the user on the executor
+    template<typename F>
+    void complete(F set);
 
     const int32_t batch_size_;
     const std::chrono::milliseconds validity_;
-    util::hz_thread_pool& executor_;
+    const std::shared_ptr<util::hz_thread_pool> executor_;
     id_batch_supplier supplier_;
+    owner_getter get_owner_;
 
     boost::atomic_shared_ptr<block> block_;
 
+    /// Guards the fields below and the replacement of block_
     std::mutex mutex_;
-    boost::shared_future<boost::shared_ptr<block>> fetch_in_progress_;
-    uint64_t fetch_generation_;
+    std::deque<waiter> waiters_;
+    bool fetching_;
+    /// Set while fetching_ is
+    std::shared_ptr<void> owner_;
 };
 
 } // namespace impl

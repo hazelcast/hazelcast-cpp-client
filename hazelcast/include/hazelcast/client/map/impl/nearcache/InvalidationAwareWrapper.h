@@ -16,6 +16,7 @@
 #pragma once
 
 #include "hazelcast/client/internal/nearcache/NearCache.h"
+#include "hazelcast/client/monitor/impl/NearCacheStatsImpl.h"
 #include "hazelcast/util/export.h"
 #include "hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h"
 
@@ -35,21 +36,37 @@ template<typename K, typename V>
 class InvalidationAwareWrapper : public internal::nearcache::NearCache<K, V>
 {
 public:
+    /**
+     * Many more than the reads that are under way at a time. If two keys share
+     * a mark, only one of two reads fills the near cache, and an invalidation
+     * of one key keeps the value of the other one out. With one mark for each
+     * partition that cost 128 threads a sixth of their throughput.
+     *
+     * It is a multiple of the number of partitions, so only keys of the same
+     * partition share a mark. The parts of a get_all, which is one read for
+     * each partition, do not keep each other out then.
+     */
+    static int marks_for(int partition_count)
+    {
+        constexpr int AT_LEAST = 16 * 1024;
+        return partition_count * (1 + (AT_LEAST - 1) / partition_count);
+    }
+
     static std::shared_ptr<internal::nearcache::NearCache<K, V>>
     as_invalidation_aware(
       std::shared_ptr<internal::nearcache::NearCache<K, V>> near_cache,
-      int marker_count)
+      int partition_count)
     {
-        return std::shared_ptr<internal::nearcache::NearCache<K, V>>(
-          new InvalidationAwareWrapper<K, V>(near_cache, marker_count));
+        return std::make_shared<InvalidationAwareWrapper<K, V>>(
+          near_cache, marks_for(partition_count));
     }
 
     InvalidationAwareWrapper(
       std::shared_ptr<internal::nearcache::NearCache<K, V>> cache,
-      int partition_count)
+      int marks)
       : near_cache_(cache)
       , key_state_marker_(
-          new internal::nearcache::impl::KeyStateMarkerImpl(partition_count))
+          new internal::nearcache::impl::KeyStateMarkerImpl(marks))
     {
     }
 
@@ -62,9 +79,13 @@ public:
         return near_cache_->get_name();
     }
 
-    std::shared_ptr<V> get(const std::shared_ptr<K>& key) override
+    const std::shared_ptr<V>* find(
+      const serialization::pimpl::lookup_key& key) override
     {
-        return near_cache_->get(key);
+        if (is_removed(key.hash())) {
+            return nullptr;
+        }
+        return near_cache_->find(key);
     }
 
     void put(const std::shared_ptr<K>& key,
@@ -121,6 +142,19 @@ public:
     KeyStateMarker* get_key_state_marker() { return key_state_marker_.get(); }
 
 private:
+    /// A read that an invalidation has overtaken puts its value into the near
+    /// cache before it finds that out and removes it again
+    bool is_removed(int hash) const
+    {
+        if (BOOST_LIKELY(!key_state_marker_->is_removed(hash))) {
+            return false;
+        }
+        std::static_pointer_cast<monitor::impl::NearCacheStatsImpl>(
+          near_cache_->get_near_cache_stats())
+          ->increment_misses();
+        return true;
+    }
+
     std::shared_ptr<internal::nearcache::NearCache<K, V>> near_cache_;
     std::unique_ptr<KeyStateMarker> key_state_marker_;
 };

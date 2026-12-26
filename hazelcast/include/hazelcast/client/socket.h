@@ -40,9 +40,17 @@ public:
     virtual void connect(
       const std::shared_ptr<connection::Connection> connection) = 0;
 
-    virtual void enqueue_write(
-      const std::shared_ptr<connection::Connection> connection,
-      internal::socket::OutboundEntry* entry) = 0;
+    /**
+     * @param newest the last one of the requests to write, linked through next
+     * up to the oldest one
+     * @param write_through write on this thread if no other thread writes
+     * @return true if another thread was writing to this socket
+     */
+    virtual bool enqueue_write(
+      const std::shared_ptr<connection::Connection>& connection,
+      internal::socket::OutboundEntry* newest,
+      internal::socket::OutboundEntry* oldest,
+      bool write_through) = 0;
 
     virtual void close() = 0;
 

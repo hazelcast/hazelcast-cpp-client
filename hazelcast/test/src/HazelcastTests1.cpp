@@ -15,8 +15,13 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <ctime>
+#include <deque>
+#include <functional>
 #include <iostream>
 #include <atomic>
 #include <future>
@@ -24,7 +29,9 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -40,6 +47,8 @@
 
 #ifdef HZ_BUILD_WITH_SSL
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/x509.h>
 #endif
 
 #include <hazelcast/client/client_config.h>
@@ -57,6 +66,7 @@
 #include <hazelcast/client/membership_listener.h>
 #include <hazelcast/client/impl/auto_batcher.h>
 #include <hazelcast/client/impl/id_batch.h>
+#include <hazelcast/client/impl/vector_clock.h>
 #include <hazelcast/client/multi_map.h>
 #include <hazelcast/client/proxy/PNCounterImpl.h>
 #include <hazelcast/client/reliable_topic.h>
@@ -70,6 +80,8 @@
 #include <hazelcast/logger.h>
 #include <hazelcast/util/AddressHelper.h>
 #include <hazelcast/util/AddressUtil.h>
+#include <hazelcast/util/HashUtil.h>
+#include <hazelcast/util/concurrency_detection.h>
 #include <hazelcast/util/MurmurHash3.h>
 #include <hazelcast/util/Util.h>
 
@@ -251,9 +263,9 @@ protected:
 
         map->put(5, 10).get();
 
-        // 2 invalidation requests: One locally during map->put and one from
+        // 3 invalidation requests: Two locally during map->put and one from
         // server
-        ASSERT_EQ_EVENTUALLY(invalidationRequests + 2,
+        ASSERT_EQ_EVENTUALLY(invalidationRequests + 3,
                              nearCacheStatsImpl->get_invalidation_requests());
 
         ASSERT_EQ(10, (*map->get<int, int>(5).get()));
@@ -466,6 +478,10 @@ TEST_F(ClientStatisticsTest, testStatisticsCollectionNonDefaultPeriod)
       << "clientVersion stat should exist (" << stats << ")";
     ASSERT_EQ(HAZELCAST_VERSION, statsMap["clientVersion"]);
 
+    ASSERT_EQ(std::to_string(util::get_available_core_count()),
+              statsMap["runtime.availableProcessors"])
+      << stats;
+
     // time measured by us after client connection should be greater than the
     // connection time reported by the statistics
     ASSERT_GE(clientConnectionTime, connectionTimeStat)
@@ -663,6 +679,67 @@ constexpr int64_t RingbufferTest::CAPACITY;
 HazelcastServer* RingbufferTest::instance = nullptr;
 hazelcast_client* RingbufferTest::client = nullptr;
 hazelcast_client* RingbufferTest::client2 = nullptr;
+
+// The race for the capacity is not forced, and a proxy has it only once. If
+// two threads set the capacity at the same time they corrupt memory, which
+// shows as a report of AddressSanitizer, as a crash or as a call that does not
+// end, and only in one of some hundred rounds. So the test takes the rounds of
+// four seconds. On 4 cores that found a proxy without its mutex in 15 of 20
+// runs with AddressSanitizer, which the Debug jobs have, and in none of 20
+// without it; 20 rounds found it in none of 50 runs.
+TEST_F(RingbufferTest, first_calls_of_several_threads)
+{
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    // The first read_many() of a proxy asks for the capacity
+    for (int round = 0;
+         round < 1000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        auto rb =
+          client->get_ringbuffer(get_test_name() + std::to_string(round)).get();
+        rb->add(1).get();
+        auto start = std::make_shared<std::atomic<bool>>(false);
+        std::vector<boost::future<int32_t>> counts;
+        for (int i = 0; i < 8; ++i) {
+            counts.push_back(boost::async(boost::launch::async, [start, rb]() {
+                while (!*start) {
+                    std::this_thread::yield();
+                }
+                return rb->read_many(0, 1, 10).get().read_count();
+            }));
+        }
+        *start = true;
+        for (auto& count : counts) {
+            ASSERT_EQ(boost::future_status::ready,
+                      count.wait_for(boost::chrono::seconds(60)));
+            ASSERT_EQ(1, count.get());
+        }
+        rb->destroy().get();
+    }
+}
+
+static_assert(std::is_copy_constructible<ringbuffer>::value,
+              "a program may copy a ringbuffer");
+
+TEST_F(RingbufferTest, add_with_overflow_policy)
+{
+    using hazelcast::client::rb::overflow_policy;
+
+    ASSERT_EQ(0, client_ringbuffer_->add(1, overflow_policy::OVERWRITE).get());
+    ASSERT_EQ(1, client_ringbuffer_->add(2, overflow_policy::FAIL).get());
+    ASSERT_EQ(2, client_ringbuffer_->read_one<int>(1).get().value());
+
+    // The policies differ only when the ringbuffer is full, and it is full
+    // only if its items expire: the member has a time to live for this name
+    auto full = client->get_ringbuffer("RingbufferTestFull").get();
+    for (int64_t i = 0; i < CAPACITY; ++i) {
+        ASSERT_EQ(i, full->add(0, overflow_policy::FAIL).get());
+    }
+    ASSERT_EQ(-1, full->add(11, overflow_policy::FAIL).get());
+    ASSERT_EQ(CAPACITY, full->add(12, overflow_policy::OVERWRITE).get());
+    ASSERT_EQ(12, full->read_one<int>(CAPACITY).get().value());
+    full->destroy().get();
+}
 
 TEST_F(RingbufferTest, testAPI)
 {
@@ -890,6 +967,423 @@ TEST_F(RingbufferTest, readManyAsync_withFilter)
 namespace hazelcast {
 namespace client {
 namespace test {
+namespace {
+std::vector<byte>
+value_of_large_batch(int i)
+{
+    const std::size_t sizes[]{ 1, 8192, 100, 16384, 3, 16385, 700 };
+    std::vector<byte> value(i % 100 == 0 ? 200000 + i : sizes[i % 7]);
+    for (std::size_t p = 0; p < value.size(); ++p) {
+        value[p] = static_cast<byte>(i * 31 + p * 7 + p / 251);
+    }
+    return value;
+}
+
+// Starts many calls at once. The sizes make a send end within a value now and
+// then: some are around what goes into one TLS record, and some are larger than
+// the send buffer of the socket. Each value has bytes of its own, so one that
+// is lost, sent twice or out of place shows. How many requests wait for the
+// writer at once is up to the member here; check_requests_that_waited makes it
+// many.
+void
+check_large_batch(hazelcast_client& client)
+{
+    auto map = client.get_map("large_batch").get();
+    constexpr int calls = 4000;
+
+    std::vector<boost::future<void>> puts;
+    puts.reserve(calls);
+    for (int i = 0; i < calls; ++i) {
+        puts.push_back(map->set(i, value_of_large_batch(i)));
+    }
+    for (auto& put : puts) {
+        ASSERT_EQ(boost::future_status::ready,
+                  put.wait_for(boost::chrono::seconds(120)));
+        ASSERT_NO_THROW(put.get());
+    }
+
+    for (int i = 0; i < calls; ++i) {
+        auto value = map->get<int, std::vector<byte>>(i).get();
+        ASSERT_TRUE(value) << "value " << i;
+        ASSERT_TRUE(value_of_large_batch(i) == *value) << "value " << i;
+    }
+}
+
+// Writes and reads a value that is many times the buffers of the socket.
+void
+check_large_value(client_config config)
+{
+    config.get_network_config().get_socket_options().set_buffer_size_in_bytes(
+      16 * 1024);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map("large_value").get();
+    const std::vector<byte> value(1024 * 1024, 7);
+    auto put = map->set(1, value);
+    ASSERT_EQ(boost::future_status::ready,
+              put.wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(put.get());
+    auto read = map->get<int, std::vector<byte>>(1).get();
+    ASSERT_TRUE(read);
+    ASSERT_TRUE(value == *read);
+    client.shutdown().get();
+}
+
+// Stands between a client and a member and passes on what each of them sends.
+// It can stop reading what the client sends, as a member does that is busy, and
+// with TLS it can ask the client for a new handshake. The client talks TLS to
+// the relay then, and the relay talks to the member without it.
+template<typename Stream>
+class relay
+{
+public:
+    /// @param args what the stream to the client takes besides the io context
+    template<typename... Args>
+    explicit relay(int member_port, Args&&... args)
+      : work_(boost::asio::make_work_guard(io_))
+      , acceptor_(io_)
+      , to_client_(io_, std::forward<Args>(args)...)
+      , to_member_(io_)
+      , member_port_(member_port)
+    {
+        const boost::asio::ip::tcp::endpoint local(
+          boost::asio::ip::address_v4::loopback(), 0);
+        acceptor_.open(local.protocol());
+        // little, so that the socket of the client is full soon
+        acceptor_.set_option(
+          boost::asio::socket_base::receive_buffer_size(4096));
+        acceptor_.bind(local);
+        acceptor_.listen();
+        port_ = acceptor_.local_endpoint().port();
+        acceptor_.async_accept(to_client_.lowest_layer(),
+                               [this](const boost::system::error_code& ec) {
+                                   if (!ec) {
+                                       accepted();
+                                   }
+                               });
+        thread_ = std::thread([this]() { io_.run(); });
+    }
+
+    ~relay()
+    {
+        io_.stop();
+        thread_.join();
+    }
+
+    int port() const { return port_; }
+
+    /// Stops reading what the client sends. @return false if it did not
+    bool pause()
+    {
+        return command([this](std::function<void()> done) {
+            paused_ = true;
+            if (reading_client_) {
+                to_client_.lowest_layer().cancel();
+            }
+            done();
+        });
+    }
+
+    bool resume()
+    {
+        return command([this](std::function<void()> done) {
+            paused_ = false;
+            if (!from_client_runs_) {
+                read_client();
+            }
+            done();
+        });
+    }
+
+    /// @return whether the client sent something that the relay did not read
+    bool wait_for_unread_bytes()
+    {
+        return wait_for([this]() {
+            boost::system::error_code ignored;
+            return to_client_.lowest_layer().available(ignored) > 0;
+        });
+    }
+
+#ifdef HZ_BUILD_WITH_SSL
+    /// Asks the client for a new handshake (TLS 1.2).
+    bool renegotiate()
+    {
+        return command([this](std::function<void()> done) {
+            SSL_renegotiate(to_client_.native_handle());
+            to_client_.async_handshake(
+              boost::asio::ssl::stream_base::server,
+              [done](const boost::system::error_code&) { done(); });
+        });
+    }
+
+    /// @return whether the handshake which renegotiate asked for is done
+    bool wait_for_new_handshake()
+    {
+        return wait_for([this]() {
+            return SSL_renegotiate_pending(to_client_.native_handle()) == 0;
+        });
+    }
+#endif // HZ_BUILD_WITH_SSL
+
+private:
+    /// Calls the function it gets when it is done
+    using operation = std::function<void(std::function<void()>)>;
+
+    template<typename F>
+    static void handshake(boost::asio::ip::tcp::socket&, F done)
+    {
+        done(boost::system::error_code());
+    }
+
+#ifdef HZ_BUILD_WITH_SSL
+    template<typename F>
+    static void handshake(
+      boost::asio::ssl::stream<boost::asio::ip::tcp::socket>& stream,
+      F done)
+    {
+        stream.async_handshake(boost::asio::ssl::stream_base::server,
+                               std::move(done));
+    }
+#endif // HZ_BUILD_WITH_SSL
+
+    void accepted()
+    {
+        handshake(to_client_, [this](const boost::system::error_code& ec) {
+            if (ec) {
+                return;
+            }
+            to_member_.async_connect(
+              boost::asio::ip::tcp::endpoint(
+                boost::asio::ip::address_v4::loopback(),
+                static_cast<unsigned short>(member_port_)),
+              [this](const boost::system::error_code& failure) {
+                  if (!failure) {
+                      read_client();
+                      read_member();
+                  }
+              });
+        });
+    }
+
+    void read_client()
+    {
+        from_client_runs_ = !paused_;
+        if (paused_) {
+            return;
+        }
+        reading_client_ = true;
+        to_client_.async_read_some(
+          boost::asio::buffer(from_client_),
+          [this](const boost::system::error_code& ec, std::size_t size) {
+              reading_client_ = false;
+              if (ec) {
+                  from_client_runs_ = false;
+                  if (!paused_) {
+                      close(to_member_);
+                  }
+                  return;
+              }
+              boost::asio::async_write(
+                to_member_,
+                boost::asio::buffer(from_client_, size),
+                [this](const boost::system::error_code& failure, std::size_t) {
+                    from_client_runs_ = false;
+                    if (!failure) {
+                        read_client();
+                    }
+                });
+          });
+    }
+
+    void read_member()
+    {
+        to_member_.async_read_some(
+          boost::asio::buffer(from_member_),
+          [this](const boost::system::error_code& ec, std::size_t size) {
+              if (ec) {
+                  close(to_client_.lowest_layer());
+                  return;
+              }
+              write_to_client([this, size](std::function<void()> done) {
+                  boost::asio::async_write(
+                    to_client_,
+                    boost::asio::buffer(from_member_, size),
+                    [this, done](const boost::system::error_code& failure,
+                                 std::size_t) {
+                        done();
+                        if (!failure) {
+                            read_member();
+                        }
+                    });
+              });
+          });
+    }
+
+    template<typename Socket>
+    static void close(Socket& socket)
+    {
+        boost::system::error_code ignored;
+        socket.close(ignored);
+    }
+
+    // One operation at a time writes to the client or changes what is under
+    // way with it
+    void write_to_client(operation what)
+    {
+        operations_.push_back(std::move(what));
+        if (!operation_runs_) {
+            next_operation();
+        }
+    }
+
+    void next_operation()
+    {
+        operation_runs_ = !operations_.empty();
+        if (!operation_runs_) {
+            return;
+        }
+        auto what = std::move(operations_.front());
+        operations_.pop_front();
+        what([this]() { next_operation(); });
+    }
+
+    // Runs the operation on the thread of the relay. @return false if it is
+    // not done after some time
+    bool command(operation what)
+    {
+        auto finished = std::make_shared<std::promise<void>>();
+        boost::asio::post(io_, [this, what, finished]() {
+            write_to_client([what, finished](std::function<void()> done) {
+                what([finished, done]() {
+                    finished->set_value();
+                    done();
+                });
+            });
+        });
+        return finished->get_future().wait_for(std::chrono::seconds(30)) ==
+               std::future_status::ready;
+    }
+
+    // @return whether the condition, checked on the thread of the relay, came
+    // true in some time
+    bool wait_for(std::function<bool()> condition)
+    {
+        const auto until =
+          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < until) {
+            auto holds = std::make_shared<std::atomic<bool>>(false);
+            if (!command([condition, holds](std::function<void()> done) {
+                    *holds = condition();
+                    done();
+                })) {
+                return false;
+            }
+            if (*holds) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+
+    boost::asio::io_context io_;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type>
+      work_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    Stream to_client_;
+    boost::asio::ip::tcp::socket to_member_;
+    const int member_port_;
+    int port_{ 0 };
+    std::array<char, 16 * 1024> from_client_;
+    std::array<char, 16 * 1024> from_member_;
+    bool paused_{ false };
+    bool reading_client_{ false };
+    // Whether a read from the client or the write of what it brought is under
+    // way
+    bool from_client_runs_{ false };
+    std::deque<operation> operations_;
+    bool operation_runs_{ false };
+    std::thread thread_;
+};
+
+// For a client that has its one connection to the relay, and writes only what
+// the test asks for.
+client_config
+config_with_relay(int port)
+{
+    client_config config;
+    config.get_connection_strategy_config()
+      .get_retry_config()
+      .set_cluster_connect_timeout(std::chrono::seconds(30));
+    config.get_network_config()
+      .add_address(address("127.0.0.1", port))
+      .set_smart_routing(false);
+    // small, so that the socket is full soon when the relay does not read
+    config.get_network_config().get_socket_options().set_buffer_size_in_bytes(
+      16 * 1024);
+    // No heartbeat: it would restart a writer that stopped too early
+    config.set_property(client_properties::PROP_HEARTBEAT_INTERVAL, "600000");
+    config.set_property(client_properties::PROP_HEARTBEAT_TIMEOUT, "600000");
+    return config;
+}
+
+// Starts many calls while the relay does not read. The socket is full after
+// some of them, and the requests of the others wait in the client: several
+// times what one batch takes. Some values are larger than the buffers of the
+// socket, so a send ends within a batch. Then the relay reads, and all requests
+// have to arrive, unchanged and in the order of the calls, without any other
+// call that could start the writer again.
+template<typename Relay>
+void
+check_requests_that_waited(hazelcast_client& client, Relay& between)
+{
+    auto map = client.get_map("waited").get();
+    auto list = client.get_list("waited").get();
+    ASSERT_TRUE(between.pause());
+
+    constexpr int calls = 3000;
+    // Most of them small: the relay takes little at a time
+    const auto value_of = [](int i) {
+        const std::size_t sizes[]{ 1, 3000, 100, 700 };
+        std::vector<byte> value(i % 100 == 0 ? 70000 + i : sizes[i % 4]);
+        for (std::size_t p = 0; p < value.size(); ++p) {
+            value[p] = static_cast<byte>(i * 31 + p * 7 + p / 251);
+        }
+        return value;
+    };
+    std::vector<boost::future<void>> sets;
+    std::vector<boost::future<bool>> adds;
+    sets.reserve(calls);
+    adds.reserve(calls);
+    for (int i = 0; i < calls; ++i) {
+        sets.push_back(map->set(i, value_of(i)));
+        adds.push_back(list->add(i));
+    }
+    ASSERT_NE(boost::future_status::ready,
+              adds.back().wait_for(boost::chrono::milliseconds(100)));
+
+    ASSERT_TRUE(between.resume());
+    for (int i = 0; i < calls; ++i) {
+        ASSERT_EQ(boost::future_status::ready,
+                  sets[i].wait_for(boost::chrono::seconds(120)))
+          << "set " << i;
+        ASSERT_NO_THROW(sets[i].get());
+        ASSERT_EQ(boost::future_status::ready,
+                  adds[i].wait_for(boost::chrono::seconds(120)))
+          << "add " << i;
+        ASSERT_TRUE(adds[i].get());
+    }
+
+    for (int i = 0; i < calls; ++i) {
+        auto value = map->get<int, std::vector<byte>>(i).get();
+        ASSERT_TRUE(value) << "value " << i;
+        ASSERT_TRUE(value_of(i) == *value) << "value " << i;
+    }
+    std::vector<int> in_order(calls);
+    std::iota(in_order.begin(), in_order.end(), 0);
+    ASSERT_EQ(in_order, list->to_array<int>().get());
+}
+} // namespace
+
 #ifdef HZ_BUILD_WITH_SSL
 class ssl_test_base : public ClientTest
 {
@@ -1088,6 +1582,27 @@ TEST_F(ssl_test, connect_without_any_certificate_if_no_verify_none)
     start_and_verify_client(std::move(config));
 }
 
+TEST_F(ssl_test, writes_many_values_of_all_sizes_at_once)
+{
+    HazelcastServerFactory f(server1_ssl_xml);
+    HazelcastServer instance(f);
+    auto get_tls_config = []() {
+        boost::asio::ssl::context ctx(boost::asio::ssl::context::tlsv12_client);
+        ctx.set_verify_mode(boost::asio::ssl::verify_peer);
+        ctx.load_verify_file(server1_public_key);
+        auto config = new_client_config();
+        config.get_network_config().get_ssl_config().set_context(
+          std::move(ctx));
+        return config;
+    };
+
+    auto client = new_client(get_tls_config()).get();
+    check_large_batch(client);
+    client.shutdown().get();
+
+    check_large_value(get_tls_config());
+}
+
 // Accepts TCP connections and never sends a byte, so a TLS handshake with it
 // gets no answer.
 class silent_tcp_server
@@ -1211,7 +1726,9 @@ protected:
       : work_(boost::asio::make_work_guard(io_))
       , resolver_(io_)
       , ssl_context_(boost::asio::ssl::context::tlsv12)
+      , writers_({ &io_ })
       , socket_(io_,
+                writers_,
                 ssl_context_,
                 address("127.0.0.1", server_.port()),
                 options_,
@@ -1254,6 +1771,7 @@ protected:
     boost::asio::ip::tcp::resolver resolver_;
     boost::asio::ssl::context ssl_context_;
     config::socket_options options_;
+    internal::socket::write_threads writers_;
     internal::socket::SSLSocket socket_;
 };
 
@@ -1294,6 +1812,724 @@ TEST_F(ssl_socket_connect_test,
     ASSERT_NO_THROW(failure = run_until_the_connect_failed());
     ASSERT_TRUE(failure);
 }
+
+namespace {
+// Processor time that the threads of the process took, in seconds
+double
+processor_time()
+{
+    return static_cast<double>(std::clock()) / CLOCKS_PER_SEC;
+}
+} // namespace
+
+// A client that talks TLS 1.2 to a relay, which talks to a member without it.
+class tls_relay_test : public ClientTest
+{
+protected:
+    using tls_relay =
+      relay<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>;
+
+    tls_relay_test()
+      : relay_context_(boost::asio::ssl::context::tlsv12_server)
+      , instance_(default_server_factory())
+    {
+        relay_context_.use_certificate_file(certificate,
+                                            boost::asio::ssl::context::pem);
+        relay_context_.use_private_key_file(
+          "hazelcast/test/resources/client1-key.pem",
+          boost::asio::ssl::context::pem);
+    }
+
+    static client_config config_for(const tls_relay& between)
+    {
+        boost::asio::ssl::context context(
+          boost::asio::ssl::context::tlsv12_client);
+        context.set_verify_mode(boost::asio::ssl::verify_peer);
+        context.load_verify_file(certificate);
+        auto config = config_with_relay(between.port());
+        config.get_network_config().get_ssl_config().set_context(
+          std::move(context));
+        return config;
+    }
+
+    static constexpr const char* certificate =
+      "hazelcast/test/resources/client1-cert.pem";
+
+    boost::asio::ssl::context relay_context_;
+    HazelcastServer instance_;
+};
+
+constexpr const char* tls_relay_test::certificate;
+
+TEST_F(tls_relay_test, writes_more_at_once_than_one_batch_takes)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+
+    check_requests_that_waited(client, between);
+
+    client.shutdown().get();
+}
+
+TEST_F(tls_relay_test, sends_what_the_socket_did_not_take_at_once)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+    auto map = client.get_map("rest").get();
+
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(between.pause());
+        // All of it is encrypted at once, and it is more than the socket takes
+        // while the relay does not read. Nothing else is written after it.
+        auto set = map->set(i, std::vector<byte>(60000, static_cast<byte>(i)));
+        ASSERT_TRUE(between.wait_for_unread_bytes());
+        ASSERT_NE(boost::future_status::ready,
+                  set.wait_for(boost::chrono::milliseconds(100)));
+
+        ASSERT_TRUE(between.resume());
+        ASSERT_EQ(boost::future_status::ready,
+                  set.wait_for(boost::chrono::seconds(30)))
+          << "value " << i;
+        ASSERT_NO_THROW(set.get());
+    }
+
+    client.shutdown().get();
+}
+
+TEST_F(tls_relay_test, answers_a_new_handshake_while_it_writes_nothing)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+    auto map = client.get_map("handshake").get();
+    map->set(1, 1).get();
+
+    // Only the reader of the client learns of it
+    ASSERT_TRUE(between.renegotiate());
+    ASSERT_TRUE(between.wait_for_new_handshake());
+
+    ASSERT_EQ(1, (map->get<int, int>(1).get().value_or(0)));
+    client.shutdown().get();
+}
+
+TEST_F(tls_relay_test, a_write_waits_for_a_new_handshake_without_work)
+{
+    tls_relay between(instance_.get_member().port, relay_context_);
+    auto client = new_client(config_for(between)).get();
+    auto map = client.get_map("handshake").get();
+    map->set(1, 1).get();
+
+    // The relay asks for a handshake, and does not read what the client says
+    ASSERT_TRUE(between.pause());
+    ASSERT_TRUE(between.renegotiate());
+    ASSERT_TRUE(between.wait_for_unread_bytes());
+
+    // What a thread takes that does not wait
+    auto before = processor_time();
+    const auto until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < until) {
+    }
+    const auto busy = processor_time() - before;
+
+    // OpenSSL writes nothing before the handshake is done, and the socket
+    // takes bytes all the time
+    before = processor_time();
+    auto set = map->set(2, 2);
+    ASSERT_NE(boost::future_status::ready,
+              set.wait_for(boost::chrono::seconds(1)));
+    const auto waiting = processor_time() - before;
+
+    ASSERT_TRUE(between.resume());
+    ASSERT_EQ(boost::future_status::ready,
+              set.wait_for(boost::chrono::seconds(30)));
+    ASSERT_NO_THROW(set.get());
+    ASSERT_TRUE(between.wait_for_new_handshake());
+    ASSERT_EQ(2, (map->get<int, int>(2).get().value_or(0)));
+#if !defined(WIN32) && !defined(_WIN32) && !defined(WIN64) && !defined(_WIN64)
+    // There std::clock is not the time of the processor
+    ASSERT_LT(waiting, busy / 2);
+#else
+    (void)busy;
+    (void)waiting;
+#endif
+    client.shutdown().get();
+}
+
+// A stream of the client against a server of asio, without a member. The server
+// runs in its own thread and works with one operation after the other.
+class tls_stream_test
+  : public ::testing::TestWithParam<boost::asio::ssl::context::method>
+{
+protected:
+    using server_stream =
+      boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
+
+    tls_stream_test()
+      : acceptor_(io_,
+                  boost::asio::ip::tcp::endpoint(
+                    boost::asio::ip::address_v4::loopback(),
+                    0))
+      , server_context_(make_server_context())
+      , client_context_(boost::asio::ssl::context::tls_client)
+      , server_(io_, server_context_)
+      , strand_(io_)
+    {
+        client_context_.set_verify_mode(boost::asio::ssl::verify_peer);
+    }
+
+    static boost::asio::ssl::context make_server_context()
+    {
+        boost::asio::ssl::context context(GetParam());
+        context.use_certificate_file(certificate,
+                                     boost::asio::ssl::context::pem);
+        context.use_private_key_file("hazelcast/test/resources/client1-key.pem",
+                                     boost::asio::ssl::context::pem);
+        return context;
+    }
+
+    static bool is_tls_1_3()
+    {
+        return GetParam() == boost::asio::ssl::context::tlsv13_server;
+    }
+
+    // @return the error of the client and the one of the server
+    std::pair<boost::system::error_code, boost::system::error_code> connect()
+    {
+        client_.reset(new internal::socket::tls_stream(io_, client_context_));
+        client_->lowest_layer().connect(acceptor_.local_endpoint());
+        acceptor_.accept(server_.next_layer());
+        auto of_server = std::async(std::launch::async, [this]() {
+            boost::system::error_code ec;
+            server_.handshake(boost::asio::ssl::stream_base::server, ec);
+            return ec;
+        });
+        boost::system::error_code of_client = boost::asio::error::timed_out;
+        client_->async_handshake(
+          strand_,
+          [&](const boost::system::error_code& ec) { of_client = ec; });
+        io_.run_for(std::chrono::seconds(30));
+        if (of_client) {
+            // the server does not wait for more
+            client_->lowest_layer().close();
+        } else {
+            client_->lowest_layer().non_blocking(true);
+        }
+        return { of_client, of_server.get() };
+    }
+
+    // The socket of the client does not block
+    static void wait_a_little()
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    // Ends a loop that would wait for ever
+    void check_time() const
+    {
+        if (std::chrono::steady_clock::now() > end_) {
+            throw std::runtime_error("the test takes too long");
+        }
+    }
+
+    // Closes the socket of the client, for which the thread of the server may
+    // wait. Declared after the future of that thread, it ends the thread when
+    // the test leaves early.
+    struct closes_client
+    {
+        tls_stream_test& test;
+
+        ~closes_client()
+        {
+            boost::system::error_code ignored;
+            test.client_->lowest_layer().close(ignored);
+        }
+    };
+
+    struct input
+    {
+        std::vector<unsigned char> bytes;
+        boost::system::error_code of_socket;
+        // that it has to wait for more is none
+        boost::system::error_code of_stream;
+
+        bool failed() const { return of_socket || of_stream; }
+    };
+
+    // Reads once from the socket, at most so many bytes, and decrypts all of
+    // it
+    input receive(std::size_t most = INT_MAX)
+    {
+        input in;
+        in.of_socket = boost::asio::error::would_block;
+        std::size_t received = 0;
+        while (in.of_socket == boost::asio::error::would_block) {
+            check_time();
+            wait_a_little();
+            received = client_->lowest_layer().read_some(
+              boost::asio::buffer(client_->input_space(), most), in.of_socket);
+        }
+        if (in.of_socket) {
+            return in;
+        }
+        client_->put_input(received);
+        // smaller than a record, so that a part of one stays for the next turn
+        std::vector<unsigned char> some(10000);
+        while (!in.of_stream) {
+            const auto size =
+              client_->decrypt(some.data(), some.size(), in.of_stream);
+            in.bytes.insert(in.bytes.end(), some.begin(), some.begin() + size);
+        }
+        if (in.of_stream == boost::asio::error::would_block) {
+            in.of_stream.clear();
+        }
+        return in;
+    }
+
+    // Reads once from the socket, and decrypts all of it
+    std::vector<unsigned char> read_some()
+    {
+        auto in = receive();
+        if (in.failed()) {
+            throw boost::system::system_error(in.of_socket ? in.of_socket
+                                                           : in.of_stream);
+        }
+        return std::move(in.bytes);
+    }
+
+    // Writes all of it as the writer of a socket does.
+    // @return how often it had to wait
+    std::size_t write_all(std::vector<boost::asio::const_buffer> rest)
+    {
+        std::size_t next = 0;
+        std::size_t waits = 0;
+        while (next < rest.size() || !client_->all_sent()) {
+            check_time();
+            boost::system::error_code ec;
+            auto written = client_->write_some(
+              rest.data() + next, rest.data() + rest.size(), ec);
+            while (next < rest.size() && written >= rest[next].size()) {
+                written -= rest[next++].size();
+            }
+            if (next < rest.size()) {
+                rest[next] += written;
+            }
+            if (ec == boost::asio::error::would_block) {
+                ++waits;
+                wait_a_little();
+            } else if (ec) {
+                throw boost::system::system_error(ec);
+            }
+        }
+        return waits;
+    }
+
+    // Bytes that differ from place to place
+    static std::vector<unsigned char> some_bytes(std::size_t size)
+    {
+        std::vector<unsigned char> bytes(size);
+        for (std::size_t p = 0; p < size; ++p) {
+            bytes[p] = static_cast<unsigned char>(p * 7 + p / 251);
+        }
+        return bytes;
+    }
+
+    static std::string name_of_tls_errors()
+    {
+        // By name: on Windows the library and the test each have a category
+        // object
+        return boost::asio::error::get_ssl_category().name();
+    }
+
+    static bool is_end_of_file(const boost::system::error_code& ec)
+    {
+        return ec.value() == boost::asio::error::eof &&
+               ec.category().name() ==
+                 std::string(boost::asio::error::get_misc_category().name());
+    }
+
+    static constexpr const char* certificate =
+      "hazelcast/test/resources/client1-cert.pem";
+
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    boost::asio::ssl::context server_context_;
+    boost::asio::ssl::context client_context_;
+    server_stream server_;
+    boost::asio::io_context::strand strand_;
+    std::unique_ptr<internal::socket::tls_stream> client_;
+    const std::chrono::steady_clock::time_point end_{
+        std::chrono::steady_clock::now() + std::chrono::seconds(120)
+    };
+};
+
+constexpr const char* tls_stream_test::certificate;
+
+TEST_P(tls_stream_test, reads_and_writes_at_the_same_time)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    std::vector<unsigned char> sent;
+    std::vector<std::size_t> sizes;
+    for (int i = 0; i < 600; ++i) {
+        const std::size_t of_i[]{ 1, 100, 16384, 0, 16385, 40000, 700 };
+        sizes.push_back(of_i[i % 7]);
+        for (std::size_t p = 0; p < sizes.back(); ++p) {
+            sent.push_back(static_cast<unsigned char>(i * 31 + p * 7));
+        }
+    }
+
+    // Sends back what it gets, and asks for new keys now and then
+    auto echo = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> buffer(50000);
+        std::size_t done = 0;
+        for (int turn = 1; done < sent.size(); ++turn) {
+            const auto size = server_.read_some(boost::asio::buffer(buffer));
+            if (is_tls_1_3() && turn % 20 == 0) {
+                SSL_key_update(server_.native_handle(),
+                               SSL_KEY_UPDATE_REQUESTED);
+            }
+            boost::asio::write(server_, boost::asio::buffer(buffer, size));
+            done += size;
+        }
+    });
+    auto writer = std::async(std::launch::async, [&]() {
+        std::vector<boost::asio::const_buffer> rest;
+        const auto* from = sent.data();
+        for (auto size : sizes) {
+            rest.emplace_back(from, size);
+            from += size;
+        }
+        write_all(std::move(rest));
+    });
+
+    std::vector<unsigned char> received;
+    try {
+        while (received.size() < sent.size()) {
+            const auto some = read_some();
+            received.insert(received.end(), some.begin(), some.end());
+        }
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << "the reader failed: " << e.what();
+    }
+    if (HasFailure()) {
+        // ends the other two
+        boost::system::error_code ignored;
+        client_->lowest_layer().shutdown(
+          boost::asio::ip::tcp::socket::shutdown_both, ignored);
+    }
+    EXPECT_NO_THROW(writer.get());
+    if (HasFailure()) {
+        // ends the server, which waits for what the writer did not send
+        boost::system::error_code ignored;
+        client_->lowest_layer().shutdown(
+          boost::asio::ip::tcp::socket::shutdown_both, ignored);
+    }
+    ASSERT_NO_THROW(echo.get());
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, takes_part_in_a_new_handshake)
+{
+    if (is_tls_1_3()) {
+        GTEST_SKIP() << "TLS 1.3 has no second handshake";
+    }
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+    ASSERT_FALSE(client_->has_output());
+
+    const std::vector<unsigned char> byte{ 7 };
+    auto at_server = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> received(1);
+        SSL_renegotiate(server_.native_handle());
+        boost::asio::write(server_, boost::asio::buffer(byte));
+        boost::asio::read(server_, boost::asio::buffer(received));
+        return received;
+    });
+    closes_client at_the_end{ *this };
+    std::vector<unsigned char> received;
+    while (received.empty()) {
+        received = read_some();
+    }
+    ASSERT_EQ(byte, received);
+    // The reader caused it, and it goes without anything to write
+    ASSERT_TRUE(client_->has_output());
+    boost::system::error_code ec;
+    ASSERT_EQ(0U, client_->write_some(nullptr, nullptr, ec));
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(client_->all_sent());
+
+    // A write has to wait until the handshake is done, and each step of it
+    // needs the reader
+    const boost::asio::const_buffer buffer(byte.data(), byte.size());
+    std::size_t written = client_->write_some(&buffer, &buffer + 1, ec);
+    ASSERT_EQ(0U, written);
+    ASSERT_EQ(boost::asio::error::would_block, ec);
+    while (written == 0) {
+        read_some();
+        ec.clear();
+        written = client_->write_some(&buffer, &buffer + 1, ec);
+        ASSERT_TRUE(!ec || ec == boost::asio::error::would_block)
+          << ec.message();
+    }
+    ASSERT_EQ(byte, at_server.get());
+}
+
+TEST_P(tls_stream_test, tells_the_peer_why_it_refuses_the_certificate)
+{
+    // the client trusts nobody
+    auto connected = connect();
+    // By name: on Windows the library and the test each have a category object
+    const std::string ssl = boost::asio::error::get_ssl_category().name();
+
+    ASSERT_EQ(ssl, connected.first.category().name());
+    if (!is_tls_1_3()) {
+        // with TLS 1.3 the server is done before the client checks
+        ASSERT_EQ(ssl, connected.second.category().name());
+    } else {
+        std::vector<unsigned char> at_server(1);
+        boost::system::error_code ec = connected.second;
+        if (!ec) {
+            server_.read_some(boost::asio::buffer(at_server), ec);
+        }
+        ASSERT_EQ(ssl, ec.category().name());
+    }
+}
+
+TEST_P(tls_stream_test, writes_all_if_the_context_allows_partial_writes)
+{
+    // What a user may set on the context: then OpenSSL takes one record of
+    // what it is given, and says how much that was
+    SSL_CTX_set_mode(client_context_.native_handle(),
+                     SSL_MODE_ENABLE_PARTIAL_WRITE);
+    SSL_CTX_set_max_send_fragment(client_context_.native_handle(), 1024);
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    const auto sent = some_bytes(100000);
+    auto at_server = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> received(sent.size());
+        boost::system::error_code ec;
+        received.resize(
+          boost::asio::read(server_, boost::asio::buffer(received), ec));
+        return received;
+    });
+    closes_client at_the_end{ *this };
+
+    // some small ones that share a record, and large ones
+    write_all({ { sent.data(), 10 },
+                { sent.data() + 10, 3000 },
+                { sent.data() + 3010, 40000 },
+                { sent.data() + 43010, sent.size() - 43010 } });
+    // ends the read of the server if it did not get all
+    boost::system::error_code ignored;
+    client_->lowest_layer().shutdown(
+      boost::asio::ip::tcp::socket::shutdown_send, ignored);
+    const auto received = at_server.get();
+    ASSERT_EQ(sent.size(), received.size());
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, writes_all_through_a_socket_that_is_full_often)
+{
+    client_context_.load_verify_file(certificate);
+    // the peer has little room for what it did not read yet
+    acceptor_.set_option(boost::asio::socket_base::receive_buffer_size(4096));
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+    client_->lowest_layer().set_option(
+      boost::asio::socket_base::send_buffer_size(4096));
+
+    const auto sent = some_bytes(2000000);
+    auto at_server = std::async(std::launch::async, [&]() {
+        std::vector<unsigned char> received(sent.size());
+        boost::system::error_code ec;
+        received.resize(
+          boost::asio::read(server_, boost::asio::buffer(received), ec));
+        return received;
+    });
+    closes_client at_the_end{ *this };
+
+    const auto waits = write_all({ { sent.data(), 500000 },
+                                   { sent.data() + 500000, 100 },
+                                   { sent.data() + 500100, 1499900 } });
+    // ends the read of the server if it did not get all
+    boost::system::error_code ignored;
+    client_->lowest_layer().shutdown(
+      boost::asio::ip::tcp::socket::shutdown_send, ignored);
+    const auto received = at_server.get();
+    ASSERT_EQ(sent.size(), received.size());
+    ASSERT_TRUE(sent == received);
+#ifdef __linux__
+    // Elsewhere a socket may take more than its buffer has room for
+    ASSERT_GT(waits, 10U);
+#else
+    (void)waits;
+#endif
+}
+
+TEST_P(tls_stream_test, gives_all_of_a_record_to_a_reader_with_less_room)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    // One record. The reader has room for 10,000 bytes at a time, and no more
+    // bytes come from the socket for the rest that OpenSSL holds decrypted.
+    const auto sent = some_bytes(16000);
+    boost::asio::write(server_, boost::asio::buffer(sent));
+
+    std::vector<unsigned char> received;
+    while (received.size() < sent.size()) {
+        const auto some = read_some();
+        received.insert(received.end(), some.begin(), some.end());
+    }
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, takes_no_old_error_of_openssl_for_its_own)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    const auto sent = some_bytes(1000);
+    boost::asio::write(server_, boost::asio::buffer(sent));
+    // An error which another call of OpenSSL left to this thread
+    const unsigned char no_certificate = 0;
+    const unsigned char* at = &no_certificate;
+    ASSERT_EQ(nullptr, d2i_X509(nullptr, &at, 1));
+    ASSERT_NE(0UL, ERR_peek_error());
+
+    // A part of a record: the stream has to wait for the rest, and that is no
+    // error
+    auto in = receive(100);
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_FALSE(in.of_stream) << in.of_stream.message();
+    ASSERT_TRUE(in.bytes.empty());
+    auto received = in.bytes;
+    while (received.size() < sent.size()) {
+        in = receive();
+        ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+        ASSERT_FALSE(in.of_stream) << in.of_stream.message();
+        received.insert(received.end(), in.bytes.begin(), in.bytes.end());
+    }
+    ASSERT_TRUE(sent == received);
+}
+
+TEST_P(tls_stream_test, tells_the_end_that_the_peer_announced)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    const auto sent = some_bytes(1000);
+    auto at_server = std::async(std::launch::async, [&]() {
+        boost::system::error_code ec;
+        boost::asio::write(server_, boost::asio::buffer(sent), ec);
+        // Says that no more data comes, and waits for the client to say so
+        server_.shutdown(ec);
+    });
+    closes_client at_the_end{ *this };
+
+    std::vector<unsigned char> received;
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        received.insert(received.end(), in.bytes.begin(), in.bytes.end());
+    }
+    ASSERT_TRUE(sent == received);
+    // What the peer said, and not that the connection ended
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_TRUE(is_end_of_file(in.of_stream)) << in.of_stream.message();
+}
+
+TEST_P(tls_stream_test, gives_nothing_of_a_record_that_ends_early)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    // The start of a record with 1000 bytes of data, and then the end of the
+    // connection
+    const unsigned char header[]{ 23, 3, 3, 0x03, 0xe8 };
+    const std::vector<unsigned char> part(500, 1);
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(header));
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(part));
+    server_.next_layer().close();
+
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        ASSERT_TRUE(in.bytes.empty());
+    }
+    ASSERT_FALSE(in.of_stream) << in.of_stream.message();
+    ASSERT_TRUE(is_end_of_file(in.of_socket)) << in.of_socket.message();
+}
+
+TEST_P(tls_stream_test, fails_for_bytes_that_the_peer_did_not_encrypt)
+{
+    client_context_.load_verify_file(certificate);
+    auto connected = connect();
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    ASSERT_FALSE(connected.second) << connected.second.message();
+
+    // A record of data, as far as its first bytes say
+    const unsigned char header[]{ 23, 3, 3, 0, 0x40 };
+    const std::vector<unsigned char> body(0x40, 0x5a);
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(header));
+    boost::asio::write(server_.next_layer(), boost::asio::buffer(body));
+
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        ASSERT_TRUE(in.bytes.empty());
+    }
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_EQ(name_of_tls_errors(), in.of_stream.category().name());
+}
+
+TEST_P(tls_stream_test, fails_without_the_certificate_that_the_peer_wants)
+{
+    client_context_.load_verify_file(certificate);
+    SSL_set_verify(server_.native_handle(),
+                   SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                   nullptr);
+    auto connected = connect();
+
+    ASSERT_EQ(name_of_tls_errors(), connected.second.category().name());
+    if (!is_tls_1_3()) {
+        ASSERT_EQ(name_of_tls_errors(), connected.first.category().name());
+        return;
+    }
+    // With TLS 1.3 the client is done before the server looks for the
+    // certificate, and its reader learns of it
+    ASSERT_FALSE(connected.first) << connected.first.message();
+    input in;
+    while (!in.failed()) {
+        in = receive();
+        ASSERT_TRUE(in.bytes.empty());
+    }
+    ASSERT_FALSE(in.of_socket) << in.of_socket.message();
+    ASSERT_EQ(name_of_tls_errors(), in.of_stream.category().name());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  tls_versions,
+  tls_stream_test,
+  ::testing::Values(boost::asio::ssl::context::tlsv12_server,
+                    boost::asio::ssl::context::tlsv13_server));
 
 class mutual_authentication_test : public ssl_test
 {
@@ -1513,6 +2749,28 @@ TEST_F(ClientConnectionTest, a_client_without_a_connection_timeout_connects)
     auto client = new_client(std::move(config)).get();
 
     ASSERT_TRUE(client.get_lifecycle_service().is_running());
+    client.shutdown().get();
+}
+
+TEST_F(ClientConnectionTest, writes_many_values_of_all_sizes_at_once)
+{
+    HazelcastServer instance(default_server_factory());
+
+    auto client = new_client(get_config()).get();
+    check_large_batch(client);
+    client.shutdown().get();
+
+    check_large_value(get_config());
+}
+
+TEST_F(ClientConnectionTest, writes_more_at_once_than_one_batch_takes)
+{
+    HazelcastServer instance(default_server_factory());
+    relay<boost::asio::ip::tcp::socket> between(instance.get_member().port);
+    auto client = new_client(config_with_relay(between.port())).get();
+
+    check_requests_that_waited(client, between);
+
     client.shutdown().get();
 }
 
@@ -1849,6 +3107,80 @@ TEST_F(SocketInterceptorTest, interceptBasic)
     interceptorLatch.wait_for(boost::chrono::seconds(2));
     hz.shutdown().get();
 }
+
+TEST_F(SocketInterceptorTest, shutdown_should_end_after_the_interceptor_threw)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    config.set_socket_interceptor(socket_interceptor().on_connect(
+      [calls](const hazelcast::client::socket&) {
+          switch (++*calls) {
+              case 1:
+                  throw exception::io("test", "refused");
+              case 2:
+                  throw std::runtime_error("refused");
+          }
+      }));
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    ASSERT_LE(3, *calls);
+
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(SocketInterceptorTest,
+       shutdown_should_end_after_a_different_partition_count)
+{
+    client_config config = get_config();
+    config.get_connection_strategy_config().set_async_start(true);
+    boost::latch third_attempt(3);
+    config.set_socket_interceptor(socket_interceptor().on_connect(
+      [&third_attempt](const hazelcast::client::socket&) {
+          third_attempt.try_count_down();
+      }));
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    // As if the client had been connected to a cluster with one partition
+    ASSERT_TRUE(spi::ClientContext(hz)
+                  .get_partition_service()
+                  .check_and_set_partition_count(1));
+    HazelcastServer instance(default_server_factory());
+    ASSERT_OPEN_EVENTUALLY(third_attempt);
+
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(SocketInterceptorTest, client_should_work_if_a_lifecycle_listener_throws)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto fail = [calls]() {
+        return [calls]() {
+            ++*calls;
+            throw std::runtime_error("listener");
+        };
+    };
+    config.add_listener(lifecycle_listener()
+                          .on_starting(fail())
+                          .on_started(fail())
+                          .on_connected(fail())
+                          .on_shutting_down(fail())
+                          .on_shutdown(fail()));
+    auto started = hazelcast::new_client(std::move(config));
+    ASSERT_EQ(boost::future_status::ready,
+              started.wait_for(boost::chrono::seconds(60)));
+    auto hz = started.get();
+
+    auto map = hz.get_map("my_map");
+    EXPECT_EQ(boost::future_status::ready,
+              map.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(map.get());
+    ASSERT_EQ(5, *calls);
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
@@ -1883,6 +3215,33 @@ TEST_F(SocketOptionsTest, testConfiguration)
     ASSERT_EQ(bufferSize, socketOptions.get_buffer_size_in_bytes());
 
     client.shutdown().get();
+}
+
+TEST_F(SocketOptionsTest, testBufferSizeThatIsNotSetOnTheSocket)
+{
+    HazelcastServer instance(default_server_factory());
+
+    for (int buffer_size : { 0, -1 }) {
+        client_config config;
+        config.get_network_config()
+          .get_socket_options()
+          .set_buffer_size_in_bytes(buffer_size);
+        config.get_connection_strategy_config()
+          .get_retry_config()
+          .set_cluster_connect_timeout(std::chrono::seconds(10));
+
+        auto connected = hazelcast::new_client(std::move(config));
+        ASSERT_EQ(boost::future_status::ready,
+                  connected.wait_for(boost::chrono::seconds(60)))
+          << "buffer size " << buffer_size;
+        auto client = connected.get();
+        auto map = client.get_map(get_test_name()).get();
+        // More than one read
+        const std::string value(1000 * 1000, 'x');
+        map->put(1, value).get();
+        ASSERT_EQ(value, (map->get<int, std::string>(1).get().value()));
+        client.shutdown().get();
+    }
 }
 } // namespace test
 } // namespace client
@@ -2250,6 +3609,39 @@ TEST_F(PnCounterFunctionalityTest, testParallelism)
     ASSERT_EQ_EVENTUALLY(finalExpectedValue, counter2->get().get());
 }
 
+// What a PN counter compares the clock of a response with: it keeps the later
+// one, and sends it with the next call.
+TEST(vector_clock_test, is_after_a_clock_that_it_has_seen_and_passed)
+{
+    using clock = impl::vector_clock;
+    using stamps = clock::timestamp_vector;
+    const auto a = boost::uuids::random_generator()();
+    const auto b = boost::uuids::random_generator()();
+
+    ASSERT_FALSE(clock().is_after(clock()));
+    ASSERT_TRUE(clock(stamps{ { a, 1 } }).is_after(clock()));
+    ASSERT_FALSE(clock().is_after(clock(stamps{ { a, 1 } })));
+    // The same clock
+    ASSERT_FALSE(clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { a, 1 } })));
+    ASSERT_TRUE(clock(stamps{ { a, 2 } }).is_after(clock(stamps{ { a, 1 } })));
+    ASSERT_FALSE(clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { a, 2 } })));
+    // One more replica
+    ASSERT_TRUE(
+      clock(stamps{ { a, 1 }, { b, 1 } }).is_after(clock(stamps{ { a, 1 } })));
+    ASSERT_FALSE(
+      clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { a, 1 }, { b, 1 } })));
+    // In whatever order the replicas are listed
+    ASSERT_TRUE(clock(stamps{ { b, 1 }, { a, 2 } })
+                  .is_after(clock(stamps{ { a, 1 }, { b, 1 } })));
+    // Ahead for one replica, but it has not seen the other one
+    ASSERT_FALSE(
+      clock(stamps{ { a, 2 } }).is_after(clock(stamps{ { a, 1 }, { b, 1 } })));
+    // Neither is after the other: each has seen what the other has not
+    ASSERT_FALSE(clock(stamps{ { a, 2 }, { b, 1 } })
+                   .is_after(clock(stamps{ { a, 1 }, { b, 2 } })));
+    ASSERT_FALSE(clock(stamps{ { a, 1 } }).is_after(clock(stamps{ { b, 1 } })));
+}
+
 class ClientPNCounterNoDataMemberTest : public ClientTest
 {};
 
@@ -2327,6 +3719,50 @@ TEST_F(ClientPNCounterConsistencyLostTest,
 
     ASSERT_THROW(pnCounter->add_and_get(5).get(), exception::consistency_lost);
 
+    hz.shutdown().get();
+}
+
+TEST_F(ClientPNCounterConsistencyLostTest,
+       every_replica_is_tried_once_with_one_user_thread)
+{
+    // The members do not replicate, so the others are behind the first target
+    HazelcastServerFactory factory(
+      "hazelcast/test/resources/hazelcast-pncounter-consistency-lost-test.xml");
+    std::vector<std::unique_ptr<HazelcastServer>> members;
+    for (int i = 0; i < 3; ++i) {
+        members.push_back(std::make_unique<HazelcastServer>(factory));
+    }
+    client_config config;
+    config.set_cluster_name("consistency-lost-dev");
+    config.set_executor_pool_size(1);
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    auto counter = hz.get_pn_counter(get_test_name()).get();
+    counter->add_and_get(5).get();
+
+    auto target =
+      boost::to_string(get_current_target_replica_address(counter)->get_uuid());
+    for (auto& m : members) {
+        if (m->get_member().uuid == target) {
+            m->terminate();
+        }
+    }
+    // Both calls go to the lost member first: the thread that finds out and
+    // chooses another one is busy
+    auto busy = keep_user_thread_busy(hz);
+    auto add = counter->add_and_get(5);
+    auto get = counter->get();
+    busy.reset();
+
+    if (add.wait_for(boost::chrono::seconds(60)) !=
+          boost::future_status::ready ||
+        get.wait_for(boost::chrono::seconds(60)) !=
+          boost::future_status::ready) {
+        // Its shutdown could wait for the user thread for ever
+        new hazelcast_client(hz);
+        FAIL() << "a call does not end";
+    }
+    ASSERT_THROW(add.get(), exception::consistency_lost);
+    ASSERT_THROW(get.get(), exception::consistency_lost);
     hz.shutdown().get();
 }
 
@@ -2776,6 +4212,38 @@ concurrently_generate_ids(const std::function<int64_t()>& generator,
     return ids;
 }
 
+/// For a pool that lives longer than what uses it
+static std::shared_ptr<util::hz_thread_pool>
+unowned(util::hz_thread_pool& pool)
+{
+    return { std::shared_ptr<void>(), &pool };
+}
+
+static impl::auto_batcher::id_batch_supplier
+supply_from(const std::shared_ptr<sequential_batch_supplier>& supplier)
+{
+    return [supplier](int32_t size, auto on_batch, auto) {
+        on_batch((*supplier)(size).get());
+    };
+}
+
+/// @param f returns the future of a batch of the given size
+template<typename F>
+static impl::auto_batcher::id_batch_supplier
+supply_from_futures(F f)
+{
+    return [f](int32_t size, auto on_batch, auto on_exception) mutable {
+        f(size).then(boost::launch::sync,
+                     [on_batch, on_exception](boost::future<impl::id_batch> b) {
+                         if (b.has_exception()) {
+                             on_exception(b.get_exception_ptr());
+                         } else {
+                             on_batch(b.get());
+                         }
+                     });
+    };
+}
+
 TEST(HzThreadPoolTest, submit_on_a_closed_pool_runs_the_work)
 {
     util::hz_thread_pool pool(1);
@@ -2938,9 +4406,207 @@ TEST(HzThreadPoolTest, queued_work_can_use_the_pool_while_it_is_destroyed)
               result.wait_for(boost::chrono::seconds(120)));
 }
 
-// With one ID per batch some callers lose the race for it and must retry. The
-// race is not forced, but 100 rounds make it near certain. Each lost race nests
-// on the caller's stack, so a round has few calls to keep the stack small.
+TEST(HzThreadPoolTest, frequent_work_that_waits_for_other_work_gets_all_threads)
+{
+    constexpr int NUM_THREADS = 4;
+    util::hz_thread_pool pool(NUM_THREADS);
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < 1000 && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        // shared: the threads may still use them when the round ends
+        auto all_run = std::make_shared<boost::latch>(NUM_THREADS);
+        auto done = std::make_shared<boost::latch>(NUM_THREADS);
+        for (int i = 0; i < NUM_THREADS; ++i) {
+            pool.submit_frequent([all_run, done]() {
+                // Not count_down_and_wait(): the test may have opened the latch
+                all_run->try_count_down();
+                all_run->wait();
+                done->count_down();
+            });
+        }
+        const bool all_ran = done->wait_for(boost::chrono::seconds(120)) ==
+                             boost::cv_status::no_timeout;
+        if (!all_ran) {
+            // The destructor of the pool waits for the threads that wait here
+            for (int i = 0; i < NUM_THREADS; ++i) {
+                all_run->try_count_down();
+            }
+        }
+        ASSERT_TRUE(all_ran);
+    }
+}
+
+TEST(HzThreadPoolTest, frequent_work_that_blocks_holds_up_no_other_work)
+{
+    constexpr int WORK_COUNT = 1000;
+    boost::latch go(1);
+    boost::latch done(WORK_COUNT);
+    util::hz_thread_pool pool(4);
+    for (int i = 0; i < 3; ++i) {
+        pool.submit_frequent([&]() { go.wait(); });
+    }
+
+    for (int i = 0; i < WORK_COUNT; ++i) {
+        pool.submit_frequent([&]() { done.count_down(); });
+    }
+
+    bool finished = done.wait_for(boost::chrono::seconds(120)) ==
+                    boost::cv_status::no_timeout;
+    go.count_down();
+    ASSERT_TRUE(finished);
+}
+
+TEST(HzThreadPoolTest,
+     one_thread_runs_frequent_work_in_the_order_of_its_arrival)
+{
+    std::vector<int> order;
+    util::hz_thread_pool pool(1);
+    for (int i = 0; i < 1000; ++i) {
+        pool.submit_frequent([&order, i]() { order.push_back(i); });
+    }
+    pool.close();
+
+    ASSERT_EQ(1000U, order.size());
+    ASSERT_TRUE(std::is_sorted(order.begin(), order.end()));
+}
+
+TEST(HzThreadPoolTest, delayed_work_runs_beside_a_stream_of_frequent_work)
+{
+    std::atomic<bool> ran{ false };
+    std::atomic<bool> ran_beside{ false };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    boost::latch done(1);
+    util::hz_thread_pool pool(1);
+    // Each run submits the next one, so there is always some
+    std::function<void()> next = [&]() {
+        if (ran || std::chrono::steady_clock::now() > deadline) {
+            ran_beside = ran.load();
+            done.count_down();
+            return;
+        }
+        pool.submit_frequent([&next]() { next(); });
+    };
+    pool.submit_after(std::chrono::milliseconds(1), [&ran]() { ran = true; });
+    pool.submit_frequent([&next]() { next(); });
+
+    ASSERT_OPEN_EVENTUALLY(done);
+    ASSERT_TRUE(ran_beside);
+}
+
+TEST(HzThreadPoolTest, tells_that_all_threads_are_busy_while_work_waits)
+{
+    boost::latch go(1);
+    boost::latch busy(2);
+    util::hz_thread_pool pool(2);
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+    for (int i = 0; i < 2; ++i) {
+        pool.submit_frequent([&]() {
+            busy.count_down();
+            go.wait();
+        });
+    }
+    busy.wait();
+    for (int i = 0; i < 3; ++i) {
+        pool.submit_frequent([]() {});
+    }
+
+    auto state = pool.get_frequent_work_state();
+    EXPECT_EQ(3U, state.waiting);
+    EXPECT_EQ(state.started, pool.get_frequent_work_state().started);
+
+    go.count_down();
+    pool.close();
+    ASSERT_EQ(0U, pool.get_frequent_work_state().waiting);
+    ASSERT_LT(state.started, pool.get_frequent_work_state().started);
+}
+
+TEST(HzThreadPoolTest, reports_busy_threads_after_a_while_and_not_too_often)
+{
+    using std::chrono::seconds;
+    util::hz_thread_pool::busy_check check(seconds(5), seconds(60));
+    // Any time will do
+    const util::hz_thread_pool::busy_check::clock::time_point start;
+    auto is_due = [&](std::size_t waiting, uint64_t started, int second) {
+        return check.is_due({ waiting, started }, start + seconds(second));
+    };
+
+    EXPECT_FALSE(is_due(1, 7, 0));
+    EXPECT_FALSE(is_due(1, 7, 4));
+    // A thread got to the work, so it starts again
+    EXPECT_FALSE(is_due(1, 8, 6));
+    EXPECT_FALSE(is_due(2, 8, 10));
+    EXPECT_TRUE(is_due(2, 8, 11));
+    EXPECT_FALSE(is_due(2, 8, 12));
+    EXPECT_FALSE(is_due(2, 8, 70));
+    EXPECT_TRUE(is_due(2, 8, 71));
+    // Nothing waits any more, and then again
+    EXPECT_FALSE(is_due(0, 8, 140));
+    EXPECT_FALSE(is_due(1, 8, 141));
+    EXPECT_TRUE(is_due(1, 8, 146));
+}
+
+TEST(HzThreadPoolTest, submit_frequent_on_a_closed_pool_runs_the_work)
+{
+    util::hz_thread_pool pool(1);
+    pool.close();
+
+    bool ran = false;
+    pool.submit_frequent([&ran]() { ran = true; });
+
+    ASSERT_TRUE(ran);
+}
+
+// The race is not forced: many rounds make it likely, not certain.
+TEST(HzThreadPoolTest, submit_frequent_during_close_loses_no_work)
+{
+    constexpr int ROUNDS = 500;
+    constexpr int WORK_COUNT = 200;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        util::hz_thread_pool pool(2);
+        std::atomic<int> ran{ 0 };
+        boost::latch started(1);
+        std::thread submitter([&]() {
+            started.count_down();
+            for (int i = 0; i < WORK_COUNT; ++i) {
+                pool.submit_frequent([&ran]() { ++ran; });
+            }
+        });
+
+        started.wait();
+        pool.close();
+        submitter.join();
+
+        ASSERT_EQ(WORK_COUNT, ran.load()) << "round " << round;
+    }
+}
+
+// Work that is dropped with the pool may use the pool once more
+TEST(HzThreadPoolTest, dropped_frequent_work_can_use_the_pool)
+{
+    constexpr int ROUNDS = 1000;
+    // Fewer rounds on a slow machine
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (int round = 0;
+         round < ROUNDS && std::chrono::steady_clock::now() < deadline;
+         ++round) {
+        util::hz_thread_pool pool(1);
+        auto on_drop = [&pool](int*) { pool.submit_frequent([]() {}); };
+        for (int i = 0; i < 100; ++i) {
+            std::shared_ptr<int> guard(nullptr, on_drop);
+            pool.submit_frequent([guard]() {});
+        }
+    }
+}
+
+// With one ID per batch some callers find the only ID of a batch taken. They
+// must get one from a later batch. The race is not forced, but 100 rounds make
+// it near certain.
 TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
 {
     constexpr int ROUNDS = 100;
@@ -2950,10 +4616,10 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
         util::hz_thread_pool pool(1);
         pool.close();
         auto supplier = std::make_shared<sequential_batch_supplier>();
-        impl::auto_batcher batcher(
-          1, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-              return (*supplier)(s);
-          });
+        impl::auto_batcher batcher(1,
+                                   std::chrono::milliseconds(600000),
+                                   unowned(pool),
+                                   supply_from(supplier));
 
         std::atomic<int> incomplete{ 0 };
         std::mutex ids_mutex;
@@ -2964,9 +4630,10 @@ TEST(AutoBatcherTest, lostRaceOnClosedPoolStillCompletes)
             threads.emplace_back([&]() {
                 start.count_down_and_wait();
                 for (int j = 0; j < IDS_IN_THREAD; ++j) {
-                    // the work ran on this thread, so the ID is ready already
+                    // Another thread may have fetched the batch
                     auto id = batcher.new_id();
-                    if (!id.is_ready()) {
+                    if (id.wait_for(boost::chrono::seconds(120)) !=
+                        boost::future_status::ready) {
                         ++incomplete;
                         continue;
                     }
@@ -2989,10 +4656,10 @@ TEST(AutoBatcherTest, when_validButUsedAll_then_fetchNew)
 {
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(10000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(10000),
+                               unowned(pool),
+                               supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     EXPECT_EQ(1, batcher.new_id().get());
@@ -3005,9 +4672,7 @@ TEST(AutoBatcherTest, when_notValid_then_fetchNew)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(100), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(100), unowned(pool), supply_from(supplier));
 
     EXPECT_EQ(0, batcher.new_id().get());
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -3019,9 +4684,7 @@ TEST(AutoBatcherTest, validityZeroNeverExpires)
     util::hz_thread_pool pool(2);
     auto supplier = std::make_shared<sequential_batch_supplier>();
     impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(0), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+      3, std::chrono::milliseconds(0), unowned(pool), supply_from(supplier));
 
     int64_t prev = -1;
     for (int i = 0; i < 50; ++i) {
@@ -3039,10 +4702,10 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     constexpr int IDS_IN_THREAD = 100000;
     util::hz_thread_pool pool(NUM_THREADS);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          return (*supplier)(s);
-      });
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               unowned(pool),
+                               supply_from(supplier));
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -3056,28 +4719,25 @@ TEST(AutoBatcherTest, concurrencySmokeTest)
     ASSERT_LE(supplier->calls(), NUM_THREADS * IDS_IN_THREAD / 3 + 1000);
 }
 
-// Regression test for the stack overflow reported in issue #1491. A waiter
-// that loses the race for the freshly fetched batch must retry without
-// nesting futures (unwrap-on-unwrap): otherwise the completion cascade
-// recurses once per lost round and overflows the executor thread's stack
-// (macOS gives secondary threads 512 KiB) after a few hundred lost rounds.
-//
-// A slow supplier makes every thread coalesce onto the in-flight fetch. When
-// it completes, the first three continuations win and their threads wake and
-// re-register on the next fetch while the remaining continuations are still
-// being run, i.e. ahead of them. The last loser therefore loses every round
-// until the other threads have used up their quota.
+// Regression test for issue #1491: with more waiting callers than IDs in a
+// batch, a caller had to wait for many batches, each of which nested one more
+// future, until the completion of the chain overflowed the stack. The callers
+// are served in the order of their calls now, and the next batch is fetched
+// from an empty stack.
 TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
 {
     constexpr int NUM_THREADS = 128;
     constexpr int IDS_IN_THREAD = 100;
     util::hz_thread_pool pool(4);
     auto supplier = std::make_shared<sequential_batch_supplier>();
-    impl::auto_batcher batcher(
-      3, std::chrono::milliseconds(600000), pool, [supplier](int32_t s) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-          return (*supplier)(s);
-      });
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               unowned(pool),
+                               [supplier](int32_t s, auto on_batch, auto) {
+                                   std::this_thread::sleep_for(
+                                     std::chrono::milliseconds(1));
+                                   on_batch((*supplier)(s).get());
+                               });
 
     auto ids = concurrently_generate_ids(
       [&]() { return batcher.new_id().get(); }, NUM_THREADS, IDS_IN_THREAD);
@@ -3085,6 +4745,296 @@ TEST(AutoBatcherTest, starvedWaiterDoesNotOverflowTheStack)
     for (int64_t i = 0; i < static_cast<int64_t>(ids.size()); ++i) {
         ASSERT_TRUE(ids.count(i) > 0) << "Missing ID: " << i;
     }
+}
+
+/// Keeps the handlers of a fetch, so that a test decides when it completes
+struct pending_fetches
+{
+    std::vector<std::pair<impl::auto_batcher::batch_handler,
+                          impl::auto_batcher::exception_handler>>
+      handlers;
+
+    impl::auto_batcher::id_batch_supplier supplier()
+    {
+        return [this](int32_t, auto on_batch, auto on_exception) {
+            handlers.emplace_back(on_batch, on_exception);
+        };
+    }
+};
+
+TEST(AutoBatcherTest, waitingCallersAreServedInTheOrderOfTheirCalls)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), unowned(pool), fetches.supplier());
+
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+    ASSERT_EQ(1U, fetches.handlers.size());
+    ASSERT_FALSE(first.is_ready());
+
+    fetches.handlers[0].first(impl::id_batch(10, 1, 3));
+
+    ASSERT_EQ(10, first.get());
+    ASSERT_EQ(11, second.get());
+    ASSERT_EQ(12, batcher.new_id().get());
+    ASSERT_EQ(1U, fetches.handlers.size());
+}
+
+TEST(AutoBatcherTest, aFailedFetchReachesEveryWaitingCaller)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), unowned(pool), fetches.supplier());
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+
+    fetches.handlers[0].second(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    ASSERT_THROW(first.get(), std::runtime_error);
+    ASSERT_THROW(second.get(), std::runtime_error);
+
+    auto third = batcher.new_id();
+    ASSERT_EQ(2U, fetches.handlers.size());
+    fetches.handlers[1].first(impl::id_batch(20, 1, 3));
+    ASSERT_EQ(20, third.get());
+}
+
+/// What a batcher is a part of, as the proxy of a flake id generator
+struct batcher_owner : public std::enable_shared_from_this<batcher_owner>
+{
+    batcher_owner(util::hz_thread_pool& pool,
+                  impl::auto_batcher::id_batch_supplier supplier)
+      : batcher(1,
+                std::chrono::milliseconds(0),
+                unowned(pool),
+                std::move(supplier),
+                [this]() { return shared_from_this(); })
+    {
+    }
+
+    impl::auto_batcher batcher;
+};
+
+TEST(AutoBatcherTest, theOwnerStaysUntilEveryWaitingCallerIsServed)
+{
+    util::hz_thread_pool pool(1);
+    std::vector<impl::auto_batcher::batch_handler> handlers(2);
+    boost::latch first_fetch(1);
+    boost::latch second_fetch(1);
+    std::atomic<int> fetch{ 0 };
+    auto owner =
+      std::make_shared<batcher_owner>(pool, [&](int32_t, auto on_batch, auto) {
+          int i = fetch++;
+          handlers[i] = on_batch;
+          (i == 0 ? first_fetch : second_fetch).count_down();
+      });
+    auto first = owner->batcher.new_id();
+    auto second = owner->batcher.new_id();
+    std::weak_ptr<batcher_owner> dropped = owner;
+    owner.reset();
+    ASSERT_FALSE(dropped.expired());
+
+    // One id for two callers: the next fetch starts on the pool
+    first_fetch.wait();
+    handlers[0](impl::id_batch(10, 1, 1));
+    ASSERT_EQ(10, first.get());
+    second_fetch.wait();
+    ASSERT_FALSE(dropped.expired());
+
+    handlers[1](impl::id_batch(20, 1, 1));
+    ASSERT_EQ(20, second.get());
+    ASSERT_TRUE_EVENTUALLY(dropped.expired());
+}
+
+TEST(AutoBatcherTest, theOwnerIsFreedAfterAFailedFetch)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    auto owner = std::make_shared<batcher_owner>(pool, fetches.supplier());
+    auto id = owner->batcher.new_id();
+    std::weak_ptr<batcher_owner> dropped = owner;
+    owner.reset();
+    ASSERT_FALSE(dropped.expired());
+
+    fetches.handlers[0].second(
+      boost::copy_exception(std::runtime_error("failed")));
+
+    ASSERT_THROW(id.get(), std::runtime_error);
+    ASSERT_TRUE(dropped.expired());
+}
+
+TEST(AutoBatcherTest, aContinuationDoesNotRunOnTheThreadWhichDeliversTheBatch)
+{
+    util::hz_thread_pool pool(1);
+    pending_fetches fetches;
+    impl::auto_batcher batcher(
+      3, std::chrono::milliseconds(0), unowned(pool), fetches.supplier());
+    auto runs_on =
+      batcher.new_id().then(boost::launch::sync, [](boost::future<int64_t> f) {
+          f.get();
+          return std::this_thread::get_id();
+      });
+
+    fetches.handlers[0].first(impl::id_batch(10, 1, 3));
+
+    // This thread would run the continuation itself in the get
+    runs_on.wait();
+    ASSERT_NE(std::this_thread::get_id(), runs_on.get());
+}
+
+// The response of a batch request needs a thread of the user executor.
+TEST(AutoBatcherTest, fetch_should_leave_the_only_user_thread_to_the_response)
+{
+    util::hz_thread_pool pool(1);
+    boost::promise<impl::id_batch> response;
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               unowned(pool),
+                               supply_from_futures([&response](int32_t) {
+                                   return response.get_future();
+                               }));
+
+    auto id = batcher.new_id();
+    std::atomic<bool> responded{ false };
+    auto respond = [&response, &responded]() {
+        if (!responded.exchange(true)) {
+            response.set_value(impl::id_batch(5, 1, 3));
+        }
+    };
+    pool.submit(respond);
+    auto status = id.wait_for(boost::chrono::seconds(60));
+    // Releases the thread if it waits for the response
+    respond();
+    pool.close();
+
+    ASSERT_EQ(boost::future_status::ready, status);
+    ASSERT_EQ(5, id.get());
+}
+
+TEST(AutoBatcherTest, waiting_callers_should_share_a_fetch_and_its_failure)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<int> calls{ 0 };
+    boost::promise<impl::id_batch> failure;
+    impl::auto_batcher batcher(3,
+                               std::chrono::milliseconds(600000),
+                               unowned(pool),
+                               supply_from_futures([&](int32_t size) {
+                                   return ++calls == 1
+                                            ? failure.get_future()
+                                            : boost::make_ready_future(
+                                                impl::id_batch(5, 1, size));
+                               }));
+
+    auto first = batcher.new_id();
+    auto second = batcher.new_id();
+    failure.set_exception(std::runtime_error("expected"));
+
+    ASSERT_EQ(boost::future_status::ready,
+              first.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              second.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(first.get(), std::runtime_error);
+    ASSERT_THROW(second.get(), std::runtime_error);
+    ASSERT_EQ(1, calls);
+
+    auto third = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              third.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(5, third.get());
+    ASSERT_EQ(2, calls);
+}
+
+TEST(AutoBatcherTest, new_id_should_fail_after_the_executor_was_closed)
+{
+    util::hz_thread_pool pool(1);
+    boost::promise<impl::id_batch> batch;
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      unowned(pool),
+      supply_from_futures([&batch](int32_t) { return batch.get_future(); }));
+    // With a continuation the thread on which the fetch fails may not complete
+    // the id: the batcher gives that to the executor, which is closed by then
+    auto failed =
+      batcher.new_id().then(boost::launch::sync, [](boost::future<int64_t> id) {
+          try {
+              id.get();
+          } catch (std::runtime_error&) {
+              return true;
+          }
+          return false;
+      });
+    pool.close();
+    batch.set_exception(std::runtime_error("expected"));
+
+    ASSERT_EQ(boost::future_status::ready,
+              failed.wait_for(boost::chrono::seconds(60)));
+    ASSERT_TRUE(failed.get());
+}
+
+TEST(AutoBatcherTest,
+     a_caller_that_waits_gets_a_broken_promise_if_the_batcher_goes)
+{
+    util::hz_thread_pool pool(1);
+    std::unique_ptr<impl::auto_batcher> batcher(
+      new impl::auto_batcher(3,
+                             std::chrono::milliseconds(600000),
+                             unowned(pool),
+                             [](int32_t, auto, auto) {
+                                 // The batch never comes
+                             }));
+    auto id = batcher->new_id();
+
+    batcher.reset();
+
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(id.get(), boost::broken_promise);
+}
+
+TEST(AutoBatcherTest, supplier_that_throws_should_fail_the_id)
+{
+    util::hz_thread_pool pool(1);
+    int calls = 0;
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      unowned(pool),
+      supply_from_futures(
+        [&calls](int32_t size) -> boost::future<impl::id_batch> {
+            if (++calls == 1) {
+                throw std::runtime_error("expected");
+            }
+            return boost::make_ready_future(impl::id_batch(5, 1, size));
+        }));
+    boost::future<int64_t> failed;
+    ASSERT_NO_THROW(failed = batcher.new_id());
+    ASSERT_THROW(failed.get(), std::runtime_error);
+    ASSERT_EQ(5, batcher.new_id().get());
+}
+
+TEST(AutoBatcherTest, batch_without_ids_should_be_fetched_again)
+{
+    util::hz_thread_pool pool(1);
+    std::atomic<int> calls{ 0 };
+    impl::auto_batcher batcher(
+      3,
+      std::chrono::milliseconds(600000),
+      unowned(pool),
+      supply_from_futures([&calls](int32_t size) {
+          return boost::make_ready_future(
+            impl::id_batch(5, 1, ++calls < 3 ? 0 : size));
+      }));
+    auto id = batcher.new_id();
+    ASSERT_EQ(boost::future_status::ready,
+              id.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(5, id.get());
+    ASSERT_EQ(3, calls);
 }
 
 TEST(FlakeIdBatchTest, getters)
@@ -3696,6 +5646,99 @@ TEST_F(ClientTxnTest, testTxnCommit)
     ASSERT_EQ(value, retrievedElement.value());
 }
 
+// Without the fix it is AddressSanitizer that fails this test.
+TEST_F(ClientTxnTest, calls_in_flight_can_outlive_the_context)
+{
+    auto name = random_string();
+    auto map = client_->get_map(name).get();
+    map->put<int, std::string>(1, "value").get();
+    auto config = get_config();
+    // One thread receives all responses and also handles them
+    config.set_property(client_properties::IO_THREAD_COUNT, "1");
+    config.set_property(client_properties::RESPONSE_THREAD_COUNT, "0");
+    // One connection, so that every request goes to the member that knows the
+    // transaction
+    config.get_network_config().set_smart_routing(false);
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext client_context(client);
+    // Runs the function on the thread that handles the responses
+    auto on_the_response_thread = [&](std::function<void()> run) {
+        auto request = protocol::codec::client_ping_encode();
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(client_context, request, ""),
+          spi::impl::make_handled_result<void>(
+            [run](protocol::ClientMessage&) { run(); },
+            [](const boost::exception_ptr&) {}));
+    };
+
+    // The responses of the calls are handled when the context is gone
+    auto after_the_context =
+      [&](std::function<void(transaction_context&)> prepare,
+          std::function<void(transaction_context&)> call) {
+          auto dropped = std::make_shared<boost::latch>(1);
+          // Also if a call throws
+          std::shared_ptr<void> release(
+            nullptr, [dropped](void*) { dropped->try_count_down(); });
+          {
+              auto context = client.new_transaction_context();
+              prepare(context);
+              auto held = std::make_shared<boost::latch>(1);
+              on_the_response_thread([held, dropped]() {
+                  held->count_down();
+                  dropped->wait();
+              });
+              held->wait();
+              call(context);
+          }
+          release.reset();
+      };
+    auto begin = [](transaction_context& c) { c.begin_transaction().get(); };
+
+    boost::future<void> begun, committed, rolled_back;
+    boost::future<boost::optional<std::string>> value;
+    boost::future<std::vector<std::string>> values;
+    after_the_context(
+      [](transaction_context&) {},
+      [&](transaction_context& c) { begun = c.begin_transaction(); });
+    after_the_context(begin, [&](transaction_context& c) {
+        committed = c.commit_transaction();
+    });
+    after_the_context(begin, [&](transaction_context& c) {
+        rolled_back = c.rollback_transaction();
+    });
+    after_the_context(begin, [&](transaction_context& c) {
+        value = c.get_map(name)->get<int, std::string>(1);
+        values = c.get_map(name)->values<std::string>();
+    });
+
+    ASSERT_NO_THROW(begun.get());
+    ASSERT_NO_THROW(committed.get());
+    ASSERT_NO_THROW(rolled_back.get());
+    ASSERT_EQ("value", value.get().value());
+    ASSERT_EQ(std::vector<std::string>{ "value" }, values.get());
+    client.shutdown().get();
+}
+
+// A copy must not refer to the options of the context it was made from. Without
+// the fix it is AddressSanitizer that fails this test.
+TEST_F(ClientTxnTest, a_copied_context_can_outlive_the_original)
+{
+    transaction_options options;
+    options.set_timeout(std::chrono::seconds(77));
+    std::unique_ptr<transaction_context> copy;
+    {
+        std::unique_ptr<transaction_context> original(
+          new transaction_context(client_->new_transaction_context(options)));
+        copy.reset(new transaction_context(*original));
+    }
+
+    copy->begin_transaction().get();
+    copy->get_map("copied")->put<int, int>(1, 2).get();
+    copy->commit_transaction().get();
+    ASSERT_EQ(
+      2, (client_->get_map("copied").get()->get<int, int>(1).get().value()));
+}
+
 TEST_F(ClientTxnTest, testTxnCommitUniSocket)
 {
     client_config clientConfig;
@@ -3823,6 +5866,27 @@ TEST_F(ClientTxnTest, testTxnRollbackOnServerCrash)
     ASSERT_EQ(0, q->size().get());
 }
 
+TEST_F(ClientTxnTest, an_operation_fails_when_the_connection_is_lost)
+{
+    auto connections = [this]() {
+        return spi::ClientContext(*client_)
+          .get_connection_manager()
+          .get_active_connections()
+          .size();
+    };
+    ASSERT_EQ_EVENTUALLY(2U, connections());
+    auto context = client_->new_transaction_context();
+    context.begin_transaction().get();
+    auto queue = context.get_queue(random_string());
+
+    server_->shutdown();
+    ASSERT_EQ_EVENTUALLY(1U, connections());
+
+    // Not sent to the other member, which would not know the transaction
+    ASSERT_THROW(queue->offer(1).get(), exception::io);
+    ASSERT_THROW(queue->destroy().get(), exception::io);
+}
+
 TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
 {
     client_config clientConfig = get_config();
@@ -3851,6 +5915,25 @@ TEST_F(ClientTxnTest, testTxnInitAndNextMethod)
       new hazelcast_client{ new_client(std::move(clientConfig)).get() });
 
     ASSERT_OPEN_EVENTUALLY(init_latch);
+}
+
+TEST_F(ClientTxnTest, a_function_replaces_the_default_load_balancer)
+{
+    client_config clientConfig = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    clientConfig.get_load_balancer().next([calls](cluster& c) {
+        ++*calls;
+        return boost::make_optional(c.get_members().at(0));
+    });
+    auto client = new_client(std::move(clientConfig)).get();
+    auto map = client.get_map(get_test_name()).get();
+
+    auto before = calls->load();
+    // A request which any member may answer
+    ASSERT_EQ(0, map->size().get());
+
+    ASSERT_LT(before, calls->load());
+    client.shutdown().get();
 }
 
 TEST_F(ClientTxnTest, testTxnInitAndNextMethodRValue)
@@ -3891,6 +5974,110 @@ namespace client {
 class hazelcast_client;
 
 namespace test {
+/**
+ * With more than one member, only the one on which a transaction was started
+ * knows it.
+ */
+class ClientTxnOnTwoMembersTest : public ClientTest
+{
+protected:
+    ClientTxnOnTwoMembersTest()
+      : first_(default_server_factory())
+      , second_(default_server_factory())
+      , client_(get_new_client())
+    {
+    }
+
+    void SetUp() override
+    {
+        ASSERT_EQ_EVENTUALLY(2U,
+                             spi::ClientContext(client_)
+                               .get_connection_manager()
+                               .get_active_connections()
+                               .size());
+    }
+
+    ~ClientTxnOnTwoMembersTest() override { client_.shutdown().get(); }
+
+    HazelcastServer first_;
+    HazelcastServer second_;
+    hazelcast_client client_;
+};
+
+TEST_F(ClientTxnOnTwoMembersTest, every_structure_takes_part_in_a_transaction)
+{
+    const int transactions = 4;
+    for (int i = 0; i < transactions; ++i) {
+        auto context = client_.new_transaction_context();
+        context.begin_transaction().get();
+
+        auto map = context.get_map("txn-map");
+        ASSERT_FALSE((map->get<int, int>(i).get().has_value()));
+        ASSERT_FALSE((map->put<int, int>(i, i).get().has_value()));
+        ASSERT_EQ(i, (map->get<int, int>(i).get().value()));
+        ASSERT_EQ(static_cast<size_t>(i + 1), map->key_set<int>().get().size());
+
+        auto multi_map = context.get_multi_map("txn-multi-map");
+        ASSERT_TRUE((multi_map->put<int, int>(i, i).get()));
+        ASSERT_EQ((std::vector<int>{ i }), (multi_map->get<int, int>(i).get()));
+
+        ASSERT_TRUE(context.get_set("txn-set")->add(i).get());
+        ASSERT_TRUE(context.get_list("txn-list")->add(i).get());
+
+        ASSERT_TRUE(context.get_queue("txn-queue")->offer(i).get());
+        auto polled_queue = context.get_queue("txn-polled-queue");
+        ASSERT_TRUE(polled_queue->offer(i).get());
+        ASSERT_EQ(i, polled_queue->poll<int>().get().value());
+
+        context.commit_transaction().get();
+    }
+
+    auto map = client_.get_map("txn-map").get();
+    auto multi_map = client_.get_multi_map("txn-multi-map").get();
+    auto set = client_.get_set("txn-set").get();
+    auto list = client_.get_list("txn-list").get();
+    auto queue = client_.get_queue("txn-queue").get();
+    for (int i = 0; i < transactions; ++i) {
+        ASSERT_EQ(i, (map->get<int, int>(i).get().value()));
+        ASSERT_EQ((std::vector<int>{ i }), (multi_map->get<int, int>(i).get()));
+        ASSERT_TRUE(set->contains(i).get());
+        ASSERT_EQ(i, list->get<int>(i).get().value());
+        ASSERT_EQ(i, queue->poll<int>().get().value());
+    }
+    ASSERT_TRUE(queue->is_empty().get());
+}
+
+// These two do not decode a response, so they have a way of their own
+TEST_F(ClientTxnOnTwoMembersTest, map_set_and_delete_entry_take_part)
+{
+    auto map = client_.get_map("txn-map").get();
+    map->put<int, int>(0, 0).get();
+    map->put<int, int>(1, 1).get();
+
+    for (int i = 0; i < 2; ++i) {
+        auto context = client_.new_transaction_context();
+        context.begin_transaction().get();
+        auto txn_map = context.get_map("txn-map");
+        txn_map->set<int, int>(i + 10, i).get();
+        txn_map->delete_entry<int>(i).get();
+        context.commit_transaction().get();
+
+        ASSERT_EQ(i, (map->get<int, int>(i + 10).get().value()));
+        ASSERT_FALSE((map->contains_key<int>(i).get()));
+    }
+}
+
+TEST_F(ClientTxnOnTwoMembersTest, a_rollback_undoes_the_changes)
+{
+    auto context = client_.new_transaction_context();
+    context.begin_transaction().get();
+    context.get_map("txn-map")->put<int, int>(1, 1).get();
+
+    context.rollback_transaction().get();
+
+    ASSERT_EQ(0, client_.get_map("txn-map").get()->size().get());
+}
+
 class ClientTxnListTest : public ClientTest
 {
 public:
@@ -4266,6 +6453,87 @@ TEST_F(DataInputTest, testReadByteArray)
     auto readBytes = dataInput.read<std::vector<byte>>();
     ASSERT_TRUE(readBytes.has_value());
     ASSERT_EQ(actualDataBytes, *readBytes);
+}
+
+TEST_F(DataInputTest, read_byte_array_advances_the_position)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x12, 0x34, 0x56 };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_EQ((std::vector<byte>{ 0x12, 0x34 }),
+              input.read<std::vector<byte>>().value());
+    ASSERT_EQ(0x56, input.read<byte>());
+}
+
+TEST_F(DataInputTest, read_signed_byte_array)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x02, 0x7F, 0xFF };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_EQ((std::vector<int8_t>{ 127, -1 }),
+              input.read<std::vector<int8_t>>().value());
+}
+
+TEST_F(DataInputTest, read_byte_array_longer_than_the_buffer_fails)
+{
+    std::vector<byte> bytes{ 0x00, 0x00, 0x00, 0x03, 0x12, 0x34 };
+    serialization::pimpl::data_input<std::vector<byte>> input(
+      boost::endian::order::big, bytes);
+    ASSERT_THROW(input.read<std::vector<byte>>(), exception::io);
+}
+
+TEST(concurrency_detection_test, is_not_detected_before_any_detection)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::milliseconds(100));
+    ASSERT_FALSE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, is_detected_within_the_window)
+{
+    hazelcast::util::concurrency_detection detection(std::chrono::seconds(60));
+    detection.on_detected(hazelcast::util::concurrency_detection::now());
+    ASSERT_TRUE(detection.is_detected());
+}
+
+TEST(concurrency_detection_test, is_not_detected_after_the_window)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::nanoseconds(200));
+    const auto start = hazelcast::util::concurrency_detection::now();
+    detection.on_detected(start);
+    ASSERT_TRUE(detection.is_detected(start + 199));
+    ASSERT_FALSE(detection.is_detected(start + 200));
+}
+
+TEST(concurrency_detection_test, a_new_detection_extends_the_window)
+{
+    hazelcast::util::concurrency_detection detection(
+      std::chrono::nanoseconds(200));
+    const auto start = hazelcast::util::concurrency_detection::now();
+    detection.on_detected(start);
+    // In the first half of the window it does not
+    detection.on_detected(start + 90);
+    ASSERT_FALSE(detection.is_detected(start + 200));
+
+    detection.on_detected(start + 150);
+    ASSERT_TRUE(detection.is_detected(start + 349));
+    ASSERT_FALSE(detection.is_detected(start + 350));
+}
+
+TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)
+{
+    ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(13, 5));
+    ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(-13, 5));
+    ASSERT_EQ(0, hazelcast::util::HashUtil::hash_to_index(INT_MIN, 5));
+}
+
+TEST(HashUtilTest, hash_to_index_rejects_a_length_which_is_not_positive)
+{
+    ASSERT_THROW(hazelcast::util::HashUtil::hash_to_index(13, 0),
+                 exception::illegal_argument);
+    ASSERT_THROW(hazelcast::util::HashUtil::hash_to_index(13, -1),
+                 exception::illegal_argument);
 }
 
 TEST_F(DataInputTest, testReadBooleanArray)

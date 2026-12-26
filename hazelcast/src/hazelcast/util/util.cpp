@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <climits>
@@ -24,12 +25,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <new>
+#include <random>
 #include <shared_mutex>
 #include <sstream>
 #include <thread>
+#ifdef __linux__
+#include <sched.h>
+#include <sys/resource.h>
+#endif
+
+#if defined(__SANITIZE_ADDRESS__)
+#define HZ_BLOCKS_WITH_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HZ_BLOCKS_WITH_ASAN 1
+#endif
+#endif
+#ifdef HZ_BLOCKS_WITH_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
 
 #include <boost/concept_check.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -45,6 +64,9 @@
 #include <boost/system/system_error.hpp>
 #endif // HZ_BUILD_WITH_SSL
 
+#include "hazelcast/util/read_section.h"
+#include "hazelcast/util/thread_blocks.h"
+#include "hazelcast/util/striped_counter.h"
 #include "hazelcast/util/IOUtil.h"
 #include "hazelcast/util/AddressUtil.h"
 #include "hazelcast/util/HashUtil.h"
@@ -365,7 +387,12 @@ namespace util {
 int
 HashUtil::hash_to_index(int hash, int length)
 {
-    Preconditions::check_positive(length, "mod must be larger than 0");
+    // Not Preconditions::check_positive: its message argument would allocate a
+    // string on every call, and this runs for every keyed operation.
+    if (length <= 0) {
+        throw client::exception::illegal_argument(
+          "Preconditions::checkPositive", "mod must be larger than 0");
+    }
 
     if (hash == INT_MIN) {
         hash = 0;
@@ -395,7 +422,10 @@ namespace util {
 int64_t
 get_current_thread_id()
 {
-    return std::hash<std::thread::id>{}(std::this_thread::get_id());
+    // Asked for with every request that carries the id of its thread
+    static thread_local const int64_t id =
+      std::hash<std::thread::id>{}(std::this_thread::get_id());
+    return id;
 }
 
 void
@@ -449,12 +479,602 @@ git_date_to_hazelcast_log_date(std::string& date)
     }
 }
 
+constexpr std::size_t striped_counter::STRIPES;
+
+std::size_t
+striped_counter::stripe_of_this_thread()
+{
+    static std::atomic<std::size_t> next_stripe{ 0 };
+    thread_local const std::size_t stripe = next_stripe.fetch_add(1) % STRIPES;
+    return stripe;
+}
+
+struct read_section::reader
+{
+    /// Odd while the thread is in a section; changes with every section
+    std::atomic<std::uint64_t> state{ 0 };
+    /// The nested sections; used by the thread only
+    int depth{ 0 };
+    std::atomic<bool> has_thread{ true };
+    reader* next{ nullptr };
+    /// No cache line is shared with another reader, nor fetched together with
+    /// the one of another reader
+    char padding[128];
+};
+
+namespace {
+/// All readers. They are never freed; a new thread takes the one of a thread
+/// which has ended.
+std::atomic<read_section::reader*> first_reader{ nullptr };
+
+read_section::reader*
+take_reader()
+{
+    for (auto* each = first_reader.load(std::memory_order_acquire); each;
+         each = each->next) {
+        bool taken = false;
+        if (!each->has_thread.load(std::memory_order_relaxed) &&
+            each->has_thread.compare_exchange_strong(
+              taken, true, std::memory_order_acquire)) {
+            return each;
+        }
+    }
+    auto* added = new read_section::reader;
+    added->next = first_reader.load(std::memory_order_relaxed);
+    // seq_cst: a thread which does not see this reader removed its object
+    // before the first section of the reader begins
+    while (!first_reader.compare_exchange_weak(
+      added->next, added, std::memory_order_seq_cst)) {
+    }
+    return added;
+}
+
+thread_local read_section::reader* reader_of_this_thread = nullptr;
+/// The thread is ending: another object of it may still read
+thread_local bool reader_returned = false;
+
+void
+return_reader()
+{
+    if (auto* reader = reader_of_this_thread) {
+        reader_of_this_thread = nullptr;
+        reader->has_thread.store(false, std::memory_order_release);
+    }
+}
+
+struct reader_return
+{
+    ~reader_return()
+    {
+        reader_returned = true;
+        return_reader();
+    }
+};
+
+BOOST_NOINLINE read_section::reader&
+new_reader_of_this_thread()
+{
+    if (!reader_returned) {
+        static thread_local reader_return at_thread_exit;
+        (void)at_thread_exit;
+    }
+    reader_of_this_thread = take_reader();
+    return *reader_of_this_thread;
+}
+} // namespace
+
+read_section::read_section()
+  : reader_(reader_of_this_thread ? *reader_of_this_thread
+                                  : new_reader_of_this_thread())
+{
+    if (reader_.depth++ == 0) {
+        // seq_cst, like the loads of the pointers that follow
+        reader_.state.exchange(reader_.state.load(std::memory_order_relaxed) +
+                                 1,
+                               std::memory_order_seq_cst);
+    }
+}
+
+read_section::~read_section()
+{
+    if (--reader_.depth == 0) {
+        reader_.state.store(reader_.state.load(std::memory_order_relaxed) + 1,
+                            std::memory_order_release);
+        if (reader_returned) {
+            // Another object of the ending thread reads: nothing returns the
+            // reader after this section
+            return_reader();
+        }
+    }
+}
+
+removed_objects::~removed_objects()
+{
+    free_all(handed_over_.load(std::memory_order_relaxed));
+    free_all(added_);
+    free_all(waiting_);
+    free_all(unused_);
+}
+
+void
+removed_objects::add(std::unique_ptr<object> removed, bool has_many_objects)
+{
+    // Handed over without the mutex. Threads that remove at the same time
+    // would sleep for it and be woken up, which takes far longer than what is
+    // done with it.
+    auto* handed_over = removed.release();
+    handed_over->next_removed_ = handed_over_.load(std::memory_order_relaxed);
+    while (!handed_over_.compare_exchange_weak(
+      handed_over->next_removed_, handed_over, std::memory_order_seq_cst)) {
+    }
+
+    object* freed = nullptr;
+    {
+        std::unique_lock<std::mutex> guard(mutex_, std::defer_lock);
+        if (has_many_objects) {
+            guard.lock();
+        } else if (!guard.try_lock()) {
+            // The thread which has the mutex has taken the object, or the next
+            // call takes it
+            return;
+        }
+        // All of them were removed before this point, which is what the
+        // search for open sections needs
+        std::size_t handed_over_count = 0;
+        for (auto* each =
+               handed_over_.exchange(nullptr, std::memory_order_seq_cst);
+             each;) {
+            auto* next = each->next_removed_;
+            each->next_removed_ = added_;
+            added_ = each;
+            each = next;
+            ++handed_over_count;
+        }
+        unchecked_ += handed_over_count;
+
+        if (has_many_objects) {
+            find_unused();
+            std::swap(freed, unused_);
+        } else {
+            if (!unused_ && unchecked_ * READERS_PER_REMOVAL >= readers_) {
+                find_unused();
+            }
+            // Also for the calls which left their object to this one. It may
+            // have none: the call before took it.
+            std::size_t most =
+              FREED_PER_REMOVAL * (std::max<std::size_t>)(handed_over_count, 1);
+            for (std::size_t i = 0; i < most && unused_; ++i) {
+                auto* taken = unused_;
+                unused_ = taken->next_removed_;
+                taken->next_removed_ = freed;
+                freed = taken;
+            }
+        }
+    }
+    // Without the mutex: a destructor may take long
+    free_all(freed);
+}
+
+void
+removed_objects::find_unused()
+{
+    unchecked_ = 0;
+    sections_.erase(
+      std::remove_if(sections_.begin(),
+                     sections_.end(),
+                     [](const std::pair<const read_section::reader*,
+                                        std::uint64_t>& section) {
+                         return section.first->state.load(
+                                  std::memory_order_seq_cst) != section.second;
+                     }),
+      sections_.end());
+    if (!sections_.empty()) {
+        return;
+    }
+    move_all(waiting_, unused_);
+    if (find_open_sections()) {
+        std::swap(added_, waiting_);
+        if (sections_.empty()) {
+            move_all(waiting_, unused_);
+        }
+    }
+}
+
+void
+removed_objects::move_all(object*& from, object*& to)
+{
+    if (!to) {
+        std::swap(from, to);
+        return;
+    }
+    if (!from) {
+        return;
+    }
+    auto* last = from;
+    while (last->next_removed_) {
+        last = last->next_removed_;
+    }
+    last->next_removed_ = to;
+    to = from;
+    from = nullptr;
+}
+
+bool
+removed_objects::find_open_sections()
+{
+    readers_ = 0;
+    try {
+        for (auto* each = first_reader.load(std::memory_order_seq_cst); each;
+             each = each->next) {
+            ++readers_;
+            auto state = each->state.load(std::memory_order_seq_cst);
+            if (state % 2) {
+                sections_.emplace_back(each, state);
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        sections_.clear();
+        return false;
+    }
+}
+
+void
+removed_objects::free_all(object* first)
+{
+    while (first) {
+        std::unique_ptr<object> each(first);
+        first = each->next_removed_;
+    }
+}
+
+namespace {
+/// With the address sanitizer, a read or a write of these bytes is reported
+inline void
+forbid_use(void* memory, std::size_t size)
+{
+#ifdef HZ_BLOCKS_WITH_ASAN
+    ASAN_POISON_MEMORY_REGION(memory, size);
+#else
+    (void)memory;
+    (void)size;
+#endif
+}
+
+inline void
+allow_use(void* memory, std::size_t size)
+{
+#ifdef HZ_BLOCKS_WITH_ASAN
+    ASAN_UNPOISON_MEMORY_REGION(memory, size);
+#else
+    (void)memory;
+    (void)size;
+#endif
+}
+
+/// What a thread has of the blocks of thread_blocks
+struct block_home
+{
+    struct free_block
+    {
+        free_block* next;
+    };
+
+    /// Before each block
+    struct alignas(std::max_align_t) header
+    {
+        /// Null for a block which no thread keeps
+        block_home* home;
+        /// The size with the header, in units of GRAIN
+        std::size_t size_class;
+    };
+
+    static constexpr std::size_t GRAIN = 64;
+    static constexpr std::size_t CLASSES =
+      (thread_blocks::MAX_SIZE + sizeof(header) + GRAIN - 1) / GRAIN;
+
+    /// In `returned` of a home without a thread: no block is handed back
+    static free_block* closed()
+    {
+        static free_block mark{ nullptr };
+        return &mark;
+    }
+
+    static header* header_of(free_block* block)
+    {
+        return reinterpret_cast<header*>(block) - 1;
+    }
+
+    /// The bytes of a block behind its header
+    static std::size_t room_of(const header* start)
+    {
+        return start->size_class * GRAIN - sizeof(header);
+    }
+
+    /// A free block: all but its pointer must not be used
+    static free_block* as_free(void* memory)
+    {
+        // The block may have been shorter than the pointer
+        allow_use(memory, sizeof(free_block));
+        auto* block = new (memory) free_block;
+        forbid_use(block + 1, room_of(header_of(block)) - sizeof(free_block));
+        return block;
+    }
+
+    static void free_to_allocator(free_block* block)
+    {
+        auto* start = header_of(block);
+        allow_use(block, room_of(start));
+        ::operator delete(start);
+    }
+
+    /// Only for the thread of the home. At the limit, the size of which it
+    /// has most gives a block away, so that blocks of a size which the thread
+    /// no longer uses do not keep the others out.
+    void keep_or_free(free_block* block)
+    {
+        const auto index = header_of(block)->size_class - 1;
+        if (kept_count >= thread_blocks::MAX_KEPT) {
+            const auto most = static_cast<std::size_t>(
+              std::max_element(kept_of_size.begin(), kept_of_size.end()) -
+              kept_of_size.begin());
+            if (kept_of_size[most] <= kept_of_size[index] + 1U) {
+                free_to_allocator(block);
+                return;
+            }
+            free_to_allocator(take_kept(most));
+        }
+        block->next = kept[index];
+        kept[index] = block;
+        ++kept_of_size[index];
+        ++kept_count;
+    }
+
+    /// Only for the thread of the home
+    free_block* take_kept(std::size_t index)
+    {
+        auto* block = kept[index];
+        kept[index] = block->next;
+        --kept_of_size[index];
+        --kept_count;
+        return block;
+    }
+
+    /// Only for the thread of the home
+    void take_returned()
+    {
+        std::int64_t taken = 0;
+        auto* block = returned.exchange(nullptr, std::memory_order_acquire);
+        while (block) {
+            auto* next = block->next;
+            keep_or_free(block);
+            ++taken;
+            block = next;
+        }
+        returned_count.fetch_sub(taken, std::memory_order_relaxed);
+    }
+
+    /// By the thread of the home, when it ends
+    void close()
+    {
+        std::int64_t freed = 0;
+        auto* block = returned.exchange(closed(), std::memory_order_acquire);
+        while (block) {
+            auto* next = block->next;
+            free_to_allocator(block);
+            ++freed;
+            block = next;
+        }
+        returned_count.fetch_sub(freed, std::memory_order_relaxed);
+        for (std::size_t index = 0; index < CLASSES; ++index) {
+            while (kept[index]) {
+                free_to_allocator(take_kept(index));
+            }
+        }
+        has_thread.store(false, std::memory_order_release);
+    }
+
+    /// The blocks which other threads handed back, the last one first
+    std::atomic<free_block*> returned{ nullptr };
+    /// The length of `returned`, but a thread counts a block after it handed
+    /// it back
+    std::atomic<std::int64_t> returned_count{ 0 };
+    std::atomic<bool> has_thread{ true };
+    block_home* next{ nullptr };
+    /// What the thread of the home writes is on no cache line which those
+    /// write that hand blocks back to this home, or to one beside it
+    char padding[64];
+    /// Free blocks by size class
+    std::array<free_block*, CLASSES> kept{};
+    std::array<std::uint16_t, CLASSES> kept_of_size{};
+    std::size_t kept_count{ 0 };
+    char end_padding[64];
+};
+
+constexpr std::size_t block_home::GRAIN;
+constexpr std::size_t block_home::CLASSES;
+
+/// All homes. They are never freed, since a block may be freed after every
+/// other object of the library; a new thread takes the one of a thread which
+/// has ended.
+std::atomic<block_home*> first_home{ nullptr };
+
+block_home*
+take_home()
+{
+    for (auto* each = first_home.load(std::memory_order_acquire); each;
+         each = each->next) {
+        bool taken = false;
+        if (!each->has_thread.load(std::memory_order_relaxed) &&
+            each->has_thread.compare_exchange_strong(
+              taken, true, std::memory_order_acquire)) {
+            each->returned.store(nullptr, std::memory_order_relaxed);
+            return each;
+        }
+    }
+    auto* added = new block_home;
+    added->next = first_home.load(std::memory_order_relaxed);
+    while (!first_home.compare_exchange_weak(
+      added->next, added, std::memory_order_release)) {
+    }
+    return added;
+}
+
+thread_local block_home* home_of_this_thread = nullptr;
+/// The thread is ending: another object of it may still allocate
+thread_local bool home_returned = false;
+
+struct home_return
+{
+    ~home_return()
+    {
+        home_returned = true;
+        if (auto* home = home_of_this_thread) {
+            home_of_this_thread = nullptr;
+            home->close();
+        }
+    }
+};
+
+BOOST_NOINLINE block_home*
+new_home_of_this_thread()
+{
+    if (home_returned) {
+        return nullptr;
+    }
+    static thread_local home_return at_thread_exit;
+    (void)at_thread_exit;
+    home_of_this_thread = take_home();
+    return home_of_this_thread;
+}
+} // namespace
+
+constexpr std::size_t thread_blocks::MAX_SIZE;
+constexpr std::size_t thread_blocks::MAX_KEPT;
+constexpr std::size_t thread_blocks::MAX_RETURNED;
+
+void*
+thread_blocks::allocate(std::size_t size)
+{
+    using header = block_home::header;
+    block_home* home = nullptr;
+    std::size_t size_class = 0;
+    if (size <= MAX_SIZE) {
+        size_class =
+          (size + sizeof(header) + block_home::GRAIN - 1) / block_home::GRAIN;
+        home =
+          home_of_this_thread ? home_of_this_thread : new_home_of_this_thread();
+    }
+    if (!home) {
+        if (size > (std::numeric_limits<std::size_t>::max)() - sizeof(header)) {
+            throw std::bad_alloc();
+        }
+        auto* plain =
+          static_cast<header*>(::operator new(size + sizeof(header)));
+        plain->home = nullptr;
+        return plain + 1;
+    }
+    const auto index = size_class - 1;
+    if (!home->kept[index] && home->returned.load(std::memory_order_relaxed)) {
+        home->take_returned();
+    }
+    const auto room = size_class * block_home::GRAIN - sizeof(header);
+    void* memory;
+    if (home->kept[index]) {
+        memory = home->take_kept(index);
+    } else {
+        auto* added =
+          static_cast<header*>(::operator new(size_class * block_home::GRAIN));
+        added->home = home;
+        added->size_class = size_class;
+        memory = added + 1;
+    }
+    // The bytes which a block has beyond the size are not for the caller
+    allow_use(memory, size);
+    forbid_use(static_cast<char*>(memory) + size, room - size);
+    return memory;
+}
+
+void
+thread_blocks::release(void* memory) noexcept
+{
+    auto* start = static_cast<block_home::header*>(memory) - 1;
+    auto* home = start->home;
+    if (!home) {
+        ::operator delete(start);
+        return;
+    }
+    auto* block = block_home::as_free(memory);
+    if (home == home_of_this_thread) {
+        home->keep_or_free(block);
+        return;
+    }
+    const bool has_room = home->returned_count.load(std::memory_order_relaxed) <
+                          static_cast<std::int64_t>(MAX_RETURNED);
+    block->next = home->returned.load(std::memory_order_relaxed);
+    do {
+        if (!has_room || block->next == block_home::closed()) {
+            block_home::free_to_allocator(block);
+            return;
+        }
+    } while (!home->returned.compare_exchange_weak(block->next,
+                                                   block,
+                                                   std::memory_order_release,
+                                                   std::memory_order_relaxed));
+    home->returned_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::size_t
+thread_blocks::kept_by_this_thread() noexcept
+{
+    return home_of_this_thread ? home_of_this_thread->kept_count : 0;
+}
+
+std::size_t
+thread_blocks::returned_to_this_thread() noexcept
+{
+    std::size_t count = 0;
+    if (auto* home = home_of_this_thread) {
+        // Only this thread takes blocks out
+        for (auto* block = home->returned.load(std::memory_order_acquire);
+             block;
+             block = block->next) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::size_t
+thread_blocks::most_threads() noexcept
+{
+    std::size_t count = 0;
+    for (auto* each = first_home.load(std::memory_order_acquire); each;
+         each = each->next) {
+        ++count;
+    }
+    return count;
+}
+
 int64_t
 current_time_millis()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+int64_t
+coarse_time_millis()
+{
+#ifdef CLOCK_REALTIME_COARSE
+    timespec now;
+    if (clock_gettime(CLOCK_REALTIME_COARSE, &now) == 0) {
+        return static_cast<int64_t>(now.tv_sec) * 1000 +
+               now.tv_nsec / (1000 * 1000);
+    }
+#endif
+    return current_time_millis();
 }
 
 int64_t
@@ -466,9 +1086,88 @@ current_time_nanos()
 }
 
 int32_t
+random_below(int32_t bound)
+{
+    static thread_local std::minstd_rand generator{ std::random_device{}() };
+    return std::uniform_int_distribution<int32_t>(0, bound - 1)(generator);
+}
+
+int32_t
 get_available_core_count()
 {
-    return (int32_t)std::thread::hardware_concurrency();
+    auto count = static_cast<int32_t>(std::thread::hardware_concurrency());
+#ifdef __linux__
+    // hardware_concurrency counts the cores of the host, also if the process
+    // may only run on some of them (taskset, a cpuset of a container)
+    cpu_set_t cores;
+    if (sched_getaffinity(0, sizeof(cores), &cores) == 0) {
+        count = CPU_COUNT(&cores);
+    }
+#endif
+    // Without control groups there is no quota. The count is 0 if unknown.
+    const auto quota = get_cpu_quota("/proc/self/cgroup", "/sys/fs/cgroup");
+    return quota > 0 && (count == 0 || quota < count) ? quota : count;
+}
+
+int64_t
+times_pushed_off_its_processor()
+{
+#if defined(__linux__) && defined(RUSAGE_THREAD)
+    rusage usage;
+    if (getrusage(RUSAGE_THREAD, &usage) == 0) {
+        return static_cast<int64_t>(usage.ru_nivcsw);
+    }
+#endif
+    return 0;
+}
+
+int32_t
+get_cpu_quota(const std::string& cgroups_of_process,
+              const std::string& cgroup_root)
+{
+    int64_t cores = 0;
+    std::ifstream lines(cgroups_of_process);
+    std::string line;
+    while (std::getline(lines, line)) {
+        // <id>:<controllers>:<path>, without controllers for version 2
+        const auto first = line.find(':');
+        const auto second =
+          first == std::string::npos ? first : line.find(':', first + 1);
+        if (second == std::string::npos) {
+            continue;
+        }
+        const auto controllers =
+          "," + line.substr(first + 1, second - first - 1) + ",";
+        const bool is_version_2 = controllers == ",,";
+        if (!is_version_2 && controllers.find(",cpu,") == std::string::npos) {
+            continue;
+        }
+
+        // The groups above have limits too. In a container the path may be the
+        // one of the host, and only its root can be found.
+        const auto root = cgroup_root + (is_version_2 ? "" : "/cpu");
+        auto group = line.substr(second + 1);
+        while (true) {
+            // They stay 0 for a word such as "max" and if there is no file
+            int64_t quota = 0, period = 0;
+            if (is_version_2) {
+                std::ifstream(root + group + "/cpu.max") >> quota >> period;
+            } else {
+                std::ifstream(root + group + "/cpu.cfs_quota_us") >> quota;
+                std::ifstream(root + group + "/cpu.cfs_period_us") >> period;
+            }
+            if (quota > 0 && period > 0) {
+                const auto limit = 1 + (quota - 1) / period;
+                cores = cores == 0 ? limit : std::min(cores, limit);
+            }
+            const auto parent = group.rfind('/');
+            if (parent == std::string::npos) {
+                break;
+            }
+            group.erase(parent);
+        }
+    }
+    return static_cast<int32_t>(std::min<int64_t>(cores, INT32_MAX));
 }
 
 std::string
@@ -1254,9 +1953,16 @@ hz_thread_pool::~hz_thread_pool()
     // Running work, and queued work while it is dropped, may still use the
     // members. End both before the members go away.
     closed_ = true;
+    {
+        std::lock_guard<std::mutex> lock(frequent_mutex_);
+        is_stopped_ = true;
+    }
     pool_->stop();
     pool_->join();
     pool_.reset();
+    // Work which is dropped may submit other work, which then runs right away
+    auto dropped = std::move(frequent_);
+    dropped.clear();
 }
 
 void
@@ -1291,6 +1997,107 @@ hz_thread_pool::submit(boost::executors::work&& closure)
 }
 
 void
+hz_thread_pool::submit_frequent(boost::executors::work&& closure)
+{
+    if (!try_submit_frequent(closure)) {
+        closure();
+    }
+}
+
+bool
+hz_thread_pool::try_submit_frequent(boost::executors::work& closure)
+{
+    std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+    if (closed_) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(frequent_mutex_);
+    frequent_.push_back(std::move(closure));
+    wake_one_if_needed(lock);
+    return true;
+}
+
+void
+hz_thread_pool::wake_one_if_needed(std::unique_lock<std::mutex>& lock)
+{
+    if (is_waking_ || is_stopped_ || frequent_.empty()) {
+        lock.unlock();
+        return;
+    }
+    is_waking_ = true;
+    lock.unlock();
+    try {
+        boost::asio::post(*pool_, [this]() { run_frequent(); });
+    } catch (...) {
+        // Or no thread would be woken up any more
+        lock.lock();
+        is_waking_ = false;
+        lock.unlock();
+        throw;
+    }
+}
+
+hz_thread_pool::frequent_work_state
+hz_thread_pool::get_frequent_work_state()
+{
+    std::lock_guard<std::mutex> lock(frequent_mutex_);
+    return { frequent_.size(), started_ };
+}
+
+hz_thread_pool::busy_check::busy_check(clock::duration limit,
+                                       clock::duration pause)
+  : limit_(limit)
+  , pause_(pause)
+{
+}
+
+bool
+hz_thread_pool::busy_check::is_due(const frequent_work_state& state,
+                                   clock::time_point now)
+{
+    if (state.waiting == 0) {
+        is_waiting_ = false;
+        return false;
+    }
+    if (!is_waiting_ || state.started != started_) {
+        is_waiting_ = true;
+        started_ = state.started;
+        since_ = now;
+        return false;
+    }
+    if (now - since_ < limit_ || (was_reported_ && now - reported_ < pause_)) {
+        return false;
+    }
+    was_reported_ = true;
+    reported_ = now;
+    return true;
+}
+
+void
+hz_thread_pool::run_frequent()
+{
+    // Other work of the pool, such as a timer, gets its turn after this many
+    constexpr int MAX_IN_A_ROW = 64;
+
+    std::unique_lock<std::mutex> lock(frequent_mutex_);
+    is_waking_ = false;
+    for (int i = 0; i < MAX_IN_A_ROW && !frequent_.empty() && !is_stopped_;
+         ++i) {
+        {
+            auto next = std::move(frequent_.front());
+            frequent_.pop_front();
+            ++started_;
+            // This work may block, so another thread takes what is left
+            wake_one_if_needed(lock);
+            next();
+        }
+        lock.lock();
+    }
+    // If work is left, another thread is on its way: woken above, or by the one
+    // who submitted it since
+}
+
+void
 hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
                              boost::executors::work&& closure)
 {
@@ -1322,6 +2129,12 @@ boost::asio::thread_pool::executor_type
 hz_thread_pool::get_executor() const
 {
     return pool_->get_executor();
+}
+
+bool
+hz_thread_pool::running_in_this_thread() const
+{
+    return pool_->get_executor().running_in_this_thread();
 }
 } // namespace util
 } // namespace hazelcast

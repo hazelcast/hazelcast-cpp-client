@@ -18,15 +18,21 @@
 #include <cassert>
 #include <memory>
 
+#include "hazelcast/client/internal/eviction/Expirable.h"
+
 namespace hazelcast {
 namespace client {
 namespace internal {
 namespace eviction {
 /**
  * Interface for entries, records or whatever that can be evicted.
+ *
+ * It is an Expirable and not an interface beside it: an object with two
+ * interfaces has a pointer for each of them, and a near cache has such an
+ * object for every entry.
  */
 template<typename V>
-class Evictable
+class Evictable : public Expirable
 {
 public:
     virtual ~Evictable() = default;

@@ -17,6 +17,7 @@
 #include <boost/uuid/uuid_io.hpp>
 
 #include <hazelcast/client/txn/client_transaction_util.h>
+#include "hazelcast/client/spi/impl/invocation_result.h"
 #include "hazelcast/client/txn/TransactionProxy.h"
 #include "hazelcast/client/transaction_options.h"
 #include "hazelcast/util/Util.h"
@@ -34,6 +35,7 @@
 #include "hazelcast/client/iset.h"
 #include "hazelcast/client/transaction_context.h"
 #include "hazelcast/client/spi/impl/ClientTransactionManagerServiceImpl.h"
+#include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
 #include "hazelcast/client/protocol/codec/codecs.h"
 
 namespace hazelcast {
@@ -46,8 +48,8 @@ TransactionProxy::TransactionProxy(
   : options_(txn_options)
   , client_context_(client_context)
   , connection_(connection)
+  , progress_(std::make_shared<progress>())
   , thread_id_(util::get_current_thread_id())
-  , state_(TxnState::NO_TXN)
 {
 }
 
@@ -55,24 +57,26 @@ TransactionProxy::TransactionProxy(const TransactionProxy& rhs)
   : options_(rhs.options_)
   , client_context_(rhs.client_context_)
   , connection_(rhs.connection_)
+  , progress_(std::make_shared<progress>())
   , thread_id_(rhs.thread_id_)
-  , txn_id_(rhs.txn_id_)
-  , state_(rhs.state_)
   , start_time_(rhs.start_time_)
 {
-    transaction_exists_.store(rhs.transaction_exists_.load());
+    progress_->transaction_exists.store(
+      rhs.progress_->transaction_exists.load());
+    progress_->txn_id = rhs.progress_->txn_id;
+    progress_->state = rhs.progress_->state;
 }
 
 boost::uuids::uuid
 TransactionProxy::get_txn_id() const
 {
-    return txn_id_;
+    return progress_->txn_id;
 }
 
 TxnState
 TransactionProxy::get_state() const
 {
-    return state_;
+    return progress_->state;
 }
 
 std::chrono::milliseconds
@@ -81,21 +85,46 @@ TransactionProxy::get_timeout() const
     return options_.get_timeout();
 }
 
+template<typename OnResponse, typename OnException>
+boost::future<void>
+TransactionProxy::invoke(protocol::ClientMessage& request,
+                         OnResponse on_response,
+                         OnException on_exception)
+{
+    try {
+        auto result = spi::impl::make_handled_result<void>(
+          std::move(on_response), std::move(on_exception));
+        auto future = spi::impl::future_of(result);
+        spi::impl::ClientInvocation::invoke(
+          spi::impl::ClientInvocation::create(
+            client_context_,
+            request,
+            boost::uuids::to_string(get_txn_id()),
+            connection_),
+          result);
+        return future;
+    } catch (exception::iexception&) {
+        client_transaction_util::transaction_exception_factory()->rethrow(
+          std::current_exception(), "ClientTransactionUtil::invoke failed");
+        throw;
+    }
+}
+
 boost::future<void>
 TransactionProxy::begin()
 {
     try {
-        if (state_ == TxnState::ACTIVE) {
+        if (progress_->state == TxnState::ACTIVE) {
             BOOST_THROW_EXCEPTION(exception::illegal_state(
               "TransactionProxy::begin()", "Transaction is already active"));
         }
         check_thread();
-        if (transaction_exists_) {
+        if (progress_->transaction_exists) {
             BOOST_THROW_EXCEPTION(
               exception::illegal_state("TransactionProxy::begin()",
                                        "Nested transactions are not allowed!"));
         }
-        transaction_exists_.store(true);
+        progress_->transaction_exists.store(true);
         start_time_ = std::chrono::steady_clock::now();
         auto request = protocol::codec::transaction_create_encode(
           std::chrono::duration_cast<std::chrono::milliseconds>(get_timeout())
@@ -103,21 +132,21 @@ TransactionProxy::begin()
           options_.get_durability(),
           static_cast<int32_t>(options_.get_transaction_type()),
           thread_id_);
-        return invoke(request).then(
-          boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
-              try {
-                  auto msg = f.get();
-                  // skip header
-                  msg.rd_ptr(msg.RESPONSE_HEADER_LEN);
-                  this->txn_id_ = msg.get<boost::uuids::uuid>();
-                  this->state_ = TxnState::ACTIVE;
-              } catch (exception::iexception&) {
-                  transaction_exists_.store(false);
-                  throw;
-              }
+        auto progress = progress_;
+        return invoke(
+          request,
+          [progress](protocol::ClientMessage& response) {
+              // skip header
+              response.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN);
+              progress->txn_id = response.get<boost::uuids::uuid>();
+              progress->state = TxnState::ACTIVE;
+          },
+          [progress](const boost::exception_ptr& exception) {
+              progress->transaction_exists.store(false);
+              boost::rethrow_exception(exception);
           });
     } catch (exception::iexception&) {
-        transaction_exists_.store(false);
+        progress_->transaction_exists.store(false);
         throw;
     }
 }
@@ -126,34 +155,39 @@ boost::future<void>
 TransactionProxy::commit()
 {
     try {
-        if (state_ != TxnState::ACTIVE) {
+        if (progress_->state != TxnState::ACTIVE) {
             BOOST_THROW_EXCEPTION(exception::illegal_state(
               "TransactionProxy::commit()", "Transaction is not active"));
         }
-        state_ = TxnState::COMMITTING;
+        progress_->state = TxnState::COMMITTING;
         check_thread();
         check_timeout();
 
-        auto request =
-          protocol::codec::transaction_commit_encode(txn_id_, thread_id_);
-        return invoke(request).then(
-          boost::launch::sync, [=](boost::future<protocol::ClientMessage> f) {
+        auto request = protocol::codec::transaction_commit_encode(
+          progress_->txn_id, thread_id_);
+        auto progress = progress_;
+        return invoke(
+          request,
+          [progress](protocol::ClientMessage&) {
+              progress->state = TxnState::COMMITTED;
+          },
+          [progress](const boost::exception_ptr& exception) {
               try {
-                  f.get();
-                  state_ = TxnState::COMMITTED;
+                  boost::rethrow_exception(exception);
               } catch (exception::iexception&) {
-                  transaction_exists_.store(false);
+                  progress->transaction_exists.store(false);
                   client_transaction_util::transaction_exception_factory()
                     ->rethrow(std::current_exception(),
                               "TransactionProxy::commit() failed");
               }
           });
     } catch (...) {
-        state_ = TxnState::COMMIT_FAILED;
-        transaction_exists_.store(false);
+        progress_->state = TxnState::COMMIT_FAILED;
+        progress_->transaction_exists.store(false);
         client_transaction_util::transaction_exception_factory()->rethrow(
           std::current_exception(), "TransactionProxy::commit() failed");
-        return boost::make_ready_future();
+        return spi::impl::ready_void_future(
+          client_context_.get_client_execution_service().share_user_executor());
     }
 }
 
@@ -161,25 +195,32 @@ boost::future<void>
 TransactionProxy::rollback()
 {
     try {
-        if (state_ == TxnState::NO_TXN || state_ == TxnState::ROLLED_BACK) {
+        if (progress_->state == TxnState::NO_TXN ||
+            progress_->state == TxnState::ROLLED_BACK) {
             BOOST_THROW_EXCEPTION(exception::illegal_state(
               "TransactionProxy::rollback()", "Transaction is not active"));
         }
-        state_ = TxnState::ROLLING_BACK;
+        progress_->state = TxnState::ROLLING_BACK;
         check_thread();
         try {
-            auto request =
-              protocol::codec::transaction_rollback_encode(txn_id_, thread_id_);
-            return invoke(request).then(
-              boost::launch::sync,
-              [=](boost::future<protocol::ClientMessage> f) {
+            auto request = protocol::codec::transaction_rollback_encode(
+              progress_->txn_id, thread_id_);
+            auto progress = progress_;
+            auto& lg = client_context_.get_logger();
+            return invoke(
+              request,
+              [progress](protocol::ClientMessage&) {
+                  progress->state = TxnState::ROLLED_BACK;
+                  progress->transaction_exists.store(false);
+              },
+              [progress, &lg](const boost::exception_ptr& exception) {
+                  progress->state = TxnState::ROLLED_BACK;
+                  progress->transaction_exists.store(false);
                   try {
-                      state_ = TxnState::ROLLED_BACK;
-                      transaction_exists_.store(false);
-                      f.get();
+                      boost::rethrow_exception(exception);
                   } catch (exception::iexception& e) {
                       HZ_LOG(
-                        client_context_.get_logger(),
+                        lg,
                         warning,
                         boost::str(
                           boost::format(
@@ -196,14 +237,15 @@ TransactionProxy::rollback()
                                 "Exception: %1%") %
                               exception));
         }
-        state_ = TxnState::ROLLED_BACK;
-        transaction_exists_.store(false);
+        progress_->state = TxnState::ROLLED_BACK;
+        progress_->transaction_exists.store(false);
     } catch (exception::iexception&) {
-        transaction_exists_.store(false);
+        progress_->transaction_exists.store(false);
         client_transaction_util::transaction_exception_factory()->rethrow(
           std::current_exception(), "TransactionProxy::rollback() failed");
     }
-    return boost::make_ready_future();
+    return spi::impl::ready_void_future(
+      client_context_.get_client_execution_service().share_user_executor());
 }
 
 serialization::pimpl::SerializationService&
@@ -265,16 +307,6 @@ TxnState::operator=(int i)
     value = values[i];
 }
 
-boost::future<protocol::ClientMessage>
-TransactionProxy::invoke(protocol::ClientMessage& request)
-{
-    return client_transaction_util::invoke(
-      request,
-      boost::uuids::to_string(get_txn_id()),
-      client_context_,
-      connection_);
-}
-
 spi::ClientContext&
 TransactionProxy::get_client_context() const
 {
@@ -284,25 +316,6 @@ TransactionProxy::get_client_context() const
 const std::shared_ptr<util::exception_util::runtime_exception_factory>
   client_transaction_util::exceptionFactory(
     new class transaction_exception_factory());
-
-boost::future<protocol::ClientMessage>
-client_transaction_util::invoke(
-  protocol::ClientMessage& request,
-  const std::string& object_name,
-  spi::ClientContext& client,
-  const std::shared_ptr<connection::Connection>& connection)
-{
-    try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            client, request, object_name, connection);
-        return clientInvocation->invoke();
-    } catch (exception::iexception&) {
-        transaction_exception_factory()->rethrow(
-          std::current_exception(), "ClientTransactionUtil::invoke failed");
-        return boost::make_ready_future(protocol::ClientMessage(0));
-    }
-}
 
 const std::shared_ptr<util::exception_util::runtime_exception_factory>&
 client_transaction_util::transaction_exception_factory()
@@ -342,14 +355,13 @@ TransactionalMapImpl::contains_key_data(const serialization::pimpl::data& key)
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::get_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMapImpl::get_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmap_get_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<int>
@@ -370,9 +382,9 @@ TransactionalMapImpl::is_empty()
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::put_data(const serialization::pimpl::data& key,
-                               const serialization::pimpl::data& value)
+protocol::ClientMessage
+TransactionalMapImpl::put_request(const serialization::pimpl::data& key,
+                                  const serialization::pimpl::data& value)
 {
 
     auto request = protocol::codec::transactionalmap_put_encode(
@@ -384,8 +396,7 @@ TransactionalMapImpl::put_data(const serialization::pimpl::data& key,
       std::chrono::duration_cast<std::chrono::milliseconds>(get_timeout())
         .count());
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<void>
@@ -399,11 +410,11 @@ TransactionalMapImpl::set_data(const serialization::pimpl::data& key,
       key,
       value);
 
-    return to_void_future(invoke(request));
+    return invoke_and_get_future<void>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::put_if_absent_data(
+protocol::ClientMessage
+TransactionalMapImpl::put_if_absent_request(
   const serialization::pimpl::data& key,
   const serialization::pimpl::data& value)
 {
@@ -414,13 +425,12 @@ TransactionalMapImpl::put_if_absent_data(
       key,
       value);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::replace_data(const serialization::pimpl::data& key,
-                                   const serialization::pimpl::data& value)
+protocol::ClientMessage
+TransactionalMapImpl::replace_request(const serialization::pimpl::data& key,
+                                      const serialization::pimpl::data& value)
 {
     auto request = protocol::codec::transactionalmap_replace_encode(
       get_name(),
@@ -429,8 +439,7 @@ TransactionalMapImpl::replace_data(const serialization::pimpl::data& key,
       key,
       value);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<bool>
@@ -449,14 +458,13 @@ TransactionalMapImpl::replace_data(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<boost::optional<serialization::pimpl::data>>
-TransactionalMapImpl::remove_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMapImpl::remove_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmap_remove_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<boost::optional<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<void>
@@ -465,7 +473,7 @@ TransactionalMapImpl::delete_entry_data(const serialization::pimpl::data& key)
     auto request = protocol::codec::transactionalmap_delete_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return to_void_future(invoke(request));
+    return invoke_and_get_future<void>(request);
 }
 
 boost::future<bool>
@@ -482,18 +490,18 @@ TransactionalMapImpl::remove_data(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::key_set_data()
+protocol::ClientMessage
+TransactionalMapImpl::key_set_request()
 {
     auto request = protocol::codec::transactionalmap_keyset_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id());
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::key_set_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+TransactionalMapImpl::key_set_request(
+  const serialization::pimpl::data& predicate)
 {
     auto request = protocol::codec::transactionalmap_keysetwithpredicate_encode(
       get_name(),
@@ -501,22 +509,21 @@ TransactionalMapImpl::key_set_data(const serialization::pimpl::data& predicate)
       util::get_current_thread_id(),
       predicate);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::values_data()
+protocol::ClientMessage
+TransactionalMapImpl::values_request()
 {
     auto request = protocol::codec::transactionalmap_values_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id());
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMapImpl::values_data(const serialization::pimpl::data& predicate)
+protocol::ClientMessage
+TransactionalMapImpl::values_request(
+  const serialization::pimpl::data& predicate)
 {
     auto request = protocol::codec::transactionalmap_valueswithpredicate_encode(
       get_name(),
@@ -524,8 +531,7 @@ TransactionalMapImpl::values_data(const serialization::pimpl::data& predicate)
       util::get_current_thread_id(),
       predicate);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 TransactionalMultiMapImpl::TransactionalMultiMapImpl(
@@ -549,14 +555,13 @@ TransactionalMultiMapImpl::put_data(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMultiMapImpl::get_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMultiMapImpl::get_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmultimap_get_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<bool>
@@ -573,14 +578,13 @@ TransactionalMultiMapImpl::remove(const serialization::pimpl::data& key,
     return invoke_and_get_future<bool>(request);
 }
 
-boost::future<std::vector<serialization::pimpl::data>>
-TransactionalMultiMapImpl::remove_data(const serialization::pimpl::data& key)
+protocol::ClientMessage
+TransactionalMultiMapImpl::remove_request(const serialization::pimpl::data& key)
 {
     auto request = protocol::codec::transactionalmultimap_remove_encode(
       get_name(), get_transaction_id(), util::get_current_thread_id(), key);
 
-    return invoke_and_get_future<std::vector<serialization::pimpl::data>>(
-      request);
+    return request;
 }
 
 boost::future<int>
@@ -698,8 +702,7 @@ TransactionalObject::destroy()
     on_destroy();
     auto request =
       protocol::codec::client_destroyproxy_encode(name_, service_name_);
-    return to_void_future(
-      invoke_on_connection(request, context_.get_connection()));
+    return invoke_and_get_future<void>(request);
 }
 
 void

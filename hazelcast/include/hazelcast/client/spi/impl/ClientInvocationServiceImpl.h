@@ -20,8 +20,9 @@
 #include <chrono>
 #include <memory>
 
-#include <boost/unordered/concurrent_flat_map.hpp>
+#include "hazelcast/client/spi/impl/invocation_registry.h"
 
+#include "hazelcast/util/concurrency_detection.h"
 #include "hazelcast/util/export.h"
 
 namespace hazelcast {
@@ -86,11 +87,15 @@ public:
 
     ClientResponseHandler& get_response_handler();
 
+    util::concurrency_detection& get_concurrency_detection();
+
     void notify_connection_closed(
       const std::shared_ptr<connection::Connection>& connection,
       const std::string& reason);
 
     void check_backup_timeouts(std::chrono::milliseconds backup_timeout);
+
+    bool running_in_this_thread() const;
 
 private:
     static constexpr const char* CLEAN_RESOURCES_MILLIS =
@@ -119,19 +124,25 @@ private:
     ClientContext& client_;
     logger& logger_;
     std::atomic<bool> is_shutdown_{ false };
+    /// Of the check for a user executor whose threads are all busy
+    std::shared_ptr<boost::asio::steady_timer> busy_check_timer_;
     std::chrono::milliseconds invocation_timeout_;
     std::chrono::milliseconds invocation_retry_pause_;
     bool smart_routing_;
     bool backup_acks_enabled_;
     bool fail_on_indeterminate_operation_state_;
     std::chrono::milliseconds backup_timeout_;
-    boost::concurrent_flat_map<int64_t, std::shared_ptr<ClientInvocation>>
-      invocations_;
+    invocation_registry<ClientInvocation> invocations_;
+    // The window of the Java client's hazelcast.client.concurrent.window.ms
+    util::concurrency_detection concurrency_detection_{
+        std::chrono::milliseconds(100)
+    };
     std::unique_ptr<ClientResponseHandler> response_handler_;
 
     static void write_to_connection(
-      connection::Connection& connection,
-      const std::shared_ptr<ClientInvocation>& client_invocation);
+      const std::shared_ptr<connection::Connection>& connection,
+      const std::shared_ptr<ClientInvocation>& client_invocation,
+      std::shared_ptr<protocol::ClientMessage> message);
 
     bool send(const std::shared_ptr<impl::ClientInvocation>& invocation,
               const std::shared_ptr<connection::Connection>& connection);

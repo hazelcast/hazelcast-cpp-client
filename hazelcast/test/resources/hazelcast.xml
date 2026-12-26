@@ -229,4 +229,10 @@
     <ringbuffer name="RingbufferTest*">
         <capacity>10</capacity>
     </ringbuffer>
+
+    <!-- Only a ringbuffer whose items expire can be full -->
+    <ringbuffer name="RingbufferTestFull*">
+        <capacity>10</capacity>
+        <time-to-live-seconds>600</time-to-live-seconds>
+    </ringbuffer>
 </hazelcast>

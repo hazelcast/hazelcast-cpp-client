@@ -20,6 +20,7 @@
 #include <atomic>
 
 #include "hazelcast/client/monitor/near_cache_stats.h"
+#include "hazelcast/util/striped_counter.h"
 #include "hazelcast/util/Sync.h"
 
 #include "hazelcast/util/export.h"
@@ -106,7 +107,7 @@ private:
     std::atomic<int64_t> creation_time_;
     std::atomic<int64_t> owned_entry_count_;
     std::atomic<int64_t> owned_entry_memory_cost_;
-    std::atomic<int64_t> hits_;
+    util::striped_counter hits_;
     std::atomic<int64_t> misses_;
     std::atomic<int64_t> evictions_;
     std::atomic<int64_t> expirations_;

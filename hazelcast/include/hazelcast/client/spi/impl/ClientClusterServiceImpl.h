@@ -58,6 +58,23 @@ public:
 
     std::vector<member> get_member_list() const;
 
+    /**
+     * Calls f with the members, a const std::vector<const member*>&, and copies
+     * none of them: a copy of a member takes a dozen allocations. The pointers
+     * are valid until f returns.
+     */
+    template<typename F>
+    auto visit_members(F f) const -> decltype(f(std::vector<const member*>()))
+    {
+        auto snapshot = member_list_snapshot_.load();
+        std::vector<const member*> members;
+        members.reserve(snapshot->members.size());
+        for (const auto& e : snapshot->members) {
+            members.push_back(&e.second);
+        }
+        return f(members);
+    }
+
     std::vector<member> get_members(
       const client::member_selector& selector) const;
 

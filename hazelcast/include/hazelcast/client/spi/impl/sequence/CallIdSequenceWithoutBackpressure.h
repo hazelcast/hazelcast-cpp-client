@@ -21,6 +21,7 @@
 #include <atomic>
 
 #include "hazelcast/client/spi/impl/sequence/CallIdSequence.h"
+#include "hazelcast/util/Bits.h"
 
 namespace hazelcast {
 namespace client {
@@ -45,7 +46,18 @@ public:
     int64_t get_last_call_id() override;
 
 private:
-    std::atomic<int64_t> head_;
+    // Every calling thread writes the counter. It has a cache line of its own,
+    // so that the threads which only call this object do not wait for that
+    // line.
+    struct padded_counter
+    {
+        char padding_before[util::Bits::CACHE_LINE_LENGTH];
+        std::atomic<int64_t> value{ 0 };
+        char padding_after[util::Bits::CACHE_LINE_LENGTH -
+                           sizeof(std::atomic<int64_t>)];
+    };
+
+    padded_counter head_;
 };
 } // namespace sequence
 } // namespace impl

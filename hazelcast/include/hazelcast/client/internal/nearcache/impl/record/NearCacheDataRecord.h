@@ -32,7 +32,7 @@ namespace record {
  * Implementation of {@link NearCacheRecord} to store
  * {@link Data} type objects.
  */
-class HAZELCAST_API NearCacheDataRecord
+class HAZELCAST_API NearCacheDataRecord final
   : public AbstractNearCacheRecord<serialization::pimpl::data>
 {
 public:

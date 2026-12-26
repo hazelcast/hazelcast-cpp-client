@@ -80,20 +80,10 @@ protected:
                                 }
     */
 
-    std::unique_ptr<record::NearCacheObjectRecord<V>> value_to_record(
+    std::shared_ptr<record::NearCacheObjectRecord<V>> value_to_record(
       const std::shared_ptr<V>& value) override
     {
         return value_to_record_internal(value);
-    }
-
-    std::shared_ptr<V> record_to_value(
-      const record::NearCacheObjectRecord<V>* record) override
-    {
-        const std::shared_ptr<V> value = record->get_value();
-        if (value.get() == NULL) {
-            return std::static_pointer_cast<V>(NearCache<K, V>::NULL_OBJECT);
-        }
-        return value;
     }
 
     void put_to_record(
@@ -104,21 +94,17 @@ protected:
     }
 
 private:
-    std::unique_ptr<record::NearCacheObjectRecord<V>> value_to_record_internal(
+    /// The record and its reference count in one block
+    std::shared_ptr<record::NearCacheObjectRecord<V>> value_to_record_internal(
       const std::shared_ptr<V>& value)
     {
         int64_t creationTime = util::current_time_millis();
-        if (ANCRS::time_to_live_millis_ > 0) {
-            return std::unique_ptr<record::NearCacheObjectRecord<V>>(
-              new record::NearCacheObjectRecord<V>(
-                value,
-                creationTime,
-                creationTime + ANCRS::time_to_live_millis_));
-        } else {
-            return std::unique_ptr<record::NearCacheObjectRecord<V>>(
-              new record::NearCacheObjectRecord<V>(
-                value, creationTime, NearCacheRecord<V>::TIME_NOT_SET));
-        }
+        return std::make_shared<record::NearCacheObjectRecord<V>>(
+          value,
+          creationTime,
+          ANCRS::time_to_live_millis_ > 0
+            ? creationTime + ANCRS::time_to_live_millis_
+            : static_cast<int64_t>(NearCacheRecord<V>::TIME_NOT_SET));
     }
 };
 } // namespace store

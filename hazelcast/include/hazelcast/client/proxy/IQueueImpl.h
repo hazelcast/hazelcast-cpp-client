@@ -83,23 +83,21 @@ protected:
 
     boost::future<void> put(const serialization::pimpl::data& element);
 
-    boost::future<boost::optional<serialization::pimpl::data>> poll_data(
-      std::chrono::milliseconds timeout);
+    protocol::ClientMessage poll_request(std::chrono::milliseconds timeout);
 
     boost::future<bool> remove(const serialization::pimpl::data& element);
 
     boost::future<bool> contains(const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> drain_to_data(
-      size_t max_elements);
+    protocol::ClientMessage drain_to_request(size_t max_elements);
 
-    boost::future<std::vector<serialization::pimpl::data>> drain_to_data();
+    protocol::ClientMessage drain_to_request();
 
-    boost::future<boost::optional<serialization::pimpl::data>> take_data();
+    protocol::ClientMessage take_request();
 
-    boost::future<boost::optional<serialization::pimpl::data>> peek_data();
+    protocol::ClientMessage peek_request();
 
-    boost::future<std::vector<serialization::pimpl::data>> to_array_data();
+    protocol::ClientMessage to_array_request();
 
     boost::future<bool> contains_all_data(
       const std::vector<serialization::pimpl::data>& elements);
@@ -112,6 +110,8 @@ protected:
 
     boost::future<bool> retain_all_data(
       const std::vector<serialization::pimpl::data>& elements);
+
+    int partition_id_;
 
 private:
     class QueueListenerMessageCodec : public spi::impl::ListenerMessageCodec
@@ -129,8 +129,6 @@ private:
         std::string name_;
         bool include_value_;
     };
-
-    int partition_id_;
 
     std::shared_ptr<spi::impl::ListenerMessageCodec> create_item_listener_codec(
       bool include_value);

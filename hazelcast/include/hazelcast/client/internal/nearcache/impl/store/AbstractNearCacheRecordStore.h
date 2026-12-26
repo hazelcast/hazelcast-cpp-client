@@ -28,6 +28,7 @@
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/internal/eviction/EvictionPolicyEvaluatorProvider.h"
 #include "hazelcast/client/internal/eviction/EvictionStrategyProvider.h"
+#include "hazelcast/client/internal/nearcache/NearCache.h"
 #include "hazelcast/client/internal/nearcache/impl/NearCacheRecordStore.h"
 #include "hazelcast/client/internal/eviction/EvictionListener.h"
 #include "hazelcast/client/internal/nearcache/impl/store/BaseHeapNearCacheRecordStore.h"
@@ -109,31 +110,32 @@ public:
 
     std::shared_ptr<V> get(const std::shared_ptr<KS>& key) override
     {
+        util::read_section section;
+        auto* value = find(serialization::pimpl::lookup_key(*key));
+        return value ? *value : nullptr;
+    }
+
+    const std::shared_ptr<V>* find(
+      const serialization::pimpl::lookup_key& key) override
+    {
         check_available();
 
-        std::shared_ptr<R> record;
-        std::shared_ptr<V> value;
-        try {
-            record = get_record(key);
-            if (record.get() != NULL) {
-                if (is_record_expired(record)) {
-                    invalidate(key);
-                    on_expire(key, record);
-                    return std::shared_ptr<V>();
-                }
-                on_record_access(record);
-                near_cache_stats_->increment_hits();
-                value = record_to_value(record.get());
-                on_get(key, value, record);
-                return value;
-            } else {
-                near_cache_stats_->increment_misses();
-                return std::shared_ptr<V>();
-            }
-        } catch (exception::iexception& error) {
-            on_get_error(key, value, record, error);
-            throw;
+        auto* found = records_->find(key.bytes(), key.hash());
+        if (!found) {
+            near_cache_stats_->increment_misses();
+            return nullptr;
         }
+        // The limits are in seconds
+        auto now = util::coarse_time_millis();
+        if (is_record_expired(*found, now)) {
+            auto shared_key = key.to_data();
+            invalidate(shared_key);
+            on_expire(shared_key, *found);
+            return nullptr;
+        }
+        on_record_access(*found, now);
+        near_cache_stats_->increment_hits();
+        return &(*found)->value();
     }
 
     void put(const std::shared_ptr<KS>& key,
@@ -254,11 +256,11 @@ protected:
                get_record_storage_memory_cost(record);
     }
 
-    virtual std::unique_ptr<R> value_to_record(
+    virtual std::shared_ptr<R> value_to_record(
       const std::shared_ptr<V>& /* value */)
     {
         assert(0);
-        return std::unique_ptr<R>();
+        return std::shared_ptr<R>();
     }
 
     /*
@@ -268,12 +270,6 @@ protected:
        std::unique_ptr<R>();
                                 }
     */
-
-    virtual std::shared_ptr<V> record_to_value(const R* /*record */)
-    {
-        assert(0);
-        return std::shared_ptr<V>();
-    }
 
     virtual std::shared_ptr<R> put_record(
       const std::shared_ptr<KS>& /* key */,
@@ -304,11 +300,17 @@ protected:
 
     void check_available() const
     {
-        if (!is_available()) {
-            BOOST_THROW_EXCEPTION(exception::illegal_state(
-              near_cache_config_.get_name() +
-              " named Near Cache record store is not available"));
+        if (BOOST_UNLIKELY(!is_available())) {
+            throw_not_available();
         }
+    }
+
+    // Not inline: with the throw in it, check_available is not inlined
+    [[noreturn]] BOOST_NOINLINE void throw_not_available() const
+    {
+        BOOST_THROW_EXCEPTION(exception::illegal_state(
+          near_cache_config_.get_name() +
+          " named Near Cache record store is not available"));
     }
 
     std::unique_ptr<eviction::EvictionPolicyEvaluator<K, V, KS, R>>
@@ -355,29 +357,6 @@ protected:
                                 }
     */
 
-    std::shared_ptr<V> data_to_value(
-      const std::shared_ptr<serialization::pimpl::data>& data,
-      const typed_data* dummy)
-    {
-        return std::shared_ptr<V>(
-          new typed_data(*data, serialization_service_));
-    }
-
-    std::shared_ptr<V> data_to_value(
-      const std::shared_ptr<serialization::pimpl::data>& data,
-      void* /* dummy */)
-    {
-        return data;
-        /*
-                                        if (data.get() != NULL) {
-                                            auto value =
-           serializationService.to_object<V>(data.get()); return
-           std::shared_ptr<V>(new V(std::move(value).value())); } else { return
-           std::shared_ptr<V>();
-                                        }
-        */
-    }
-
     /*
                                 const
        std::shared_ptr<serialization::pimpl::data> to_data( const
@@ -415,7 +394,11 @@ protected:
 
     bool is_record_expired(const std::shared_ptr<R>& record) const
     {
-        int64_t now = util::current_time_millis();
+        return is_record_expired(record, util::current_time_millis());
+    }
+
+    bool is_record_expired(const std::shared_ptr<R>& record, int64_t now) const
+    {
         if (record->is_expired_at(now)) {
             return true;
         } else {
@@ -429,23 +412,14 @@ protected:
         record->set_creation_time(util::current_time_millis());
     }
 
-    void on_record_access(const std::shared_ptr<R>& record)
+    void on_record_access(const std::shared_ptr<R>& record, int64_t now)
     {
-        record->set_access_time(util::current_time_millis());
-        record->increment_access_hit();
-    }
-
-    void on_get(const std::shared_ptr<KS>& /* key */,
-                const std::shared_ptr<V>& /* value */,
-                const std::shared_ptr<R>& /* record */)
-    {
-    }
-
-    void on_get_error(const std::shared_ptr<KS>& /* key */,
-                      const std::shared_ptr<V>& /* value */,
-                      const std::shared_ptr<R>& /* record */,
-                      const exception::iexception& /* error */)
-    {
+        record->set_access_time(now);
+        // Only this policy reads the count. All threads that read a popular
+        // key would write to its record.
+        if (eviction_policy_ == client::config::LFU) {
+            record->increment_access_hit();
+        }
     }
 
     void on_put(const std::shared_ptr<KS>& /* key */,

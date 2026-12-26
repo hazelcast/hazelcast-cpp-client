@@ -122,28 +122,60 @@ KeyStateMarkerImpl::try_mark(const serialization::pimpl::data& key)
 bool
 KeyStateMarkerImpl::try_unmark(const serialization::pimpl::data& key)
 {
-    return cas_state(key, MARKED, UNMARKED);
+    return cas_state(key, FILLING, UNMARKED) ||
+           cas_state(key, MARKED, UNMARKED);
 }
 
 bool
 KeyStateMarkerImpl::try_remove(const serialization::pimpl::data& key)
 {
-    return cas_state(key, MARKED, REMOVED);
+    // All is well if the mark changes between the two attempts. The caller
+    // removes the entry after this, and with it a value that was put by then.
+    // And a read that takes the mark in between is sent after the entry has
+    // changed on the member, so it brings the new value. (A write that is only
+    // on its way has not changed it yet, but invalidates again when it
+    // completes.)
+    return cas_state(key, MARKED, REMOVED) ||
+           cas_state(key, FILLING, REMOVED_WHILE_FILLING);
 }
 
 void
 KeyStateMarkerImpl::force_unmark(const serialization::pimpl::data& key)
 {
-    int slot = get_slot(key);
+    int slot = slot_of(key);
     marks_[slot] = UNMARKED;
 }
 
 void
 KeyStateMarkerImpl::init()
 {
+    // A read that is under way keeps its mark until it completes. With the mark
+    // free another read could take it, and hide from the first one that its
+    // value is old.
     for (int i = 0; i < mark_count_; ++i) {
-        marks_[i] = UNMARKED;
+        // Nearly all are, and to read one costs far less than to change it
+        if (marks_[i] == UNMARKED) {
+            continue;
+        }
+        int expected = MARKED;
+        if (!marks_[i].compare_exchange_strong(expected, REMOVED)) {
+            expected = FILLING;
+            marks_[i].compare_exchange_strong(expected, REMOVED_WHILE_FILLING);
+        }
     }
+}
+
+bool
+KeyStateMarkerImpl::try_fill(const serialization::pimpl::data& key)
+{
+    return cas_state(key, MARKED, FILLING);
+}
+
+bool
+KeyStateMarkerImpl::is_removed(int hash) const
+{
+    return marks_[util::HashUtil::hash_to_index(hash, mark_count_)] ==
+           REMOVED_WHILE_FILLING;
 }
 
 bool
@@ -151,15 +183,15 @@ KeyStateMarkerImpl::cas_state(const serialization::pimpl::data& key,
                               state expect,
                               state update)
 {
-    int slot = get_slot(key);
+    int slot = slot_of(key);
     int expected = expect;
     return marks_[slot].compare_exchange_strong(expected, update);
 }
 
 int
-KeyStateMarkerImpl::get_slot(const serialization::pimpl::data& key)
+KeyStateMarkerImpl::slot_of(const serialization::pimpl::data& key) const
 {
-    return util::HashUtil::hash_to_index(key.get_partition_hash(), mark_count_);
+    return util::HashUtil::hash_to_index(key.hash(), mark_count_);
 }
 
 } // namespace impl
@@ -207,6 +239,24 @@ TrueMarkerImpl::force_unmark(const serialization::pimpl::data& /* key */)
 void
 TrueMarkerImpl::init()
 {
+}
+
+bool
+TrueMarkerImpl::try_fill(const serialization::pimpl::data& /* key */)
+{
+    return true;
+}
+
+bool
+TrueMarkerImpl::is_removed(int /* hash */) const
+{
+    return false;
+}
+
+int
+TrueMarkerImpl::slot_of(const serialization::pimpl::data& /* key */) const
+{
+    return 0;
 }
 
 const std::unique_ptr<KeyStateMarker> KeyStateMarker::TRUE_MARKER =

@@ -20,6 +20,7 @@
 #include <memory>
 
 #include "hazelcast/util/export.h"
+#include "hazelcast/client/serialization/pimpl/data.h"
 #include "hazelcast/client/spi/EventHandler.h"
 #include "hazelcast/logger.h"
 
@@ -59,6 +60,16 @@ public:
     logger& get_logger() const;
 
 protected:
+    /**
+     * Takes the data that a codec made of an event. It is made for the call of
+     * the handler alone, so it is moved although the handler gets it as const.
+     */
+    static serialization::pimpl::data take(
+      const serialization::pimpl::data& of_event)
+    {
+        return std::move(const_cast<serialization::pimpl::data&>(of_event));
+    }
+
     logger& logger_;
 };
 } // namespace impl

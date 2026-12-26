@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 #include <functional>
+#include <thread>
 
 #include <boost/format.hpp>
 
@@ -60,16 +61,53 @@
 
 namespace hazelcast {
 namespace client {
-hazelcast_client::hazelcast_client()
-  : client_impl_(
-      new impl::hazelcast_client_instance_impl(*this, client_config()))
+namespace {
+using client_ptr = std::shared_ptr<impl::hazelcast_client_instance_impl>;
+
+/**
+ * Shared by the copies of a hazelcast_client. The last one shuts the client
+ * down here, not in the destructor of the client: until the shutdown has ended,
+ * the threads of the client may ask for a shared pointer to it.
+ */
+struct client_handle
 {
-    client_impl_->start();
+    explicit client_handle(client_ptr c)
+      : client(std::move(c))
+    {
+    }
+
+    ~client_handle()
+    {
+        if (!client->get_lifecycle_service().running_in_this_thread()) {
+            client->shutdown();
+            return;
+        }
+
+        // The shutdown waits for this thread, so another one has to do it
+        std::thread([](client_ptr c) { c->shutdown(); }, std::move(client))
+          .detach();
+    }
+
+    client_ptr client;
+};
+
+client_ptr
+make_client(hazelcast_client& owner, client_config config)
+{
+    client_ptr client(
+      new impl::hazelcast_client_instance_impl(owner, std::move(config)));
+    auto handle = std::make_shared<client_handle>(client);
+    return client_ptr(handle, client.get());
+}
+} // namespace
+
+hazelcast_client::hazelcast_client()
+  : hazelcast_client(client_config())
+{
 }
 
 hazelcast_client::hazelcast_client(client_config config)
-  : client_impl_(
-      new impl::hazelcast_client_instance_impl(*this, std::move(config)))
+  : client_impl_(make_client(*this, std::move(config)))
 {
     client_impl_->start();
 }
@@ -146,6 +184,21 @@ hazelcast_client::get_local_endpoint() const
 
 hazelcast_client::~hazelcast_client() = default;
 
+hazelcast_client::hazelcast_client(const hazelcast_client& other) = default;
+
+hazelcast_client&
+hazelcast_client::operator=(const hazelcast_client& other) = default;
+
+// Without these a future of new_client() kept a copy of the client after
+// get(), for as long as its shared state lived. The thread that Boost started
+// for new_client() holds that state until it ends. An application that
+// destroyed its client before then did not shut it down: that thread did,
+// later.
+hazelcast_client::hazelcast_client(hazelcast_client&& other) noexcept = default;
+
+hazelcast_client&
+hazelcast_client::operator=(hazelcast_client&& other) noexcept = default;
+
 cp::cp_subsystem&
 hazelcast_client::get_cp_subsystem()
 {
@@ -218,6 +271,8 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
         isBackPressureEnabled,
         maxAllowedConcurrentInvocations,
         backofftimeoutMs);
+    invocation_anchors_ = std::make_shared<spi::impl::invocation_anchors>(
+      execution_service_, call_id_sequence_);
 
     auto address_provider = create_address_provider();
 
@@ -246,7 +301,7 @@ hazelcast_client_instance_impl::hazelcast_client_instance_impl(
 
 hazelcast_client_instance_impl::~hazelcast_client_instance_impl()
 {
-    shutdown();
+    invocation_anchors_->close_guards();
 }
 
 void
@@ -443,25 +498,22 @@ template<>
 boost::shared_future<std::shared_ptr<imap>>
 hazelcast_client_instance_impl::get_distributed_object(const std::string& name)
 {
-    auto nearCacheConfig = client_config_.get_near_cache_config(name);
-    if (nearCacheConfig) {
-        return proxy_manager_
-          .get_or_create_proxy<
-            map::NearCachedClientMapProxy<serialization::pimpl::data,
-                                          serialization::pimpl::data>>(
-            imap::SERVICE_NAME, name)
-          .then(
-            boost::launch::sync,
-            [=](
-              boost::shared_future<std::shared_ptr<
-                map::NearCachedClientMapProxy<serialization::pimpl::data,
-                                              serialization::pimpl::data>>> f) {
-                return std::static_pointer_cast<imap>(f.get());
-            });
-    } else {
-        return proxy_manager_.get_or_create_proxy<imap>(imap::SERVICE_NAME,
-                                                        name);
+    // A proxy that exists was made as the configuration said, with or without
+    // a near cache: the configuration is not looked up again
+    auto ready =
+      proxy_manager_.ready_proxy_future<imap>(service_name_of<imap>(), name);
+    if (ready.valid()) {
+        return ready;
     }
+    if (client_config_.get_near_cache_config(name)) {
+        return proxy_manager_.get_or_create_proxy<
+          imap,
+          map::NearCachedClientMapProxy<serialization::pimpl::data,
+                                        serialization::pimpl::data>>(
+          service_name_of<imap>(), name);
+    }
+    return proxy_manager_.get_or_create_proxy<imap>(service_name_of<imap>(),
+                                                    name);
 }
 
 const std::shared_ptr<logger>&
@@ -545,6 +597,7 @@ constexpr int address::ID;
 
 address::address()
   : host_("localhost")
+  , port_(0)
   , type_(IPV4)
   , scope_id_(0)
 {
@@ -872,38 +925,38 @@ iexecutor_service::select_members(const member_selector& member_selector)
     return selected;
 }
 
-std::pair<boost::future<protocol::ClientMessage>,
-          std::shared_ptr<spi::impl::ClientInvocation>>
-iexecutor_service::invoke_on_target(protocol::ClientMessage&& request,
-                                    boost::uuids::uuid target)
+std::shared_ptr<spi::impl::ClientInvocation>
+iexecutor_service::invoke_on(
+  int partition_id,
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            get_context(), request, get_name(), target);
-        return std::make_pair(clientInvocation->invoke(), clientInvocation);
+        auto invocation = spi::impl::ClientInvocation::create(
+          get_context(), request, get_name(), partition_id);
+        spi::impl::ClientInvocation::invoke(invocation, result);
+        return invocation;
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
-    return std::pair<boost::future<protocol::ClientMessage>,
-                     std::shared_ptr<spi::impl::ClientInvocation>>();
+    return nullptr;
 }
 
-std::pair<boost::future<protocol::ClientMessage>,
-          std::shared_ptr<spi::impl::ClientInvocation>>
-iexecutor_service::invoke_on_partition_owner(protocol::ClientMessage&& request,
-                                             int partition_id)
+std::shared_ptr<spi::impl::ClientInvocation>
+iexecutor_service::invoke_on(
+  boost::uuids::uuid member,
+  protocol::ClientMessage& request,
+  const boost::shared_ptr<spi::impl::invocation_result>& result)
 {
     try {
-        std::shared_ptr<spi::impl::ClientInvocation> clientInvocation =
-          spi::impl::ClientInvocation::create(
-            get_context(), request, get_name(), partition_id);
-        return std::make_pair(clientInvocation->invoke(), clientInvocation);
+        auto invocation = spi::impl::ClientInvocation::create(
+          get_context(), request, get_name(), member);
+        spi::impl::ClientInvocation::invoke(invocation, result);
+        return invocation;
     } catch (exception::iexception&) {
         util::exception_util::rethrow(std::current_exception());
     }
-    return std::pair<boost::future<protocol::ClientMessage>,
-                     std::shared_ptr<spi::impl::ClientInvocation>>();
+    return nullptr;
 }
 
 bool
@@ -941,7 +994,7 @@ int
 iexecutor_service::random_partition_id()
 {
     auto& partitionService = get_context().get_partition_service();
-    return rand() % partitionService.get_partition_count();
+    return util::random_below(partitionService.get_partition_count());
 }
 
 void
@@ -1000,11 +1053,19 @@ const std::string client_properties::INTERNAL_EXECUTOR_POOL_SIZE_DEFAULT = "3";
 
 const std::string client_properties::IO_THREAD_COUNT =
   "hazelcast.client.io.thread.count";
-const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "3";
+const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "-1";
 
 const std::string client_properties::RESPONSE_THREAD_COUNT =
   "hazelcast.client.response.thread.count";
-const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "2";
+const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "4";
+
+const std::string client_properties::RESPONSE_THREAD_DYNAMIC =
+  "hazelcast.client.response.thread.dynamic";
+const std::string client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT = "true";
+
+const std::string client_properties::RESPONSE_THREAD_SPIN_MICROS =
+  "hazelcast.client.response.thread.spin.micros";
+const std::string client_properties::RESPONSE_THREAD_SPIN_MICROS_DEFAULT = "-1";
 
 const std::string client_properties::SCHEMA_REPLICATION_POOL_SIZE =
   "hazelcast.client.schema.replication.pool.size";

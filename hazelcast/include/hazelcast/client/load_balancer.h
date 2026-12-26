@@ -26,6 +26,7 @@ class cluster;
 namespace connection {
 class ClientConnectionManagerImpl;
 }
+class client_config;
 
 /**
  *
@@ -73,6 +74,7 @@ public:
     load_balancer& next(Handler&& h) &
     {
         next_ = std::forward<Handler>(h);
+        round_robin_ = false;
         return *this;
     }
 
@@ -81,6 +83,7 @@ public:
     load_balancer&& next(Handler&& h) &&
     {
         next_ = std::forward<Handler>(h);
+        round_robin_ = false;
         return std::move(*this);
     }
 
@@ -94,7 +97,12 @@ private:
         return boost::none;
     };
 
+    /// Whether the client takes the members in turn. That is the default. It
+    /// does so without next_, which copies the members.
+    bool round_robin_{ false };
+
     friend class connection::ClientConnectionManagerImpl;
+    friend class client_config;
 };
 } // namespace client
 } // namespace hazelcast

@@ -68,7 +68,7 @@ public:
     {
         topic::impl::reliable::ReliableTopicMessage reliable_message(
           to_data(message), nullptr);
-        return to_void_future(ringbuffer_.get()->add(reliable_message));
+        return ringbuffer_.get()->publish_data(to_data(reliable_message));
     }
 
     /**

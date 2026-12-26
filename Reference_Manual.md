@@ -43,6 +43,7 @@
             * [6.1.2.3. Constraining The Used Cipher List](#6123-constraining-the-used-cipher-list)
    * [7. Using the Hazelcast C++ Client](#7-using-the-hazelcast-c-client)
       * [7.1. C++ Client API Overview](#71-c-client-api-overview)
+        * [7.1.1. Continuations](#711-continuations)
       * [7.2. C++ Client Operation Modes](#72-c-client-operation-modes)
          * [7.2.1. Smart Client](#721-smart-client)
          * [7.2.2. Unisocket Client](#722-unisocket-client)
@@ -105,6 +106,8 @@
             * [7.8.2.4. Near Cache Expiration](#7824-near-cache-expiration)
             * [7.8.2.5. Near Cache Invalidation](#7825-near-cache-invalidation)
          * [7.8.3. Pipelining](#783-pipelining)
+         * [7.8.4. Memory Allocator](#784-memory-allocator)
+         * [7.8.5. Threads of the Client](#785-threads-of-the-client)
       * [7.9. Monitoring and Logging](#79-monitoring-and-logging)
          * [7.9.1. Enabling Client Statistics](#791-enabling-client-statistics)
          * [7.9.2. Logging Configuration](#792-logging-configuration)
@@ -924,9 +927,9 @@ Hazelcast allows you to encrypt socket level communication between Hazelcast mem
 
 The Hazelcast C++ client uses [Boost Asio](https://www.boost.org/doc/libs/1_76_0/doc/html/boost_asio.html) library for networking and secure communication. 
 
-To use TLS/SSL with your Hazelcast C++ client, you should build the library with the OpenSSL feature turned on. By default, this feature is turned off. Here are the different ways to install the library with SSL support:
+To use TLS/SSL with your Hazelcast C++ client, you should build the library with the OpenSSL feature turned on. By default, this feature is turned off. It requires OpenSSL 1.1.0 or newer. Here are the different ways to install the library with SSL support:
 
-* CMake Users: Provide flag `-DWITH_OPENSSL=ON` flag when configuring. Please note that the CMake `find_package` should be able to locate the OpenSSL installation, otherwise the cmake config will fail. The rest is as usual with the [installation with cmake](#131-cmake-users).
+* CMake Users: Provide flag `-DWITH_OPENSSL=ON` flag when configuring. Please note that the CMake `find_package` should be able to locate an OpenSSL installation of version 1.1.0 or newer, otherwise the cmake config will fail. The rest is as usual with the [installation with cmake](#131-cmake-users).
 * Conan Users: Use option `with_openssl` while installing the conan project. An example command you can use in the build folder of your project with conan: `conan install -o hazelcast-cpp-client:with_openssl=True .. --build=hazelcast-cpp-client`. This command will install the `hazelcast-cpp-client` with the OpenSSL support.
 
 Once the library is installed properly, you can enable the SSL feature in the client configuration.  
@@ -1063,7 +1066,57 @@ As the final step, if you are done with your client, you can shut it down as sho
 client.shutdown().get();
 ```
 
-The client object destructor also shuts down the client upon destruction if you do not explicitly call the shutdown method.
+If you do not call the shutdown method, the client is shut down when the last copy of the `hazelcast_client` object is destroyed. The destructor blocks until the shutdown is complete. If the last copy is destroyed on a thread of the client itself, such as in a listener or in a continuation of a call, the destructor returns at once and the client is shut down on another thread. Your application cannot wait for that. If it is about to exit, call `client.shutdown().get()` on one of its own threads instead, while it still has a copy.
+
+A future can live longer than the client. The thread that first asks for the value of a call, with `get()` for example, reads it from the response of the member. Once the last copy of the `hazelcast_client` object is destroyed, a value that no thread has asked for can no longer be read: `get()` of its future throws `hazelcast_client_not_active`. Read the results that you need before you destroy the client. For the same reason `has_value()` can be true for a future whose `get()` throws: the response has arrived, but the value is read from it only then, which fails for example in the deserializer of your class.
+
+### 7.1.1. Continuations
+
+You can attach a continuation to the future of a call with `then()`:
+
+```c++
+map->get<std::string, std::string>("key").then([](boost::future<boost::optional<std::string>> f) {
+    std::cout << f.get().value_or("no value") << std::endl;
+});
+```
+
+**Earlier versions gave each such continuation a thread of its own. If yours blocks, add `boost::launch::async`, as shown below.**
+
+Without a launch policy, the continuation runs
+
+- on the thread that calls `get()` of the `boost::future` which `then()` returned, unless a thread of the user executor was faster. This is so also if the result was already there when you called `then()`. The continuation then sees the `thread_local` data and the locks of this thread, an interruption of this `boost::thread` can end it, and the shutdown of the client does not wait for it.
+- otherwise on a thread of the user executor of the client. This is so if nobody waits, with `wait()`, `wait_for()` and a `boost::shared_future`, and for most continuations behind `unwrap()`.
+- on a new thread instead of one of the user executor, if the client is already shut down when you call `then()`.
+
+Do not rely on one of the first two: which one it is depends on the call and on the time.
+
+With `boost::launch::sync`, the thread that calls `then()` runs the continuation if the result is already there, also after the shutdown of the client. If it is not there, the rules above hold.
+
+The above is about the futures that the client returns. The future that `then()` returns is one of Boost: a second continuation, attached to it without a launch policy, gets a new thread. The futures of `new_client()` and `hazelcast_client::shutdown()` give each continuation without a launch policy a new thread, too.
+
+#### Continuations that block
+
+The user executor has two threads for each processor that your application may use and at least eight, or as many as you set with `client_config::set_executor_pool_size()`. **A continuation that blocks occupies one of them.** If as many continuations as there are threads wait for something that needs another one of them, none of them ever ends. With `set_executor_pool_size(4)`, four such continuations are enough.
+
+A continuation can call the client and wait for the result with `get()`, also behind one `then()`. That needs no thread of the user executor. The following can need one, so do not wait for it in a continuation without a thread of its own:
+
+- something that another continuation does, such as a latch that it counts down.
+- the creation of a data structure: the first call of `get_map()`, `get_queue()` and the like for its name. Get your data structures before.
+- a wait other than `get()`: `wait_for()`, `wait_until()`, `boost::wait_for_any()`, `has_exception()` in a loop, `get_exception_ptr()`, and `wait()` for a future that `then()` returned.
+- a future that you made of one that `then()` returned: with a second `then()`, with `unwrap()` or with `share()`.
+- `shutdown().get()`: it waits for all continuations, and so for this one, whatever the number of threads.
+
+A continuation that waits for one of these, or that takes long, should have a thread of its own:
+
+```c++
+map->get<std::string, std::string>("key").then(boost::launch::async, [](boost::future<boost::optional<std::string>> f) {
+    // May block. Each such continuation starts a thread.
+});
+```
+
+You can also give an executor of your own to `then()`. A thread of the user executor hands the continuation to it. While all of them are busy, the continuation does not start, unless a thread waits in `get()` of its future.
+
+The same holds with `boost::launch::async` for a call that failed: the client may have to turn the failure into a result first.
 
 ## 7.2. C++ Client Operation Modes
 
@@ -1131,7 +1184,7 @@ To prevent the system from crashing, Hazelcast provides back pressure. Back pres
 
 Sometimes, e.g., when your servers are overloaded, you may want to slow down the client operations to the cluster. Then the client can be configured to wait until the number of outstanding invocations whose responses are not received to become less than a certain number. This is called Client Back Pressure. By default, the backpressure is disabled. There are a few properties which control the back pressure. The following are these client configuration properties:
 
-- `hazelcast.client.max.concurrent.invocations`: The maximum number of concurrent invocations allowed. To prevent the system from overloading, you can apply a constraint on the number of concurrent invocations. If the maximum number of concurrent invocations has been exceeded and a new invocation comes in, then Hazelcast will throw `hazelcast_overload`. By default this property is configured as INT32_MAX.
+- `hazelcast.client.max.concurrent.invocations`: The maximum number of concurrent invocations allowed. To prevent the system from overloading, you can apply a constraint on the number of concurrent invocations. If the maximum number of concurrent invocations has been exceeded and a new invocation comes in, then Hazelcast will throw `hazelcast_overload`. By default this property is configured as INT32_MAX. The client splits a `get_all` or `put_all` of a map into one invocation for each partition that has some of the keys. If these are more than the maximum, the call always fails with `hazelcast_overload`, unless `hazelcast.client.invocation.backoff.timeout.millis` lets it wait. A `put_all` that fails may have written some of its entries.
 - `hazelcast.client.invocation.backoff.timeout.millis`: Controls the maximum timeout in milliseconds to wait for an invocation space to be available. If an invocation can't be made because there are too many pending invocations, then an exponential backoff is done to give the system time to deal with the backlog of invocations. This property controls how long an invocation is allowed to wait before getting `hazelcast_overload`. When set to -1 then `hazelcast_overload` is thrown immediately without any waiting. This is the default value.
 
 For details of backpressure, see the [Back Pressure section](https://docs.hazelcast.com/hazelcast/latest/performance/back-pressure.html) in the Hazelcast Reference Manual.
@@ -2642,7 +2695,7 @@ In a client/server system you must enable the Near Cache separately on the clien
 
 If you are using the Near Cache, you should take into account that your hits to the keys in the Near Cache are not reflected as hits to the original keys on the primary members. This has for example an impact on imap's maximum idle seconds or time-to-live seconds expiration. Therefore, even though there is a hit on a key in the Near Cache, your original key on the primary member may expire.
 
-NOTE: Near Cache works only when you access data via the `map->get(k)` method. Data returned using a predicate is not stored in the Near Cache.
+NOTE: Near Cache works only when you access data via the `map->get(k)` or `map->get_all(keys)` method. Data returned using a predicate is not stored in the Near Cache.
 
 A Near Cache can have its own `in-memory-format` which is independent of the `in-memory-format` of the data structure.
 
@@ -2668,7 +2721,7 @@ Following are the descriptions of all configuration elements:
   - `OBJECT`: Data will be stored in deserialized form.
  - `set_invalidate_on_change`: Specifies whether the cached entries are evicted when the entries are updated or removed in members. Its default value is true.
  - `set_time_to_live_seconds`: Maximum number of seconds for each entry to stay in the Near Cache. Entries that are older than this period are automatically evicted from the Near Cache. Regardless of the eviction policy used, `timeToLiveSeconds` still applies. Any integer between 0 and `INT32_MAX`. 0 means infinite. Its default value is 0.
- - `set_max_idle_seconds`: Maximum number of seconds each entry can stay in the Near Cache as untouched (not read). Entries that are not read more than this period are removed from the Near Cache. Any integer between 0 and `INT32_MAX`. 0 means infinite. Its default value is 0. 
+ - `set_max_idle_seconds`: Maximum number of seconds each entry can stay in the Near Cache as untouched (not read). Entries that are not read more than this period are removed from the Near Cache. An entry that was read can stay up to one second longer. Any integer between 0 and `INT32_MAX`. 0 means infinite. Its default value is 0. 
  - `set_eviction_config`: Eviction policy configuration. The following can be set on this config:
     - `set_eviction`: Specifies the eviction behavior when you use High-Density Memory Store for your Near Cache. It has the following attributes:
         - `set_eviction_policy`: Eviction policy configuration. Available values are as follows:
@@ -2705,11 +2758,13 @@ Expiration means the eviction of expired records. A record is expired:
 - if it is not touched (accessed/read) for `max_idle_seconds`
 - `time_to_live_seconds` passed since it is put to Near Cache
 
-The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster.
+The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster. Expired records are also removed by a background task that runs every 5 seconds.
 
 #### 7.8.2.5. Near Cache Invalidation
 
 Invalidation is the process of removing an entry from the Near Cache when its value is updated or it is removed from the original map (to prevent stale reads). See the [Near Cache Invalidation section](https://docs.hazelcast.com/hazelcast/latest/performance/near-cache.html#near-cache-invalidation) in the Hazelcast Reference Manual.
+
+`execute_on_entries` removes all entries of the map from the Near Cache of the client that calls it, also with a predicate or with a processor that only reads.
 
 ### 7.8.3. Pipelining
 
@@ -2758,6 +2813,38 @@ as long as the pipeline is referenced. So if you want to process a huge number o
 thousand calls wait for the pipelining results and just create a new instance.
 
 Note that the pipelines are not thread-safe. They must be used by a single thread.
+
+### 7.8.4. Memory Allocator
+
+The client allocates memory for each request and response on one thread and often releases it on another: the thread that calls the API builds the request, and an IO thread reads the response. The default allocator of glibc on Linux is slow at releasing memory on a thread other than the one that allocated it. Under a high load of concurrent operations, for example many asynchronous calls in flight, the allocator then takes a large part of the time of the client.
+
+An allocator built for multithreaded programs, such as [jemalloc](https://jemalloc.net) or [tcmalloc](https://github.com/google/tcmalloc), avoids this cost. In our measurements of `IMap` `get` and `put` with many asynchronous calls in flight, it nearly doubled the throughput of the client and cut its CPU time per operation by more than a third. Link your application with the allocator, or load it when the application starts, for example:
+
+```sh
+LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 ./your_application
+```
+
+The allocator replaces `malloc` for the whole process, so measure your application with it before you use it in production.
+
+### 7.8.5. Threads of the Client
+
+The client reads from its connections, writes to them and processes the responses on threads of its own. The following properties set how many they are. Set them with `client_config::set_property()` before you create the client. The defaults differ from the ones of earlier versions, see below.
+
+- `hazelcast.client.io.thread.count`: Number of the IO threads, which read what the connections receive. Each connection has one of them. The default is `-1`, and `0` means the same: 3 threads, or 1 thread if smart routing is off or if the client may use at most 8 CPU cores, where more threads only compete with the threads of your application. Earlier versions started 3 threads in every case. Other threads write what the connections send. This number does not include them: there is one for every three connections, or for every two with TLS, but not more than there are IO threads.
+- `hazelcast.client.response.thread.count`: Number of the threads which process the responses. The default is `4`; it was `2` in earlier versions. With `0`, the IO thread which reads a response also processes it.
+- `hazelcast.client.response.thread.dynamic`: If `true`, which is the default, an IO thread processes the responses itself as long as it has time for that, because a thread switch costs more than it saves. It leaves responses to the response threads only if several threads have used the client at the same time in the last 100 milliseconds, and then only those of a connection which keeps it busy, the ones after the first 16 which it reads at once, and the values of a `get_all` which go into a near cache. If `false`, the response threads process every response. The property has no effect when `hazelcast.client.response.thread.count` is `0`.
+- `hazelcast.client.response.thread.spin.micros`: Microseconds that a response thread waits awake for more responses before it sleeps. A thread that is awake takes the next response at once, and nobody has to wake it. A thread waits awake only while its responses come, on average, less than a tenth of this time apart, so a client with little to do sleeps at once. With `0`, a response thread never waits awake. The default is `-1`: 100 microseconds, or 0 if the client may use at most 4 CPU cores, where a thread that waits awake takes a core from the threads of your application.
+
+On Linux, the client counts the cores that it may use from the CPU affinity and the CPU quota (cgroup) of the process when it starts, so a container with a limit of two cores counts as two cores. When it starts, the client logs how many IO threads it has and from which numbers it chose that.
+
+Continuations that you attach to a future never run on the IO threads or the response threads, see [Continuations](#711-continuations).
+
+**TLS and large values:** With TLS, the thread that writes for a connection also encrypts, and the IO thread that reads also decrypts. With large values and many calling threads, one IO thread can then be what limits the client. In our measurements on 8 CPU cores with TLS, 128 threads and values of 10 KB, three IO threads gave 41 to 62% more throughput than the one thread of the default. If your application sends or reads large values over TLS and may use at most 8 cores, measure it with `hazelcast.client.io.thread.count` set to 3:
+
+```c++
+hazelcast::client::client_config config;
+config.set_property(hazelcast::client::client_properties::IO_THREAD_COUNT, "3");
+```
 
 ## 7.9. Monitoring and Logging
 
@@ -3130,10 +3217,12 @@ Exceptions which can be thrown by SQL API are stated at below:
 - `sql_result::row_metadata()` can throw `illegal_state` exception if the result contains only update count.
 - `sql_page::sql_row::get_object(int)` can throw `index_out_of_bounds` exception if the index is out of range.
 - `sql_page::sql_row::get_object(std::string)` can throw `illegal_argument` exception if the column doesn't exist.
+- `sql_page::sql_row::get_object` can throw `hazelcast_client_not_active` exception for a column of the type `OBJECT` if the client is destroyed.
 - `sql_result::page_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::page_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
 - `sql_result::row_iterator_sync::operator++()` can throw `no_such_element` exception if the fetch operation is timed out.
 - `sql_result::row_iterator_sync::operator*()` can throw `no_such_element` exception if the iterator points to past-end element;
+- Comparing two `sql_result::row_iterator_sync` can throw `no_such_element` exception if the current page is empty and the fetch operation is timed out.
 
 In addition, any method which returns `boost::future<T>` can throw an exception.
 Unless otherwise is stated, `sql::hazelcast_sql_exception` is thrown.
@@ -3228,7 +3317,7 @@ In order to test Hazelcast C++ client locally, you will need the following:
 * Java 8 or newer (for server)
 * Maven
 * cmake
-* OpenSSL
+* OpenSSL 1.1.0 or newer
 * Boost
 * thrift
 

@@ -27,6 +27,7 @@ class HAZELCAST_API TcpSocket : public BaseSocket<boost::asio::ip::tcp::socket>
 {
 public:
     TcpSocket(boost::asio::io_context& io,
+              write_threads& writers,
               const address& address,
               client::config::socket_options& socket_options,
               std::chrono::milliseconds& connect_timeout_in_millis,

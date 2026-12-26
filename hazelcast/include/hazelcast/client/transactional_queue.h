@@ -72,7 +72,7 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> poll(std::chrono::milliseconds timeout)
     {
-        return to_object<E>(proxy::TransactionalQueueImpl::poll_data(timeout));
+        return invoke_and_get_object<E>(poll_request(timeout));
     }
 
 private:

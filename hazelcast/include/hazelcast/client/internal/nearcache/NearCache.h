@@ -31,6 +31,7 @@ namespace client {
 namespace serialization {
 namespace pimpl {
 class data;
+class lookup_key;
 }
 } // namespace serialization
 
@@ -113,6 +114,19 @@ public:
     {
         assert(0);
         return std::shared_ptr<V>();
+    }
+
+    /**
+     * Like get, but counts no reference. The caller must have a
+     * util::read_section and may use the result until that ends.
+     *
+     * @return null if there is no value for the key
+     */
+    virtual const std::shared_ptr<V>* find(
+      const serialization::pimpl::lookup_key& /* key */)
+    {
+        assert(0);
+        return nullptr;
     }
 
     /**

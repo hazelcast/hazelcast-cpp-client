@@ -33,9 +33,14 @@ namespace builtin {
 class HAZELCAST_API sql_page_codec
 {
 public:
+    /// The page refers to the message, see sql_page::keep_message
     static std::shared_ptr<sql::sql_page> decode(
       ClientMessage& msg,
       std::shared_ptr<sql::sql_row_metadata> row_metadata = nullptr);
+
+    /// Reads the beginning of a page
+    /// @return whether it is the last page of the result
+    static bool decode_is_last(ClientMessage& msg);
 
 private:
     template<typename T>
@@ -52,6 +57,10 @@ private:
         }
         return vector_of_any;
     }
+
+    /// The bytes of texts or of serialized objects, none for null
+    static std::vector<boost::optional<boost::span<const byte>>>
+    decode_raw_values(ClientMessage& msg);
 
     static std::vector<boost::any> decode_column_values(
       ClientMessage& msg,

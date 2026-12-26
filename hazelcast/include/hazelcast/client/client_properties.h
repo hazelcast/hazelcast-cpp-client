@@ -202,21 +202,70 @@ public:
      * Number of IO threads for the networking layer.
      * Each IO thread runs its own Boost.Asio io_context event loop.
      * Connections are distributed across IO threads in round-robin fashion.
-     * This is the C++ equivalent of Java's IO_INPUT_THREAD_COUNT +
-     * IO_OUTPUT_THREAD_COUNT (unified because Asio's proactor pattern handles
-     * both read and write directions per thread without blocking).
+     * An IO thread reads what its connections receive. Other threads write what
+     * they send, which this number does not include: one for every three
+     * connections, or for every two with TLS, but not more than there are IO
+     * threads. With TLS each of them does its part of the encryption.
+     * Then more threads can pay off for large values: on 8 CPU cores, 128
+     * threads with values of 10 KB had 41 to 62% more throughput with three IO
+     * threads than with one.
+     *
+     * The default is -1, and 0 means the same: 3 threads, or 1 if smart routing
+     * is off or if the client may use at most 8 CPU cores, where more threads
+     * only compete with the calling threads. On Linux the cores are counted
+     * from the CPU affinity and the CPU quota (cgroup) of the process when the
+     * client starts.
      */
     static const std::string IO_THREAD_COUNT;
     static const std::string IO_THREAD_COUNT_DEFAULT;
 
     /**
-     * Number of response threads for processing invocation completions.
-     * Response threads offload promise completion from IO threads,
-     * preventing IO thread blocking during future notification.
-     * This mirrors Java client's response thread architecture.
+     * Number of threads which process the responses of invocations. The default
+     * is 4. With 0 the IO thread which reads a response also processes it.
+     * Continuations attached to a future never run on the IO threads or the
+     * response threads, regardless of this setting. Of the application, only
+     * these can run there: a log handler, the handler of a lifecycle listener
+     * for the state "disconnected" when the last connection fails while it is
+     * read, and the destructor of a value if its future is dropped at the very
+     * moment when the response is delivered.
      */
     static const std::string RESPONSE_THREAD_COUNT;
     static const std::string RESPONSE_THREAD_COUNT_DEFAULT;
+
+    /**
+     * If true, which is the default, the IO thread processes the responses
+     * itself as long as it has time for that: a thread switch costs more than
+     * it saves. If several threads used the client at the same time in the last
+     * 100 milliseconds, it leaves to the response threads:
+     * - all responses of a connection once it is busy for more than 85% of the
+     *   time, until less than 70% as many of them arrive as at that moment. A
+     *   response which arrives alone while every response thread sleeps is
+     *   still its own;
+     * - the responses after the first 16 which it reads at once, since its
+     *   other connections wait meanwhile;
+     * - the values of a get_all which go into a near cache.
+     * If false, the response threads process every response. Has no effect when
+     * hazelcast.client.response.thread.count is 0.
+     */
+    static const std::string RESPONSE_THREAD_DYNAMIC;
+    static const std::string RESPONSE_THREAD_DYNAMIC_DEFAULT;
+
+    /**
+     * Microseconds a response thread waits awake for more responses before it
+     * sleeps. A thread that is awake takes the next response at once, and the
+     * IO thread which hands it over needs no system call to wake it. A thread
+     * waits awake only while its responses come, on average, less than a tenth
+     * of this time apart; a client with little to do sleeps at once. On Linux
+     * it also stops for a few milliseconds whenever the system has taken its
+     * processor for another thread: then all processors are in use, and the
+     * calling threads need them. With 0 a response thread never waits awake.
+     *
+     * The default is -1: 100, or 0 if the client may use at most 4 CPU cores,
+     * where a thread that waits awake takes one from the calling threads. The
+     * cores are counted as for hazelcast.client.io.thread.count.
+     */
+    static const std::string RESPONSE_THREAD_SPIN_MICROS;
+    static const std::string RESPONSE_THREAD_SPIN_MICROS_DEFAULT;
 
     /**
      * Number of threads which replicate compact schemas to the cluster.
@@ -248,6 +297,11 @@ public:
      * invocations has been exceeded and a new invocation comes in, then
      * hazelcast will throw hazelcast_overload_exception <p/> By default it is
      * configured as INT32_MAX.
+     * <p/>
+     * A get_all or put_all of a map is one invocation for each partition that
+     * has some of the keys. If these are more than the maximum, the call always
+     * fails, unless BACKPRESSURE_BACKOFF_TIMEOUT_MILLIS lets it wait. A put_all
+     * that fails may have written some of its entries.
      */
     static const std::string MAX_CONCURRENT_INVOCATIONS;
     static const std::string MAX_CONCURRENT_INVOCATIONS_DEFAULT;

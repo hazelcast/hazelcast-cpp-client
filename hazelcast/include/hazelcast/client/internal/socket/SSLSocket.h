@@ -18,15 +18,9 @@
 #ifdef HZ_BUILD_WITH_SSL
 
 #include <boost/asio.hpp>
-// See BaseSocket.h: <boost/asio/ssl.hpp> in Boost <= 1.83 transitively
-// pulls in rfc2818_verification, which fails to compile against
-// OpenSSL 3.x (opaque ASN1_STRING). Use specific subheaders instead.
-#include <boost/asio/ssl/context.hpp>
-#include <boost/asio/ssl/error.hpp>
-#include <boost/asio/ssl/host_name_verification.hpp>
-#include <boost/asio/ssl/stream.hpp>
 
 #include "hazelcast/client/internal/socket/BaseSocket.h"
+#include "hazelcast/client/internal/socket/tls_stream.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
 #pragma warning(push)
@@ -38,8 +32,7 @@ namespace hazelcast {
 namespace client {
 namespace internal {
 namespace socket {
-class HAZELCAST_API SSLSocket
-  : public BaseSocket<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>
+class HAZELCAST_API SSLSocket : public BaseSocket<tls_stream>
 {
 public:
     struct CipherInfo
@@ -51,6 +44,7 @@ public:
     };
 
     SSLSocket(boost::asio::io_context& io_service,
+              write_threads& writers,
               boost::asio::ssl::context& context,
               const client::address& address,
               client::config::socket_options& socket_options,

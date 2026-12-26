@@ -32,6 +32,7 @@
 #include "hazelcast/cp/cp_impl.h"
 #include "hazelcast/client/sql/sql_service.h"
 #include "hazelcast/client/serialization/pimpl/compact/compact.h"
+#include "hazelcast/client/spi/impl/invocation_anchor.h"
 
 namespace hazelcast {
 class logger;
@@ -119,7 +120,8 @@ public:
     boost::shared_future<std::shared_ptr<T>> get_distributed_object(
       const std::string& name)
     {
-        return proxy_manager_.get_or_create_proxy<T>(T::SERVICE_NAME, name);
+        return proxy_manager_.get_or_create_proxy<T>(service_name_of<T>(),
+                                                     name);
     }
 
     /**
@@ -214,6 +216,14 @@ public:
     bool should_check_urgent_invocations() const;
 
 private:
+    /// T::SERVICE_NAME as a string, which a call would have to allocate
+    template<typename T>
+    static const std::string& service_name_of()
+    {
+        static const std::string name(T::SERVICE_NAME);
+        return name;
+    }
+
     client_config client_config_;
     client_properties client_properties_;
     spi::ClientContext client_context_;
@@ -233,6 +243,8 @@ private:
     spi::lifecycle_service lifecycle_service_;
     spi::ProxyManager proxy_manager_;
     std::shared_ptr<spi::impl::sequence::CallIdSequence> call_id_sequence_;
+    // What the invocations and the futures of the user keep alive
+    std::shared_ptr<spi::impl::invocation_anchors> invocation_anchors_;
     std::unique_ptr<statistics::Statistics> statistics_;
     protocol::ClientExceptionFactory exception_factory_;
     std::string instance_name_;

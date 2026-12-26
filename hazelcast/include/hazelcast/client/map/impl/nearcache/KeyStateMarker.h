@@ -53,11 +53,31 @@ public:
 
     virtual void init() = 0;
 
+    /**
+     * To be called when the value of the read which has the mark arrived.
+     * @return false if it was invalidated: then it must not be put
+     */
+    virtual bool try_fill(const serialization::pimpl::data& key) = 0;
+
+    /**
+     * @param hash of a key
+     * @return true while the near cache may have an old value for a key with
+     * this mark: an invalidation has overtaken a value that is being put
+     */
+    virtual bool is_removed(int hash) const = 0;
+
+    /// @return the number of the mark, which a few keys can share
+    virtual int slot_of(const serialization::pimpl::data& key) const = 0;
+
     enum state
     {
         UNMARKED,
         MARKED,
-        REMOVED
+        REMOVED,
+        /// The value of the read is being put into the near cache
+        FILLING,
+        /// Invalidated while FILLING: an old value may be in the near cache
+        REMOVED_WHILE_FILLING
     };
 
     static const std::unique_ptr<KeyStateMarker> TRUE_MARKER;
@@ -75,6 +95,12 @@ public:
     void force_unmark(const serialization::pimpl::data& key) override;
 
     void init() override;
+
+    bool try_fill(const serialization::pimpl::data& key) override;
+
+    bool is_removed(int hash) const override;
+
+    int slot_of(const serialization::pimpl::data& key) const override;
 };
 } // namespace nearcache
 } // namespace impl

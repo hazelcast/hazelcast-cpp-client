@@ -318,6 +318,7 @@ TEST_F(ClientMultiMapTest, testTryLockTtlTimeout)
     }).detach();
     ASSERT_OPEN_EVENTUALLY(latch1);
     ASSERT_TRUE(mm->is_locked("key1").get());
+    mm->force_unlock("key1").get();
 }
 } // namespace test
 } // namespace client
@@ -947,6 +948,8 @@ protected:
             server->shutdown();
             delete server;
         }
+        // The tests can be repeated in one process
+        instances.clear();
     }
 
     static std::vector<HazelcastServer*> instances;
@@ -1276,6 +1279,50 @@ TEST_F(ClientExecutorServiceTest, testSubmitCallable)
     auto message = result.get();
     ASSERT_TRUE(message);
     ASSERT_EQ(msg + APPENDAGE, *message);
+}
+
+TEST_F(ClientExecutorServiceTest, a_continuation_gets_the_result)
+{
+    auto service = client->get_executor_service(get_test_name()).get();
+
+    std::string msg = random_string();
+    auto promise =
+      service->submit<executor::tasks::AppendCallable, std::string>(
+        executor::tasks::AppendCallable{ msg });
+    auto length = promise.get_future().then(
+      boost::launch::sync,
+      [](boost::shared_future<boost::optional<std::string>> f) {
+          return f.get()->size();
+      });
+
+    ASSERT_EQ(msg.size() + std::string(APPENDAGE).size(), length.get());
+    ASSERT_EQ(msg + APPENDAGE, *promise.get_future().get());
+}
+
+TEST_F(ClientExecutorServiceTest, a_result_needs_no_thread_of_the_client)
+{
+    client_config config;
+    config.set_cluster_name("executor-test").set_executor_pool_size(1);
+    auto one_thread = new_client(std::move(config)).get();
+    auto service = one_thread.get_executor_service(get_test_name()).get();
+    auto submit = [&](const std::string& msg) {
+        return service
+          ->submit<executor::tasks::AppendCallable, std::string>(
+            executor::tasks::AppendCallable{ msg })
+          .get_future();
+    };
+
+    // Waits for the second task on the only thread of the executor
+    auto second = submit("first").then(
+      boost::launch::sync,
+      [&](boost::shared_future<boost::optional<std::string>> f) {
+          return *submit(*f.get()).get();
+      });
+
+    ASSERT_EQ(boost::future_status::ready,
+              second.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(std::string("first") + APPENDAGE + APPENDAGE, second.get());
+    one_thread.shutdown().get();
 }
 
 TEST_F(ClientExecutorServiceTest, submitCallableToKeyOwner)

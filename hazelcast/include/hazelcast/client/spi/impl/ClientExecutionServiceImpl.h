@@ -42,6 +42,16 @@ public:
                                int32_t user_pool_size,
                                spi::lifecycle_service& service);
 
+    ~ClientExecutionServiceImpl();
+
+    /**
+     * The number of threads of the user executor
+     * @param configured the number the application set, or none if it is not
+     * positive
+     * @param core_count the cores that the process may use, 0 if not known
+     */
+    static int32_t find_user_pool_size(int32_t configured, int core_count);
+
     void start();
 
     void shutdown();
@@ -73,22 +83,33 @@ public:
      * Cancels a timer returned by schedule_with_repetition().
      * Use it instead of the timer's own cancel(): a repeating timer is armed
      * again on the thread pool, and a timer is not safe to use from two
-     * threads at once.
+     * threads at once. A task that runs now, or whose wait has already ended,
+     * completes and is not repeated.
      */
     void cancel(const std::shared_ptr<boost::asio::steady_timer>& timer)
     {
         std::lock_guard<std::mutex> guard(timers_mutex_);
-        timer->cancel();
+        // Ends the wait, and marks the timer as cancelled for a running task
+        timer->expires_at((boost::asio::steady_timer::time_point::min)());
     }
 
     static void shutdown_thread_pool(hazelcast::util::hz_thread_pool* pool);
 
     util::hz_thread_pool& get_user_executor();
+
+    /// For the futures which the application gets: they can outlive the client
+    const std::shared_ptr<util::hz_thread_pool>& share_user_executor() const
+    {
+        return user_executor_;
+    }
+
     util::hz_thread_pool& get_schema_replication_executor();
+
+    bool running_in_this_thread() const;
 
 private:
     std::unique_ptr<util::hz_thread_pool> internal_executor_;
-    std::unique_ptr<util::hz_thread_pool> user_executor_;
+    std::shared_ptr<util::hz_thread_pool> user_executor_;
     std::unique_ptr<util::hz_thread_pool> schema_replication_executor_;
     spi::lifecycle_service& lifecycle_service_;
     const client_properties& client_properties_;
@@ -123,7 +144,9 @@ private:
 
             if (period.count()) {
                 std::lock_guard<std::mutex> guard(timers_mutex_);
-                if (lifecycle_service_.is_running()) {
+                bool cancelled = timer->expiry() ==
+                                 (boost::asio::steady_timer::time_point::min)();
+                if (!cancelled && lifecycle_service_.is_running()) {
                     schedule_with_repetition_internal(
                       token, std::chrono::seconds(-1), period, timer);
                 }

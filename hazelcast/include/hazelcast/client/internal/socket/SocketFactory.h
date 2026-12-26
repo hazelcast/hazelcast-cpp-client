@@ -17,12 +17,13 @@
 
 #include <memory>
 
+#include "hazelcast/client/internal/socket/write_threads.h"
 #include "hazelcast/util/export.h"
 
 #ifdef HZ_BUILD_WITH_SSL
 
 #include <boost/asio.hpp>
-// See BaseSocket.h: <boost/asio/ssl.hpp> in Boost <= 1.83 transitively
+// See tls_stream.h: <boost/asio/ssl.hpp> in Boost <= 1.83 transitively
 // pulls in rfc2818_verification, which fails to compile against
 // OpenSSL 3.x (opaque ASN1_STRING). Use specific subheaders instead.
 #include <boost/asio/ssl/context.hpp>
@@ -54,6 +55,7 @@ public:
       const address& address,
       std::chrono::milliseconds& connect_timeout_in_millis,
       boost::asio::io_context& io,
+      write_threads& writers,
       boost::asio::ip::tcp::resolver& resolver);
 
 private:
