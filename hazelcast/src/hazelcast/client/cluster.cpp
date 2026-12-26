@@ -19,6 +19,7 @@
 #include <boost/functional/hash.hpp>
 
 #include <algorithm>
+#include <cstring>
 
 #include "hazelcast/client/cluster.h"
 #include "hazelcast/client/spi/impl/ClientClusterServiceImpl.h"
@@ -288,6 +289,128 @@ vector_clock::is_after(const vector_clock& other) const
     // additional timestamps
     return any_timestamp_greater ||
            other.replica_timestamps_.size() < replica_timestamps_.size();
+}
+
+observed_vector_clock::entries::entries(size_t capacity)
+  : capacity(capacity)
+  , values(new entry[capacity])
+{
+}
+
+observed_vector_clock::observed_vector_clock()
+{
+    blocks_.emplace_back(new entries(4));
+    current_.store(blocks_.back().get(), std::memory_order_release);
+}
+
+template<typename Read>
+bool
+observed_vector_clock::try_read(Read read) const
+{
+    const auto version = version_.load(std::memory_order_acquire);
+    if (version % 2 != 0) {
+        return false;
+    }
+    // Every load of the entries acquires, so the version is read after them
+    read(*current_.load(std::memory_order_acquire));
+    return version_.load(std::memory_order_relaxed) == version;
+}
+
+vector_clock::timestamp_vector
+observed_vector_clock::copy(const entries& from)
+{
+    vector_clock::timestamp_vector result(
+      from.size.load(std::memory_order_acquire));
+    for (size_t i = 0; i < result.size(); ++i) {
+        const auto& each = from.values[i];
+        const uint64_t id[] = { each.high.load(std::memory_order_acquire),
+                                each.low.load(std::memory_order_acquire) };
+        std::memcpy(&result[i].first, id, sizeof(id));
+        result[i].second = each.timestamp.load(std::memory_order_acquire);
+    }
+    return result;
+}
+
+bool
+observed_vector_clock::are_equal(const entries& current,
+                                 const vector_clock::timestamp_vector& other)
+{
+    if (current.size.load(std::memory_order_acquire) != other.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < other.size(); ++i) {
+        const auto& each = current.values[i];
+        uint64_t id[2];
+        std::memcpy(id, &other[i].first, sizeof(id));
+        if (each.high.load(std::memory_order_acquire) != id[0] ||
+            each.low.load(std::memory_order_acquire) != id[1] ||
+            each.timestamp.load(std::memory_order_acquire) != other[i].second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+vector_clock::timestamp_vector
+observed_vector_clock::get() const
+{
+    vector_clock::timestamp_vector result;
+    if (!try_read([&](const entries& current) { result = copy(current); })) {
+        // A thread that writes may have been interrupted: wait for its end
+        std::lock_guard<std::mutex> guard(mutex_);
+        result = copy(*current_.load(std::memory_order_relaxed));
+    }
+    return result;
+}
+
+void
+observed_vector_clock::update(const vector_clock::timestamp_vector& received)
+{
+    // As long as nobody updates the counter, every read brings the same clock
+    bool is_same = false;
+    if (try_read([&](const entries& current) {
+            is_same = are_equal(current, received);
+        }) &&
+        is_same) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(mutex_);
+    const vector_clock current(copy(*current_.load(std::memory_order_relaxed)));
+    if (!current.is_after(vector_clock(received))) {
+        write(received);
+    }
+}
+
+void
+observed_vector_clock::reset()
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    write({});
+}
+
+void
+observed_vector_clock::write(const vector_clock::timestamp_vector& timestamps)
+{
+    auto* target = current_.load(std::memory_order_relaxed);
+    if (timestamps.size() > target->capacity) {
+        blocks_.emplace_back(
+          new entries((std::max)(timestamps.size(), 2 * target->capacity)));
+        target = blocks_.back().get();
+    }
+    const auto version = version_.load(std::memory_order_relaxed);
+    version_.store(version + 1, std::memory_order_relaxed);
+    // Every store releases, so who sees one of them sees the odd version
+    current_.store(target, std::memory_order_release);
+    target->size.store(timestamps.size(), std::memory_order_release);
+    for (size_t i = 0; i < timestamps.size(); ++i) {
+        auto& each = target->values[i];
+        uint64_t id[2];
+        std::memcpy(id, &timestamps[i].first, sizeof(id));
+        each.high.store(id[0], std::memory_order_release);
+        each.low.store(id[1], std::memory_order_release);
+        each.timestamp.store(timestamps[i].second, std::memory_order_release);
+    }
+    version_.store(version + 2, std::memory_order_release);
 }
 } // namespace impl
 

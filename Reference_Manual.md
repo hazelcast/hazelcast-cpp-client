@@ -272,6 +272,8 @@ In addition to deriving from these marker classes, certain methods should be imp
 
 You can also configure a global serializer in case non-of the above serializations are implemented for the user object. If no serializer can be found, then `exception::hazelcast_serialization` is thrown at runtime.
 
+A key or value type with a larger alignment than 16 bytes, such as `struct alignas(32) vector8 { float v[8]; };`, needs an application that is compiled as C++17 or later. In C++14 `new` gives memory that is aligned to 16 bytes only, also inside `std::vector` and `boost::future`. A call that reads or returns such a value can then crash.
+
 ## 4.1. identified_data_serializer Serialization
 
 For a faster serialization of objects, Hazelcast recommends to implement the `identified_data_serializer` interface. The following is an example of a `hz_serializer` implementing this interface:

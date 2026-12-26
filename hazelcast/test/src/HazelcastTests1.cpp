@@ -3669,6 +3669,81 @@ TEST_F(ClientPNCounterNoDataMemberTest, noDataMemberExceptionIsThrown)
 /**
  * Client implementation for testing behaviour of {@link consistency_lost}
  */
+namespace {
+/// The clock of a counter with the same time on every replica
+impl::vector_clock::timestamp_vector
+clock_of(int replicas, int64_t timestamp)
+{
+    impl::vector_clock::timestamp_vector clock;
+    for (int i = 0; i < replicas; ++i) {
+        boost::uuids::uuid id{};
+        id.begin()[0] = static_cast<uint8_t>(i + 1);
+        id.begin()[15] = static_cast<uint8_t>(i + 1);
+        clock.emplace_back(id, timestamp);
+    }
+    return clock;
+}
+} // namespace
+
+TEST(ObservedVectorClockTest, should_keep_the_later_clock)
+{
+    impl::observed_vector_clock clock;
+    ASSERT_TRUE(clock.get().empty());
+
+    clock.update(clock_of(3, 5));
+    ASSERT_EQ(clock_of(3, 5), clock.get());
+    clock.update(clock_of(3, 4));
+    ASSERT_EQ(clock_of(3, 5), clock.get());
+    clock.update(clock_of(3, 6));
+    ASSERT_EQ(clock_of(3, 6), clock.get());
+
+    // More replicas than there is room for at first, and fewer again
+    clock.update(clock_of(20, 7));
+    ASSERT_EQ(clock_of(20, 7), clock.get());
+    clock.update(clock_of(2, 7));
+    ASSERT_EQ(clock_of(20, 7), clock.get());
+
+    clock.reset();
+    ASSERT_TRUE(clock.get().empty());
+    clock.update(clock_of(2, 1));
+    ASSERT_EQ(clock_of(2, 1), clock.get());
+}
+
+TEST(ObservedVectorClockTest, a_reader_should_see_a_whole_clock)
+{
+    constexpr int64_t UPDATES = 20000;
+    impl::observed_vector_clock clock;
+    clock.update(clock_of(1, 1));
+    std::atomic<bool> stop{ false };
+    std::vector<std::future<bool>> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.push_back(std::async(std::launch::async, [&]() {
+            int64_t last = 0;
+            while (!stop) {
+                const auto seen = clock.get();
+                if (seen.empty()) {
+                    return false;
+                }
+                const auto now = seen.front().second;
+                // As written below: the replicas follow from the time
+                if (now < last ||
+                    seen != clock_of(1 + now * 16 / UPDATES, now)) {
+                    return false;
+                }
+                last = now;
+            }
+            return true;
+        }));
+    }
+    for (int64_t i = 2; i < UPDATES; ++i) {
+        clock.update(clock_of(1 + i * 16 / UPDATES, i));
+    }
+    stop = true;
+    for (auto& reader : readers) {
+        ASSERT_TRUE(reader.get());
+    }
+}
+
 class ClientPNCounterConsistencyLostTest : public ClientTest
 {
 protected:

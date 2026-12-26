@@ -10102,7 +10102,8 @@ class response_delivery_test : public ::testing::Test
 {
 protected:
     /**
-     * @param share how much of a processor the thread uses
+     * @param share how much of a processor the thread uses while it delivers
+     * the responses. It uses half of that while others do.
      * @param rate responses per second
      */
     void read(double share, double rate, std::chrono::milliseconds duration)
@@ -10110,8 +10111,10 @@ protected:
         const std::chrono::milliseconds step(100);
         for (auto end = now_ + duration; now_ < end;) {
             now_ += step;
+            bool by_others = delivery_.by_response_threads();
+            by_reader_ += by_others ? 0 * step : step;
             used_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
-              step * share);
+              step * (by_others ? share / 2 : share));
             // Not the clock of the thread that runs the test
             delivery_.count(static_cast<std::size_t>(rate / 10));
             auto before = delivery_.by_response_threads();
@@ -10124,6 +10127,8 @@ protected:
     spi::impl::response_delivery::clock::time_point now_ =
       spi::impl::response_delivery::clock::now();
     std::chrono::nanoseconds used_{ std::chrono::seconds(100) };
+    /// How long the thread has delivered
+    std::chrono::milliseconds by_reader_{ 0 };
     int changes_{ 0 };
 };
 
@@ -10139,10 +10144,54 @@ TEST_F(response_delivery_test, goes_to_the_response_threads_when_it_is_busy)
     read(0.95, 200000, std::chrono::milliseconds(300));
     ASSERT_TRUE(delivery_.by_response_threads());
 
-    // It has less to do now, but there are as many responses
-    read(0.5, 200000, std::chrono::seconds(60));
+    // It has less to do now, but would be busy again
+    by_reader_ = std::chrono::milliseconds(0);
+    read(0.95, 200000, std::chrono::minutes(10));
     ASSERT_TRUE(delivery_.by_response_threads());
-    ASSERT_EQ(1, changes_);
+    ASSERT_GE(std::chrono::seconds(2), by_reader_);
+}
+
+TEST_F(response_delivery_test, comes_back_after_a_busy_moment)
+{
+    read(0.95, 200000, std::chrono::milliseconds(300));
+    ASSERT_TRUE(delivery_.by_response_threads());
+
+    // As many responses as before
+    read(0.5, 200000, std::chrono::seconds(2));
+    ASSERT_FALSE(delivery_.by_response_threads());
+    read(0.5, 200000, std::chrono::minutes(1));
+    ASSERT_FALSE(delivery_.by_response_threads());
+    ASSERT_EQ(2, changes_);
+}
+
+TEST_F(response_delivery_test, comes_back_only_with_time_to_spare)
+{
+    // Not busy enough to hand over
+    read(0.8, 200000, std::chrono::minutes(1));
+    ASSERT_FALSE(delivery_.by_response_threads());
+
+    read(0.95, 200000, std::chrono::milliseconds(100));
+    ASSERT_TRUE(delivery_.by_response_threads());
+    by_reader_ = std::chrono::milliseconds(0);
+    read(0.8, 200000, std::chrono::minutes(10));
+    ASSERT_TRUE(delivery_.by_response_threads());
+    ASSERT_GE(std::chrono::seconds(2), by_reader_);
+    read(0.7, 200000, std::chrono::seconds(61));
+    ASSERT_FALSE(delivery_.by_response_threads());
+}
+
+TEST_F(response_delivery_test, comes_back_a_minute_after_a_long_busy_time)
+{
+    read(0.95, 200000, std::chrono::minutes(10));
+    read(0.5, 200000, std::chrono::seconds(61));
+    ASSERT_FALSE(delivery_.by_response_threads());
+
+    // And soon when it was busy for a moment only after that
+    read(0.5, 200000, std::chrono::minutes(2));
+    read(0.95, 200000, std::chrono::milliseconds(100));
+    ASSERT_TRUE(delivery_.by_response_threads());
+    read(0.5, 200000, std::chrono::seconds(2));
+    ASSERT_FALSE(delivery_.by_response_threads());
 }
 
 TEST_F(response_delivery_test, comes_back_when_there_are_fewer_responses)

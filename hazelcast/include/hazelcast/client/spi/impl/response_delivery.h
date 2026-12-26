@@ -39,8 +39,10 @@ namespace impl {
  * itself until it has hardly any time left for reading.
  *
  * How much of a processor it uses tells when that is. It does not tell when it
- * is over, since the thread has less to do once it hands over. For that the
- * number of responses has to go down.
+ * is over, since the thread has less to do once it hands over. It is over when
+ * the number of responses goes down. And the thread may have been busy for a
+ * moment only, with as many responses after it. So it tries again after a
+ * while, and later each time that it is busy again soon.
  *
  * Only for the thread which reads the connection.
  */
@@ -78,6 +80,10 @@ private:
     friend class ::hazelcast::client::test::map_response_processing_test;
 
     static constexpr std::chrono::milliseconds WINDOW{ 100 };
+    // A try that fails costs one window, so at most a tenth of the time, and
+    // hardly any once the pause has grown
+    static constexpr std::chrono::seconds FIRST_PAUSE{ 1 };
+    static constexpr std::chrono::seconds LONGEST_PAUSE{ 60 };
 
     static std::chrono::nanoseconds used_by_this_thread();
 
@@ -89,6 +95,9 @@ private:
     clock::time_point changed_at_{};
     /// Responses per second when the response threads took over
     double rate_at_change_{ 0 };
+    /// The reading thread tries again when the others have delivered so long
+    std::chrono::seconds pause_{ FIRST_PAUSE };
+    bool is_try_{ false };
 };
 } // namespace impl
 } // namespace spi

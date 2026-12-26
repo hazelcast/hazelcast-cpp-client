@@ -20,10 +20,11 @@
 #include <unordered_set>
 #include <memory>
 #include <atomic>
-#include <boost/smart_ptr/atomic_shared_ptr.hpp>
+#include <forward_list>
+#include <mutex>
+#include <boost/smart_ptr/shared_ptr.hpp>
 
 #include "hazelcast/client/proxy/ProxyImpl.h"
-#include "hazelcast/util/Sync.h"
 #include "hazelcast/client/impl/vector_clock.h"
 
 namespace hazelcast {
@@ -212,7 +213,7 @@ protected:
      * @return a CRDT replica address or {@code null} if there are no viable
      * addresses
      */
-    boost::shared_ptr<member> get_crdt_operation_target(
+    const member* get_crdt_operation_target(
       const std::unordered_set<member>& excluded_addresses);
 
     /**
@@ -227,7 +228,7 @@ protected:
      * @return a CRDT replica address or {@code null} if there are no viable
      * addresses
      */
-    boost::shared_ptr<member> choose_target_replica(
+    const member* choose_target_replica(
       const std::unordered_set<member>& excluded_addresses);
 
     /**
@@ -258,18 +259,19 @@ protected:
      */
     boost::future<int64_t> add(int64_t delta,
                                bool get_before_update,
-                               const boost::shared_ptr<member>& target);
+                               const member& target);
 
     /**
      * Invokes the operation on the target. The observed clock is updated when
      * the response arrives, whether or not the caller reads the future.
      *
      * @param new_request makes the request for a replica
+     * @param target one of targets_
      * @return the value of the counter. If the target fails, the other viable
      * replicas are tried.
      */
     boost::future<int64_t> invoke_on_replica(
-      const boost::shared_ptr<member>& target,
+      const member& target,
       std::function<protocol::ClientMessage(const member&)> new_request);
 
     /**
@@ -284,26 +286,18 @@ protected:
       const std::function<protocol::ClientMessage(const member&)>& new_request,
       boost::exception_ptr exception);
 
-    /**
-     * Updates the locally observed CRDT vector clock atomically. This method
-     * is thread safe and can be called concurrently. The method will only
-     * update the clock if the {@code receivedLogicalTimestamps} is higher than
-     * the currently observed vector clock.
-     *
-     * @param receivedLogicalTimestamps logical timestamps received from a
-     * replica state read
-     */
-    void update_observed_replica_timestamps(
-      impl::vector_clock::timestamp_vector received_logical_timestamps);
-
-    boost::atomic_shared_ptr<member> current_target_replica_address_;
+    /// One of targets_. Every call reads it, so it counts no references.
+    std::atomic<const member*> current_target_replica_{ nullptr };
+    /// Each member that was chosen, once. They live as long as the counter,
+    /// since a call may still use one that is not the current one any more.
+    std::forward_list<member> targets_;
     std::mutex target_selection_mutex_;
     std::atomic<int32_t> max_configured_replica_count_;
     /**
      * The last vector clock observed by this proxy. It is used for maintaining
      * session consistency guarantees when reading from different replicas.
      */
-    util::Sync<std::shared_ptr<impl::vector_clock>> observed_clock_;
+    impl::observed_vector_clock observed_clock_;
     logger& logger_;
 
     int64_t get_and_update_timestamps(protocol::ClientMessage& response);

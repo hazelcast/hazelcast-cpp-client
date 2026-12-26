@@ -1366,6 +1366,8 @@ ClientResponseHandler::offloads(bool busy) const
 }
 
 constexpr std::chrono::milliseconds response_delivery::WINDOW;
+constexpr std::chrono::seconds response_delivery::FIRST_PAUSE;
+constexpr std::chrono::seconds response_delivery::LONGEST_PAUSE;
 constexpr std::size_t response_delivery::MOST_OF_ONE_READ;
 
 response_delivery::response_delivery()
@@ -1373,6 +1375,9 @@ response_delivery::response_delivery()
   : by_response_threads_(false)
 #else
   : by_response_threads_(true)
+  // The reading thread never tries
+  , pause_(
+      std::chrono::duration_cast<std::chrono::seconds>(clock::duration::max()))
 #endif
 {
 }
@@ -1395,6 +1400,9 @@ response_delivery::end_window(clock::time_point now,
 {
     // More than this leaves hardly any time for reading
     constexpr double busy = 0.85;
+    // A try has to leave more. Just below the limit the thread is busy again
+    // soon, and until then the client makes fewer calls.
+    constexpr double busy_in_try = 0.75;
     // Of the responses when it was busy. Fewer are no work for two threads.
     constexpr double fewer = 0.7;
     constexpr std::chrono::seconds between_changes{ 1 };
@@ -1407,14 +1415,28 @@ response_delivery::end_window(clock::time_point now,
     window_start_ = now;
     used_before_ = used;
     responses_ = 0;
-    if (is_first || now - changed_at_ < between_changes) {
+    auto lasted = now - changed_at_;
+    bool is_try = is_try_;
+    is_try_ = false;
+    if (is_first || (lasted < between_changes && !is_try)) {
         return;
     }
-    if (by_response_threads_ ? rate < rate_at_change_ * fewer : share > busy) {
-        by_response_threads_ = !by_response_threads_;
-        rate_at_change_ = rate;
-        changed_at_ = now;
+    if (by_response_threads_) {
+        bool are_fewer = rate < rate_at_change_ * fewer;
+        if (!are_fewer && lasted < pause_) {
+            return;
+        }
+        is_try_ = !are_fewer;
+    } else {
+        if (share <= (is_try ? busy_in_try : busy)) {
+            return;
+        }
+        pause_ =
+          lasted < pause_ ? std::min(2 * pause_, LONGEST_PAUSE) : FIRST_PAUSE;
     }
+    by_response_threads_ = !by_response_threads_;
+    rate_at_change_ = rate;
+    changed_at_ = now;
 }
 
 ResponseEntry::ResponseEntry(std::shared_ptr<protocol::ClientMessage> response)

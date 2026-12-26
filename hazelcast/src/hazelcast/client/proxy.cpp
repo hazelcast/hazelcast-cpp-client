@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <thread>
 #include <unordered_set>
 #include <atomic>
@@ -427,8 +428,6 @@ PNCounterImpl::PNCounterImpl(const std::string& service_name,
                              spi::ClientContext* context)
   : ProxyImpl(service_name, object_name, context)
   , max_configured_replica_count_(0)
-  , observed_clock_(
-      std::shared_ptr<impl::vector_clock>(new impl::vector_clock()))
   , logger_(context->get_logger())
 {
 }
@@ -443,162 +442,155 @@ operator<<(std::ostream& os, const PNCounterImpl& proxy)
 boost::future<int64_t>
 PNCounterImpl::get()
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::get",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return invoke_on_replica(target, [this](const member& replica) {
+    return invoke_on_replica(*target, [this](const member& replica) {
         return protocol::codec::pncounter_get_encode(
-          get_name(), observed_clock_.get()->entry_set(), replica.get_uuid());
+          get_name(), observed_clock_.get(), replica.get_uuid());
     });
 }
 
 boost::future<int64_t>
 PNCounterImpl::get_and_add(int64_t delta)
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::getAndAdd",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(delta, true, target);
+    return add(delta, true, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::add_and_get(int64_t delta)
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::addAndGet",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(delta, false, target);
+    return add(delta, false, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::get_and_subtract(int64_t delta)
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::getAndSubtract",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(-delta, true, target);
+    return add(-delta, true, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::subtract_and_get(int64_t delta)
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::subtractAndGet",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(-delta, false, target);
+    return add(-delta, false, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::decrement_and_get()
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::decrementAndGet",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(-1, false, target);
+    return add(-1, false, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::increment_and_get()
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::incrementAndGet",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(1, false, target);
+    return add(1, false, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::get_and_decrement()
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::getAndDecrement",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(-1, true, target);
+    return add(-1, true, *target);
 }
 
 boost::future<int64_t>
 PNCounterImpl::get_and_increment()
 {
-    boost::shared_ptr<member> target =
-      get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
+    const auto* target = get_crdt_operation_target(*EMPTY_ADDRESS_LIST);
     if (!target) {
         BOOST_THROW_EXCEPTION(exception::no_data_member_in_cluster(
           "ClientPNCounterProxy::getAndIncrement",
           "Cannot invoke operations on a CRDT because the cluster does not "
           "contain any data members"));
     }
-    return add(1, true, target);
+    return add(1, true, *target);
 }
 
 boost::future<void>
 PNCounterImpl::reset()
 {
-    observed_clock_ =
-      std::shared_ptr<impl::vector_clock>(new impl::vector_clock());
+    observed_clock_.reset();
     return ready_void_future();
 }
 
-boost::shared_ptr<member>
+const member*
 PNCounterImpl::get_crdt_operation_target(
   const std::unordered_set<member>& excluded_addresses)
 {
-    auto replicaAddress = current_target_replica_address_.load();
-    if (replicaAddress &&
-        excluded_addresses.find(*replicaAddress) == excluded_addresses.end()) {
-        return replicaAddress;
+    auto is_viable = [&](const member* target) {
+        return target != nullptr &&
+               (excluded_addresses.empty() ||
+                excluded_addresses.find(*target) == excluded_addresses.end());
+    };
+    const auto* target = current_target_replica_.load();
+    if (is_viable(target)) {
+        return target;
     }
 
     std::lock_guard<std::mutex> guard(target_selection_mutex_);
-    replicaAddress = current_target_replica_address_.load();
-    if (!replicaAddress ||
-        excluded_addresses.find(*replicaAddress) != excluded_addresses.end()) {
-        replicaAddress = choose_target_replica(excluded_addresses);
-        current_target_replica_address_ = replicaAddress;
+    target = current_target_replica_.load();
+    if (!is_viable(target)) {
+        target = choose_target_replica(excluded_addresses);
+        current_target_replica_ = target;
     }
     // Not what another call has chosen meanwhile, that can be excluded here
-    return replicaAddress;
+    return target;
 }
 
-boost::shared_ptr<member>
+const member*
 PNCounterImpl::choose_target_replica(
   const std::unordered_set<member>& excluded_addresses)
 {
@@ -607,8 +599,14 @@ PNCounterImpl::choose_target_replica(
     if (replicaAddresses.empty()) {
         return nullptr;
     }
-    return boost::make_shared<member>(
-      replicaAddresses[util::random_below((int32_t)replicaAddresses.size())]);
+    auto& chosen =
+      replicaAddresses[util::random_below((int32_t)replicaAddresses.size())];
+    const auto known = std::find(targets_.begin(), targets_.end(), chosen);
+    if (known != targets_.end()) {
+        return &*known;
+    }
+    targets_.push_front(std::move(chosen));
+    return &targets_.front();
 }
 
 std::vector<member>
@@ -647,39 +645,36 @@ PNCounterImpl::get_max_configured_replica_count()
 }
 
 boost::future<int64_t>
-PNCounterImpl::add(int64_t delta,
-                   bool get_before_update,
-                   const boost::shared_ptr<member>& target)
+PNCounterImpl::add(int64_t delta, bool get_before_update, const member& target)
 {
     return invoke_on_replica(
       target, [this, delta, get_before_update](const member& replica) {
-          return protocol::codec::pncounter_add_encode(
-            get_name(),
-            delta,
-            get_before_update,
-            observed_clock_.get()->entry_set(),
-            replica.get_uuid());
+          return protocol::codec::pncounter_add_encode(get_name(),
+                                                       delta,
+                                                       get_before_update,
+                                                       observed_clock_.get(),
+                                                       replica.get_uuid());
       });
 }
 
 boost::future<int64_t>
 PNCounterImpl::invoke_on_replica(
-  const boost::shared_ptr<member>& target,
+  const member& target,
   std::function<protocol::ClientMessage(const member&)> new_request)
 {
-    auto request = new_request(*target);
+    auto request = new_request(target);
     return invoke_and_handle<int64_t>(
       [this](protocol::ClientMessage& response) {
           return get_and_update_timestamps(response);
       },
       // Holds the counter for both handlers, which live equally long: the
       // application can destroy and drop it while the call is in flight
-      [this, self = shared_from_this(), target, new_request](
+      [this, self = shared_from_this(), &target, new_request](
         const boost::exception_ptr& exception) {
-          return retry_on_other_replicas(*target, new_request, exception);
+          return retry_on_other_replicas(target, new_request, exception);
       },
       request,
-      target->get_uuid());
+      target.get_uuid());
 }
 
 int64_t
@@ -700,7 +695,7 @@ PNCounterImpl::retry_on_other_replicas(
                                             "different target. Cause: %2%") %
                               last_target % e));
             excluded.insert(last_target);
-            auto target = get_crdt_operation_target(excluded);
+            const auto* target = get_crdt_operation_target(excluded);
             if (!target) {
                 throw;
             }
@@ -727,38 +722,16 @@ PNCounterImpl::get_and_update_timestamps(protocol::ClientMessage& response)
     auto value = response.get_first_fixed_sized_field<int64_t>();
     // skip replica count
     response.get<int32_t>();
-    update_observed_replica_timestamps(
+    observed_clock_.update(
       response.get<impl::vector_clock::timestamp_vector>());
     return value;
-}
-
-void
-PNCounterImpl::update_observed_replica_timestamps(
-  impl::vector_clock::timestamp_vector received_logical_timestamps)
-{
-    // As long as nobody updates the counter, every read brings the same clock.
-    // To store it again would only make the other callers wait.
-    if (observed_clock_.get()->entry_set() == received_logical_timestamps) {
-        return;
-    }
-    auto received = std::make_shared<impl::vector_clock>(
-      std::move(received_logical_timestamps));
-    for (;;) {
-        std::shared_ptr<impl::vector_clock> currentClock =
-          this->observed_clock_;
-        if (currentClock->is_after(*received)) {
-            break;
-        }
-        if (observed_clock_.compare_and_set(currentClock, received)) {
-            break;
-        }
-    }
 }
 
 boost::shared_ptr<member>
 PNCounterImpl::get_current_target_replica_address()
 {
-    return current_target_replica_address_.load();
+    const auto* target = current_target_replica_.load();
+    return target == nullptr ? nullptr : boost::make_shared<member>(*target);
 }
 
 IListImpl::IListImpl(const std::string& instance_name,
