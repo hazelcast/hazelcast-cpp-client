@@ -949,7 +949,11 @@ make_result(std::true_type, Args&&... args)
       util::thread_block_allocator<Result>(), std::forward<Args>(args)...);
 }
 
-/// For a value with an alignment which a block does not have
+/**
+ * For a value with an alignment which a block does not have. The memory is
+ * what new gives, as before the blocks: it has the alignment of the value only
+ * where the compiler has aligned new (C++17, or -faligned-new with C++14).
+ */
 template<typename Result, typename... Args>
 boost::shared_ptr<Result>
 make_result(std::false_type, Args&&... args)

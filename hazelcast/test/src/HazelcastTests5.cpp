@@ -6854,7 +6854,7 @@ TEST(thread_blocks_test, every_block_has_one_user_while_threads_exchange_them)
     ASSERT_EQ(0U, blocks_left_for_a_new_thread());
     // The lists count again what other threads may hand back
     on_new_thread([] {
-        for (int i = 0; i < 2 * owners; ++i) {
+        for (int i = 0; i < 8; ++i) {
             void* block = util::thread_blocks::allocate(300);
             on_new_thread([block] { util::thread_blocks::release(block); });
             EXPECT_EQ(1U, util::thread_blocks::returned_to_this_thread());

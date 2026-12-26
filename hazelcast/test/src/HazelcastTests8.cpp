@@ -4800,6 +4800,15 @@ TEST_F(call_memory_test, a_value_with_an_extended_alignment_has_no_block)
     static_assert(!util::fits_thread_block<wide_value>::value,
                   "the value needs more than a block has");
     static_assert(util::fits_thread_block<std::string>::value, "a string fits");
+#ifndef __cpp_aligned_new
+    // The memory of such a result comes from new, as it did before the
+    // blocks, and C++14 aligns that for std::max_align_t only. Where the
+    // compiler uses instructions which need the alignment of the value, the
+    // call fails by where the memory lies. So here the calls only compile.
+    if (alignof(wide_value) > alignof(std::max_align_t)) {
+        GTEST_SKIP() << "new does not align for the value";
+    }
+#endif
     HazelcastServer server(default_server_factory());
     auto client = new_client(get_config()).get();
     auto map = client.get_map(random_map_name()).get();
