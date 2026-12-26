@@ -2677,6 +2677,60 @@ TEST_F(IssueTest, listener_that_holds_its_object_does_not_keep_the_client)
     }
 }
 
+/// Holds a map, as a listener of an application can
+class map_holding_handler : public spi::EventHandler<protocol::ClientMessage>
+{
+public:
+    explicit map_holding_handler(std::shared_ptr<imap> map)
+      : map_(std::move(map))
+    {
+    }
+
+    void handle(protocol::ClientMessage&) override {}
+    void before_listener_register() override {}
+    void on_listener_register() override {}
+
+private:
+    const std::shared_ptr<imap> map_;
+};
+
+// A thread that registers a listener can give its request to the connection
+// when the IO threads have ended. The request then stays in the queue of the
+// socket, which the client owns.
+TEST_F(IssueTest,
+       listener_of_a_request_that_is_not_sent_does_not_keep_the_client)
+{
+    HazelcastServer server(default_server_factory());
+    short_lived_client hz(get_config());
+    auto handler =
+      std::make_shared<map_holding_handler>(hz->get_map(get_test_name()).get());
+    spi::ClientContext context(*hz);
+    auto connection =
+      context.get_connection_manager().get_active_connections().at(0);
+    auto invocation = spi::impl::ClientInvocation::create(
+      context,
+      std::make_shared<protocol::ClientMessage>(
+        protocol::codec::map_addentrylistener_encode(
+          get_test_name(), false, 1, true)),
+      "",
+      connection);
+    invocation->set_event_handler(handler);
+    ASSERT_EQ(handler, invocation->get_event_handler());
+
+    hz->shutdown().get();
+    connection->write(invocation);
+
+    // The registration owns the handler, and the shutdown releases it
+    std::weak_ptr<map_holding_handler> handler_alive = handler;
+    handler.reset();
+    invocation.reset();
+    connection.reset();
+    hz.destroy(false);
+
+    ASSERT_TRUE(handler_alive.expired());
+    ASSERT_TRUE(hz.freed());
+}
+
 TEST_F(IssueTest, object_taken_after_shutdown_does_not_keep_the_client)
 {
     HazelcastServer server(default_server_factory());
