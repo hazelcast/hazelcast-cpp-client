@@ -38,9 +38,11 @@ a response thread.*
 - **`response_delivery`** compares the processor time of the reading thread with the clock every
   100 ms. Above 85% the response threads take over. The reading thread gets the work back when the
   responses per second fall below 70% of the number at the change.
-- **It tries again.** A steady load never falls below 70%, so one busy moment would hand the work over
-  for good. After a second the reading thread takes the work back for 100 ms, and keeps it if it needs
-  at most 75% of a processor. If not, the next try comes after 2 seconds, then 4, up to a minute.
+- **It tries again.** A steady load hardly ever falls below 70%, so one busy moment could hand the work
+  over for the rest of the run. After a second the reading thread takes the work back for 100 ms, and
+  keeps it if it needs at most 75% of a processor. If not, or if it is soon busy again, the next try
+  comes after 2 seconds, then 4, up to a minute. A failed try costs a few percent of the calls in its
+  100 ms, up to 17% for near cache misses.
 - **A batch for one thread.** What the reading thread leaves over goes to one response thread at the
   end of the read, with one lock and at most one wake-up.
   [`ClientResponseHandler`](../../../hazelcast/include/hazelcast/client/spi/impl/ClientResponseHandler.h)
@@ -78,20 +80,26 @@ Figures here are older series, the branch without and with the change, unless th
   costs 179 µs for each call, the rule 100 µs, no wait 100 µs (5 rounds). Where the clock follows the
   load, a client without the wait loses 9% of its calls with 32 callers. With a constant clock the wait
   costs 2 to 4% processor time.
-- **Try again, at 75%.** Without the tries one disturbed window left a response thread awake until the
-  end of the run. We saw that in 13 of 150 runs of `set` with 32 callers. With such a window made on
-  purpose (10 runs on each of two hosts):
+- **Try again, at 75%.** Without the tries one busy window of 100 ms can leave a response thread awake
+  until the end of the run. An awake thread showed up in 14 of 150 runs of `set` with 32 callers on one
+  host and in 4 of 80 on another. With such a window made on purpose, 10 runs on each host:
 
-  | `set`, 32 callers | awake to the end | time per call |
+  | `set`, 32 callers | awake to the end | processor time per call, host 1 and 2 |
   |---|---|---|
   | no tries | 19 of 20 runs | 24.6 and 25.4 µs |
   | **tries, limit 75%** | 0 of 20 | 20.8 and 22.0 µs |
   | tries, limit 65% | 0 of 20 | 20.8 and 22.3 µs |
 
-  The tries do not prevent the state, they end it after about a second. In 1 of 80 normal runs a
-  response thread was still awake for most of the time. We suspect several busy moments in a row. We found no loss
-  that both hosts confirm: 13 loads on all cores and 13 on 8 processors, 10 rounds or more. The largest
-  on one host is 2.3% fewer calls, for near cache misses with 128 callers on 8 processors.
+  65% was no better: `get` with 8 callers and 64 in flight is level at both limits (20 rounds).
+
+  The tries do not prevent the state, they end it: after about a second when we made it on purpose,
+  after 1 to 5 seconds in the 7 of 80 normal runs where it came by itself. In the mean over all normal
+  runs the time per call is level.
+
+  In calls we found no loss that both hosts confirm (13 loads on all cores, 13 on 8 processors, 10
+  rounds or more). The largest one outside the spread is 2.3% on one host, near cache misses with 128
+  callers on 8 processors. Processor time moved by at most 3%, less than two builds can differ by their
+  [layout](measurements.md#how-to-repeat-it).
 - **One reading thread on up to 8 cores.** Calls and time against Java, earlier state, quota of 8
   cores (5 rounds):
 
@@ -108,7 +116,7 @@ Figures here are older series, the branch without and with the change, unless th
 | Idea | Result | Why not |
 |---|---|---|
 | The awake wait counts hand-overs, not responses | 5 to 14% fewer calls (2 rounds) | it never switched on |
-| A try passes at 85%, the limit for handing over | 6% fewer calls for `get` with 8 callers and 64 in flight (16 runs, one host) | just below 85% hardly any time is left for reading |
+| A try passes at 85%, the limit for handing over | `get` with 8 callers and 64 in flight: 6% fewer calls in 16 runs, 2% (inside the spread) in 10 later rounds | weak evidence. Just below 85% hardly any time is left for reading, so we took the lower limit |
 | A moving average in place of counting over 4 ms | 254K where the fixed wait has 270K | it jumps around the limit |
 | A limit of 64 KB for each read | `get` of 10 KB: lead over Java down from 31% to 17% (3 rounds) | did not protect the other connections |
 
@@ -136,6 +144,6 @@ burst of 300 responses in one read. `CpuQuotaTest`, `IoThreadCountTest`, `UserEx
 | PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 4 | Hand the responses of one read over together and wait awake while more come | One lock and one wake-up for a read. `get` with 32 callers 233K to 277K, `put` 160K to 179K | 380 | - |
-| 17 | Deliver the responses on the reading thread while it has time | One hand-over less under load: 9 to 14% less processor time with 32 callers, measured on top of the core; before PR 9 expect less | 290 | 4, 15 |
+| 17 | Deliver the responses on the reading thread while it has time | One hand-over less under load: 9 to 14% less processor time with 32 callers, measured on top of the core; before PR 9 expect less | 320 | 4, 15 |
 | 19 | Size the thread pools by the cores that the process may use | With a quota of 4 CPUs, 128 callers: 10 to 13% more calls for 9 to 12% less time | 175 | 14, 18 |
 | 29 | Give the events that arrive together to the listeners in one task | Less work for each event | 170 | - |

@@ -6,7 +6,7 @@ each three. The numbers give the order of merging.
 **All sizes are estimates.** We gave each line of the final difference to the commit that wrote it,
 and each commit to a pull request. Lines that a later one replaces are not in the sum, so a pull
 request can have up to a third more: the method said 259 lines for PR 1, and the branch that we built
-has 340. A plain diff of the whole branch against master gives 19,918 product and 15,646 test lines. It
+has 340. A plain diff of the whole branch against master gives 19,949 product and 15,699 test lines. It
 also holds the open fixes (about 1,200 product lines) and three parts that we [leave out](#left-out)
 (about 300).
 
@@ -62,7 +62,7 @@ PR 20. PR 2, 3, 5, 6, 29, 36 and 37 are not in the picture.*
 | 14 | Write to a connection on another thread than the one that reads it | 465 | 1 | #1534 | [writing](writing-requests.md) |
 | 15 | Write a request on the calling thread while the client is not busy | 345 | 14 | - | [writing](writing-requests.md) |
 | 16 | Gather requests before they are sent | 425 | 11, 15 | - | [writing](writing-requests.md) |
-| 17 | Deliver the responses on the reading thread while it has time | 310 | 4, 15 | #1547 | [responses](delivering-responses.md) |
+| 17 | Deliver the responses on the reading thread while it has time | 320 | 4, 15 | #1547 | [responses](delivering-responses.md) |
 | 18 | Read and write a TLS connection on two threads | 720 | 15 | - | [TLS](tls.md) |
 | 19 | Size the thread pools by the cores that the process may use | 175 | 14, 18 | - | [responses](delivering-responses.md) |
 | 20 | Start a call without writing to memory that all callers write | 705 | 1 | #1512, #1531, #1539 | [memory](memory.md) |
@@ -95,7 +95,8 @@ PR 20. PR 2, 3, 5, 6, 29, 36 and 37 are not in the picture.*
    moved lines (3, 22, 32, and 30, where map, store and eviction also share one interface), one change
    repeated (21), or a class that means nothing without its user (8, 9, 12, 18, 26). PR 20 and 27 hold
    parts that could stand alone: 20 because one measurement judges them, 27 because the lock and the
-   semaphore take the same change.
+   semaphore take the same change. With the third on top PR 9 and 30 can reach 1,300 to 1,450. If one
+   does, we ask before we open it.
 4. **Each one is measured on its base before it is opened.** Nearly all gains in these documents were
    measured on the branch, on top of other changes.
 5. **After the last one the tree equals the branch** without the three parts below and with the open
@@ -129,11 +130,12 @@ needed on their own, also for 5.7.z. Merge these first, because the most depends
 Some stand on each other: #1507, #1525, #1527. #1516, #1523, #1528. #1537, #1538. #1534, #1549. #1542
 needs #1516 and #1538. No pull request here depends on #1550, #1551 or #1553.
 
-#1549 touches 22 product files and meets PR 20, 36 and most structures. We decide how the two fit together before
-PR 20 is opened. The branch that we measured does not contain #1539, #1541 to #1543, #1545 to #1551
-and #1553. We merged them into it for a trial: both test suites pass, and `get` and `set` execute the
-same number of instructions within 0.3%. #1549 needed three additions there. After the fixes are in,
-the main loads have to be measured again.
+#1549 touches 22 product files and meets PR 20, 36 and most structures. We decide how the two fit
+together before PR 20 is opened. The branch that we measured does not contain #1539, #1541 to #1543,
+#1545 to #1551 and #1553. We merged them into it for a trial. The test suite passes with both
+sanitizers, and `get` and `set` execute the same number of instructions within 0.3% (counted before
+#1553 was in). #1549 needed three additions there. After the fixes are in, the main loads have to be
+measured again.
 
 ## Left out
 
@@ -156,8 +158,8 @@ the main loads have to be measured again.
    stay ahead of Java. Do you agree?
 6. **Keep or leave out?** The awake wait in PR 4, where a response thread looks for work for up to 100
    µs before it sleeps: it costs 2 to 4% processor time with a fixed clock and saves 9% of the calls
-   where the clock follows the load. PR 17 ends it when it lasts
-   [longer than it helps](delivering-responses.md#key-decisions).
+   where the clock follows the load. With PR 17 a busy moment can keep a response thread awake for
+   [some seconds](delivering-responses.md#key-decisions).
    The latch in PR 25: a call that programs make rarely. The events in PR 29: weak evidence.
 7. **New defaults and properties** ([README](README.md#what-changes-for-an-application)): one reading
    thread on up to 8 cores. In the final run it is ahead of Java there, also with 10 KB (+39%); in an older

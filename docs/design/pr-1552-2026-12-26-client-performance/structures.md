@@ -105,9 +105,9 @@ percentile twice as long. We suspect the queue for client calls in the member an
   bring this, so they go first.
 - **Repeated calls.** Look at `retry_on_other_replicas` (PR 26), at the loop after a closed session
   (PR 27) and at the repeated count (PR 25).
-- **A lock that is asked for again.** When the session was closed, `lock()`, `acquire()` and, with the open
-  fix #1542, `try_lock()` ask a second time. With `then()` a thread of the user executor waits for that
-  answer. On master it is the same for `lock()` and `acquire()`, also with `get()`.
+- **A lock that is asked for again.** When the session was closed, `lock()`, `acquire()`, `try_acquire()`
+  and, with the open fix #1542, `try_lock()` ask a second time. With `then()` a thread of the user
+  executor waits for that answer. On master it is the same for the first three, also with `get()`.
 - **The latch is the least useful part:** 280 lines for a call that programs make rarely. You may decide
   to leave it out of PR 25.
 

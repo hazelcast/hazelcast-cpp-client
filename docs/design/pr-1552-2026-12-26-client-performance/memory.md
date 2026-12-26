@@ -110,8 +110,8 @@ KB](tls.md#key-decisions). A later change with its own ticket lowers the number 
   see a use of a kept block; the PR has them.
 - **The shutdown.** The anchors keep the executor alive for a call. PR 20 has to fit the open fix #1549,
   which gives each object the implementation of its client. In a trial merge an object that is kept after
-  the shutdown holds 250 KB of its client, on master with #1549 70 KB. The anchors, the stripes and the
-  table of open calls are the difference.
+  the shutdown holds 250 KB of its client, on master with #1549 70 KB. The anchors, the copies of the
+  connections and the table of slots are the difference.
 
 ## Pull requests of this topic
 

@@ -126,8 +126,8 @@ we learned the hard way:
 
 - Include a fixed rate far below the limit. It shows costs that a full load hides.
 - For a pull request compare it with its base, and run the base twice in each round.
-- A build can differ by up to 4% in processor time because its code lies at other addresses. Two
-  functions that nobody calls made `set` 3.8% dearer. A smaller difference needs a count of
-  instructions, or a second pair of builds with aligned functions.
+- Two builds can differ by about 4% in processor time only because their code lies at other addresses:
+  two functions that nobody calls made `set` 3.8% dearer. For a smaller difference count instructions.
+  This also holds for the older differences below 4% between two builds in these documents.
 - A load at the limit of a rule needs more rounds. `get` with 8 callers and 64 in flight showed a loss
-  of 5.7% after 5 rounds and none after 20.
+  of 5.7% after 5 rounds, 3.2% after 10, and none in a new run of 20.

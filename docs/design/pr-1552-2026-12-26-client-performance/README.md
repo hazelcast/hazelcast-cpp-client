@@ -202,8 +202,8 @@ All loads that are behind: [measurements.md](measurements.md#behind-java).
 
 Every topic names its tests. The suite of about 1,700 tests passes on the branch with
 AddressSanitizer and ThreadSanitizer. ThreadSanitizer reports a few races in the reference counting
-of `std::exception_ptr`, a kind that master has too. All 31 CI jobs passed on Linux,
-Windows and macOS before the last change, the one of the PN counter.
+of `std::exception_ptr`, a kind that master has too. All 31 CI jobs pass on Linux, Windows
+and macOS.
 Stress programs made 61.6 million calls against real members while clients shut down and members
 were killed; no call hung, was lost or ran twice. That run is of an earlier state of the branch.
 
@@ -216,7 +216,7 @@ were killed; no call hung, was lost or ran twice. That run is of an earlier stat
 | Continuations that wait for each other block the user executor | At least 8 threads, a warning in the log after 5 seconds, `boost::launch::async`, the manual |
 | Values such as the pause of 8 µs, 16 responses for each read, 85% for a busy reading thread and 3 connections for each write thread come from our hosts | The pause turns itself off with late timers. The others are constants |
 | More code: queues, meters, tables, a map | Each part has unit tests without a member. A part that does not pay for itself can be left out, see [split.md](split.md) |
-| A response thread stays awake after a busy moment and uses up to a whole processor | The reading thread [tries to take the work back](delivering-responses.md#key-decisions) after a second. The state still begins, in about 1 of 10 to 20 runs of `set` with 32 callers, and then mostly lasts about a second |
+| A response thread stays awake after a busy moment and uses up to a whole processor | The reading thread [tries to take the work back](delivering-responses.md#key-decisions) after a second. The state still begins, in about 1 of 10 to 20 runs of `set` with 32 callers. It then lasted 1 to 5 seconds, not to the end of the run |
 | Something goes wrong in production | `response.thread.dynamic=false` gives the responses back to the response threads, `boost::launch::async` gives a continuation its own thread, both as on master. The write path and the near cache have no switch |
 | Only on Linux: the sleep on a futex, the 8 µs pause, the count of cores by affinity and quota, the end of the awake wait on a full host | Other systems use the condition variable, no pause, the cores of the host. Where a system does not tell the processor time of a thread, response threads deliver under load |
 | Speed on ARM, Windows and virtual machines | Not measured |
