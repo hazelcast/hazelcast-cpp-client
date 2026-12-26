@@ -1,0 +1,125 @@
+# Measurements
+
+## Method
+
+| | |
+|---|---|
+| Client host | 40 hardware threads, two sockets, fixed clock, nothing else running. In the tables "40" means that the client may use all of them, "8" that it is bound to 8. The two are different hosts with the same processors |
+| Members | 3, each on a host of its own, version 5.7 (Enterprise for "40") |
+| Clients | C++ of master (411e9b7da), C++ with this design, Java client 5.7.1 Enterprise ("40") and 5.7.0 ("8") on OpenJDK 21 |
+| Build | Release, GCC 13, Boost 1.83, allocator of glibc, Linux 6.8 |
+| Data | 100,000 keys, values of 512 bytes if the table says nothing else |
+| Rounds | 5 rounds of 6 seconds for each load and client, after a warm-up of 3 seconds (Java 5). 10 rounds for `get_map()` and the values of a replicated map. The order of the clients changes in each round. Figures are medians |
+| Processor time | User and system time of the whole client process, divided by its calls |
+| Spread | How far the rounds of a client differ. A smaller difference between two clients is no result |
+
+**What to read carefully.** The final tables compare the finished design. The gains of single changes in
+the topic documents are older: they compare a state with and without one change, mostly with each
+program run twice in a round, and they do not add up. Some come from a host with 24 hardware threads
+and two members, whose clock follows the load; the text says so. Profiles and hardware counters ran
+apart from the measurements, because they cost processor time themselves.
+
+## Final figures
+
+"Java" is calls per second and µs of processor time for each call. The other columns are changes, first
+of the calls, then of the time. The number after the load is the number of callers.
+
+| Load | 40: Java | against master | against Java | 8: Java | against master | against Java |
+|---|---|---|---|---|---|---|
+| get, 1 | 2.8K, 69.5 | +46%, -68% | +7%, -23% | 2.8K, 69.2 | +32%, -51% | +1%, -8% |
+| get, 32 | 304K, 21.6 | +53%, -72% | +4%, -22% | 283K, 16.2 | +112%, -68% | +14%, -10% |
+| get, 128 | 657K, 18 | +223%, -74% | +22%, -14% | 522K, 12.3 | +256%, -72% | +16%, -6% |
+| put, 1 | 1.7K, 115.7 | +41%, -60% | +8%, -15% | 1.7K, 101.3 | +36%, -54% | +13%, -13% |
+| put, 32 | 193K, 30 | +37%, -68% | +5%, -25% | 187K, 21.3 | +56%, -63% | +6%, -8% |
+| put, 128 | 443K, 22.5 | +194%, -71% | +12%, -13% | 421K, 14.1 | +197%, -71% | +6%, -4% |
+| get of 1 KB, 32 | 290K, 22.6 | +61%, -75% | +7%, -26% | 269K, 17 | +129%, -71% | +16%, -12% |
+| get of 10 KB, 32 | 182K, 39.9 | +74%, -82% | +9%, -29% | 127K, 28.9 | +190%, -81% | +39%, -22% |
+| put of 10 KB, 32 | 102K, 55.8 | +49%, -82% | +8%, -32% | 83K, 39.8 | +122%, -81% | +16%, -24% |
+| get, 8 callers, 64 in flight each | 760K, 18 | +430%, -89% | +77%, -64% | 844K, 7.4 | +656%, -89% | +68%, -43% |
+| put, 8 callers, 64 in flight each | 617K, 19.8 | +351%, -87% | +26%, -56% | 580K, 10.2 | +384%, -85% | +34%, -36% |
+| get, 32, at 25,000 per second | 25K, 58.6 | time -51% | time -33% | 25K, 38.7 | time -55% | time -35% |
+| put, 32, at 25,000 per second | 25K, 69.9 | time -49% | time -31% | 25K, 49.5 | time -55% | time -37% |
+| get_all of 10 keys, 32 | 118K, 89.7 | +389%, -89% | -1%, -19% | 100K, 55.4 | +615%, -89% | +17%, -15% |
+| put_all of 10 entries, 32 | 64K, 182 | +275%, -83% | +16%, -47% | 57K, 99.7 | +309%, -83% | +22%, -34% |
+| get with then(), 32 | 258K, 46 | +688%, -92% | +22%, -58% | 204K, 27.8 | +598%, -88% | +52%, -41% |
+| pipelining, 200 gets, 1 | 1.4K, 4861.2 | +399%, -89% | +4%, -63% | 1.3K, 3094.2 | +281%, -87% | +11%, -55% |
+| map values, 32 | 111K, 42 | +28%, -77% | +1%, -28% | 102K, 31.2 | +61%, -79% | +10%, -33% |
+| list get, 32 | 295K, 14.8 | +51%, -72% | +1%, -1% | 296K, 13.6 | +96%, -69% | +8%, -14% |
+| queue offer or poll, 32 | 214K, 24.7 | +39%, -69% | +6%, -17% | 211K, 18.5 | +67%, -64% | +9%, -4% |
+| replicated map get, 32 | 292K, 22.9 | +58%, -75% | +7%, -28% | 285K, 15.9 | +119%, -69% | +11%, -7% |
+| executor, key owner, 32 | 244K, 35.6 | +40%, -68% | +12%, -46% | 205K, 26.7 | +73%, -61% | +31%, -36% |
+| near cache hit, 32 | 46.9M, 0.7 | 55 times, -98% | +29%, -29% | 13.9M, 0.6 | 13 times, -92% | +53%, -33% |
+| near cache miss, 32 | 200K, 37.4 | 81 times, -95% | +27%, -27% | 230K, 24.8 | 77 times, -96% | +16%, -22% |
+| near cache, 10% writes, 32 | 1.1M, 7.3 | +90%, -80% | 0%, -18% | 1.0M, 5.2 | +149%, -71% | +8%, -8% |
+
+All 106 loads together. For six there is no comparison of calls with Java: three run at a set rate, three
+exist only in the C++ program. One load is compared with two forms of the Java program.
+
+| | 40 | 8 |
+|---|---|---|
+| Calls against Java, median | +7%, ahead in 89 of 101 | +10%, ahead in 95 of 101 |
+| Time against Java, median | -22%, less in 101 of 104 | -12%, less in 100 of 104 |
+| Calls against master, median | 1.9 times | 2.3 times |
+| Time against master, median | -72% | -70% |
+| Behind master by more than the spread | none | none |
+
+Master gave no result for one load on "40", a near cached `get_all` with half of its keys cached. The
+largest loss against master inside the spread is reading the values of a replicated map: -10%, spread 16%.
+
+CP, SQL and others, 32 callers, 40 hardware threads, 5 rounds, measured later with the same method:
+
+| Load | Master against Java | This design against Java |
+|---|---|---|
+| SQL: `SELECT` by key | -56%, +396% | +3%, -17% |
+| SQL: 200 rows in pages | -39%, +187% | +3%, -16% |
+| SQL: `UPDATE` by key | -7%, +81% | +3%, -27% |
+| Atomic long, get | -8%, +66% | -2%, -48% |
+| Fenced lock, lock and unlock | -26%, +86% | +1%, -44% |
+| Semaphore, acquire and release | -26%, +297% | -1%, -25% |
+| Latch, count down | -7%, +106% | 0%, -30% |
+| Transaction with a queue | fails, see #1506 | +21%, -29% |
+| Transaction with a map | fails, see #1506 | +4%, -26% |
+| Continuation that nobody waits for, `launch::sync` | not in this run | +9%, -33% |
+| The same without a policy | not in this run | +8%, -29% |
+
+The last two rows have 4 callers with 64 `get` calls in flight each, and 8 rounds.
+
+## Behind Java
+
+Loads whose median is behind, in calls or in processor time. **Bold** is more than the spread.
+
+| Load, callers | Cores | Calls | Time | Spread of the calls |
+|---|---|---|---|---|
+| **`get_map()` of a map that exists, 32** | 40 | -66% | 3 times | 5% |
+| | 8 | -68% | 2 times | 3% |
+| **Topic publish, 128** | 40 | -20% | +8% | 14% |
+| **`execute_on_keys()`, 32** | 8 | -1.9% | -39% | 1.4% |
+| the same | 40 | -1.6% | -39% | 5% |
+| Ringbuffer add, 128 | 40 | -7% | +3% | 35% |
+| Set contains, 128 | 40 | -3% | -3% | 22% |
+| PN counter add, 32 | 40, 8 | -2% | -22%, -25% | 14%, 4% |
+| Replicated map with near cache, 10% writes, 32 | 8 | -1% | -5% | 4% |
+| Map size, 32 | 8 | -1% | -27% | 3% |
+| Map entries, 128; ringbuffer add_all, 32; get_all of 10 keys, 32 | 40 | -1% | -19% to -38% | 5% to 30% |
+| List set, 32 | 8 | -1% | -1% | 18% |
+| Map clear, 32; replicated map put_all, 32 | 40 | 0% | -28%, -15% | 2% to 7% |
+| **Map remove, 128** | 8 | +7% | +2.6% | 3% |
+| `put_if_absent()`, 128 | 8 | +4% | +1% | 3% |
+| PN counter get, 32 (later series, 6 rounds) | 40 | -12% and -16% | -22% | two runs of one build |
+| Flake id, 32 | 40 | +13% | 5.5 times | not computed |
+| CP: try_lock, atomic get, set and increment, semaphore, 32 | 40 | -1% to -3% | -25% to -48% | not computed |
+
+One load is left out: `get` with one caller and 32 calls in flight, 40 hardware threads. Its median in the
+final run is 20% behind (spread 31%), because 3 of 5 rounds were slow. In 25 later rounds no slow one came
+back, and the medians were 8 and 11% ahead. We do not know what disturbed the three rounds.
+
+**Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state
+([tls.md](tls.md) has older figures).
+
+## How to repeat it
+
+The method above is the recipe. Our two benchmark programs are not in this repository. Points that
+we learned the hard way:
+
+- Include a fixed rate far below the limit. It shows costs that a full load hides.
+- For a pull request compare it with its base, and run the base twice in each round.
