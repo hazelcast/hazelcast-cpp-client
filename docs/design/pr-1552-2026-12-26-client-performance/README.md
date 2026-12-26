@@ -187,9 +187,10 @@ continuation runs it. Each topic links the Java classes.
 
 - **`get_map()` of a map that exists:** 99 million per second with 32 callers, Java 293. Keep the
   map in a variable. The cause is the mutex in `boost::shared_future::get()`.
-- **`pn_counter::get()`:** 13% fewer calls with 32 callers, for 13% less processor time. With 128
-  callers 6% fewer calls for 14% more.
-- **Flake ids:** 13% more ids per second, for more than 5 times the processor time.
+- **`pn_counter::get()`, 32 callers, 40 hardware threads:** 12 to 16% fewer calls for 22% less
+  processor time. On 8 it is level, and with 128 callers it is ahead on both.
+- **Flake ids, 32 callers that never pause:** 13% more ids per second, for more than 5 times the
+  processor time. We keep that [on purpose](structures.md#key-decisions).
 - **`topic.publish()`, 128 callers, 40 hardware threads:** 20% behind in the median. Both clients
   run on two levels there and are equal on the upper one. We do not know the cause.
 - **An older host** with 24 hardware threads: `get` with 128 callers 4 to 6% behind for 6 to 12%

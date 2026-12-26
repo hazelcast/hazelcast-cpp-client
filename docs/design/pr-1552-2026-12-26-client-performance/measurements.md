@@ -105,8 +105,7 @@ Loads whose median is behind, in calls or in processor time. **Bold** is more th
 | Map clear, 32; replicated map put_all, 32 | 40 | 0% | -28%, -15% | 2% to 7% |
 | **Map remove, 128** | 8 | +7% | +2.6% | 3% |
 | `put_if_absent()`, 128 | 8 | +4% | +1% | 3% |
-| PN counter get, 32 | 40 | -13% | -13% | not computed |
-| PN counter get, 128 | 40 | -6% | +14% | not computed |
+| PN counter get, 32 (later series, 6 rounds) | 40 | -12% and -16% | -22% | two runs of one build |
 | Flake id, 32 | 40 | +13% | 5.5 times | not computed |
 | CP: try_lock, atomic get, set and increment, semaphore, 32 | 40 | -1% to -3% | -25% to -48% | not computed |
 

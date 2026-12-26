@@ -1,6 +1,6 @@
 # The split into pull requests
 
-37 pull requests, about 17,900 changed lines of product code and 12,500 of tests. The numbers give the order
+37 pull requests, about 18,200 changed lines of product code and 12,500 of tests. The numbers give the order
 of merging.
 
 **All sizes are estimates.** We gave each line of the final difference to the commit that wrote it,
@@ -71,7 +71,7 @@ and 37 are not in the picture.*
 | 23 | Read the results of a transaction where the caller asks | 215 | 21 | #1506, #1532 | [values](reading-values.md) |
 | 24 | Complete the calls of the executor service where the response arrives | 140 | 10 | #1544, #1545 | [structures](structures.md) |
 | 25 | Complete the calls of the CP atomics and the latch where the response arrives | 555 | 10 | #1523, #1528, #1537 | [structures](structures.md) |
-| 26 | Handle the responses of a PN counter where they arrive | 570 | 12 | #1532, #1538, #1544 | [structures](structures.md) |
+| 26 | Handle the responses of a PN counter where they arrive | 850 | 12 | #1532, #1538, #1544 | [structures](structures.md) |
 | 27 | Handle the responses of the fenced lock and the semaphore where they arrive | 760 | 6, 26 | #1516, #1523, #1538, #1541, #1542 | [structures](structures.md) |
 | 28 | Hand a batch of flake ids to the waiting callers directly | 290 | 12 | #1522, #1532 | [structures](structures.md) |
 | 29 | Give the events that arrive together to the listeners in one task | 170 | - | #1529 | [responses](delivering-responses.md) |
@@ -93,7 +93,7 @@ and 37 are not in the picture.*
    them.
 3. **About 1,000 lines is the upper end,** and above 600 there is a reason:
    removed or moved lines (3, 22, 30, 32), one change repeated (21), or a class that means nothing without
-   its user (8, 9, 12, 19). PR 20 and 27 hold parts that could stand alone: 20 because one measurement
+   its user (8, 9, 12, 19, 26). PR 20 and 27 hold parts that could stand alone: 20 because one measurement
    judges them, 27 because the lock and the semaphore take the same change.
 4. **Each one is measured on its base before it is opened.** Nearly all gains in these documents were
    measured on the branch, on top of other changes.
