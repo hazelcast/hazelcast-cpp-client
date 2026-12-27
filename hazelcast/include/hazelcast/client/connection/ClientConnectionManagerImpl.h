@@ -240,8 +240,9 @@ private:
             return;
         }
 
-        static thread_local std::random_device rd;
-        static thread_local std::mt19937 gen(rd());
+        // A small generator: every thread of the process has room for a
+        // thread_local object, also the threads which never come here
+        static thread_local std::minstd_rand gen{ std::random_device{}() };
 
         std::shuffle(member_addresses.begin(), member_addresses.end(), gen);
     }
