@@ -39,6 +39,19 @@ jobs:
           - toggle: ON
             name: SSL
 
+        # A future of an empty optional fails an assertion with Boost 1.91 and
+        # later, unless the client avoids it: only a Debug build finds that.
+        include:
+          - boost:
+              version: 1.93.0
+            build_type: Debug
+            shared_libs:
+              toggle: OFF
+              name: Static
+            with_openssl:
+              toggle: ON
+              name: SSL
+
     runs-on: ubuntu-latest
     permissions:
       id-token: write
