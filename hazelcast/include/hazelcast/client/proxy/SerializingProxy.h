@@ -74,6 +74,12 @@ protected:
       protocol::ClientMessage& request,
       boost::uuids::uuid uuid);
 
+    /// For a call that this thread waits for, @see
+    /// ClientInvocation::invoke_for_client
+    boost::future<protocol::ClientMessage> invoke_for_client(
+      protocol::ClientMessage& request,
+      int partition_id = -1);
+
     int get_partition_id(const serialization::pimpl::data& key);
 
     template<typename T>

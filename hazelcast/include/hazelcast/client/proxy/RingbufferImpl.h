@@ -15,6 +15,9 @@
  */
 #pragma once
 
+#include <atomic>
+#include <memory>
+
 #include "hazelcast/client/protocol/codec/codecs.h"
 #include "hazelcast/client/proxy/PartitionSpecificClientProxy.h"
 #include "hazelcast/util/Preconditions.h"
@@ -226,8 +229,9 @@ protected:
              "max_count (%1%) should be equal or larger than min_count(%2%)") %
            max_count % min_count)
             .str());
+        int64_t capacity = 0;
         try {
-            capacity().get();
+            capacity = wait_for_capacity();
         } catch (exception::iexception&) {
             // in case of exception return the exception via future to behave
             // consistently to member
@@ -241,7 +245,6 @@ protected:
             }
         }
 
-        auto capacity = buffer_capacity_.get();
         util::Preconditions::check_true(
           max_count <= capacity,
           (boost::format("the max_count(%1%) should be smaller than or equal "
@@ -268,6 +271,25 @@ private:
                   << "sequence can't be smaller than 0, but was: " << sequence)
               .build();
         }
+    }
+
+    /// For the reads, 0 if not known yet. Shared by the copies.
+    std::shared_ptr<std::atomic<int64_t>> known_capacity_{
+        std::make_shared<std::atomic<int64_t>>(0)
+    };
+
+    /// capacity() needs a user thread, and this can be the last one
+    int64_t wait_for_capacity()
+    {
+        int64_t capacity = *known_capacity_;
+        if (capacity == 0) {
+            auto request =
+              protocol::codec::ringbuffer_capacity_encode(get_name());
+            capacity =
+              decode<int64_t>(invoke_for_client(request, partition_id_)).get();
+            *known_capacity_ = capacity;
+        }
+        return capacity;
     }
 };
 } // namespace proxy

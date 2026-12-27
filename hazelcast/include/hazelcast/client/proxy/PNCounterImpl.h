@@ -239,8 +239,16 @@ protected:
     std::vector<member> get_replica_addresses(
       const std::unordered_set<member>& excluded_members);
 
+    /**
+     * Excludes the last target and chooses another one.
+     *
+     * @param excluded_addresses the targets that failed so far. The caller has
+     *                           to pass them on to the next call, or the call
+     *                           goes round the replicas without an end.
+     * @return a CRDT replica address or {@code null} if all were tried
+     */
     boost::shared_ptr<member> try_choose_a_new_target(
-      std::shared_ptr<std::unordered_set<member>> excluded_addresses,
+      std::shared_ptr<std::unordered_set<member>>& excluded_addresses,
       boost::shared_ptr<member> last_target,
       const exception::hazelcast_& last_exception);
 

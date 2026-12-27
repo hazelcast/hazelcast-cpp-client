@@ -135,13 +135,18 @@ sql_service::execute(const sql_statement& statement)
 
 boost::future<void>
 sql_service::close(const std::shared_ptr<connection::Connection>& connection,
-                   impl::query_id id)
+                   impl::query_id id,
+                   bool for_client)
 {
     auto close_message = protocol::codec::sql_close_encode(id);
 
     auto invocation = spi::impl::ClientInvocation::create(
       client_context_, close_message, "", connection);
-    return invocation->invoke().then(
+    auto response =
+      for_client ? invocation->invoke_for_client() : invocation->invoke();
+    // Without a policy it could run on a thread that nobody waits for
+    return response.then(
+      boost::launch::sync,
       [this, connection](boost::future<protocol::ClientMessage> f) {
           try {
               f.get();
@@ -900,6 +905,12 @@ operator!=(const sql_result::row_iterator_sync& x,
 boost::future<void>
 sql_result::close()
 {
+    return close(false);
+}
+
+boost::future<void>
+sql_result::close(bool for_client)
+{
     if (closed_) {
         return boost::make_ready_future();
     }
@@ -917,7 +928,7 @@ sql_result::close()
     };
 
     try {
-        auto f = service_->close(connection_, query_id_);
+        auto f = service_->close(connection_, query_id_, for_client);
 
         release_resources();
 
@@ -955,7 +966,8 @@ sql_result::row_metadata() const
 sql_result::~sql_result()
 {
     try {
-        close().get();
+        // It can be dropped on the last user thread
+        close(true).get();
     } catch (...) {
         // ignore
         HZ_LOG(client_context_->get_logger(),

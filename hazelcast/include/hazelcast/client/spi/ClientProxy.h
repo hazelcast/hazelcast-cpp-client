@@ -97,8 +97,11 @@ public:
      *  Internal API.
      * Destroys the remote distributed object counterpart of this proxy by
      * issuing the destruction request to the cluster.
+     *
+     * @param for_client a thread of the client waits for the result, @see
+     * ClientInvocation::invoke_for_client
      */
-    boost::future<void> destroy_remotely();
+    boost::future<void> destroy_remotely(bool for_client = false);
 
     /**
      * Internal API.
