@@ -62,7 +62,7 @@ public:
      *
      * @see #clear()
      */
-    boost::future<protocol::ClientMessage> evict_all();
+    virtual boost::future<protocol::ClientMessage> evict_all();
 
     /**
      * Removes the specified entry listener
@@ -96,7 +96,7 @@ public:
      * Removes all of the mappings from this map (optional operation).
      * The map will be empty after this call returns.
      */
-    boost::future<protocol::ClientMessage> clear_data();
+    virtual boost::future<protocol::ClientMessage> clear_data();
 
 protected:
     IMapImpl(const std::string& instance_name, spi::ClientContext* context);
@@ -250,14 +250,14 @@ protected:
     submit_to_key_data(const serialization::pimpl::data& key,
                        const serialization::pimpl::data& processor);
 
-    boost::future<EntryVector> execute_on_keys_data(
+    virtual boost::future<EntryVector> execute_on_keys_data(
       const std::vector<serialization::pimpl::data>& keys,
       const serialization::pimpl::data& processor);
 
-    boost::future<EntryVector> execute_on_entries_data(
+    virtual boost::future<EntryVector> execute_on_entries_data(
       const serialization::pimpl::data& entry_processor);
 
-    boost::future<EntryVector> execute_on_entries_data(
+    virtual boost::future<EntryVector> execute_on_entries_data(
       const serialization::pimpl::data& entry_processor,
       const serialization::pimpl::data& predicate);
 

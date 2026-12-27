@@ -251,9 +251,9 @@ protected:
 
         map->put(5, 10).get();
 
-        // 2 invalidation requests: One locally during map->put and one from
+        // 3 invalidation requests: Two locally during map->put and one from
         // server
-        ASSERT_EQ_EVENTUALLY(invalidationRequests + 2,
+        ASSERT_EQ_EVENTUALLY(invalidationRequests + 3,
                              nearCacheStatsImpl->get_invalidation_requests());
 
         ASSERT_EQ(10, (*map->get<int, int>(5).get()));

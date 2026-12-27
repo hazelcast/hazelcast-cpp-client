@@ -43,6 +43,8 @@ public:
 
     void init() override;
 
+    bool is_removed(const serialization::pimpl::data& key) override;
+
 private:
     bool cas_state(const serialization::pimpl::data& key,
                    state expect,
