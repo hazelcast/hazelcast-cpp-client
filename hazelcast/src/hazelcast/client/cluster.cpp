@@ -55,7 +55,8 @@ cluster::remove_membership_listener(boost::uuids::uuid registration_id)
 }
 
 member::member()
-  : lite_member_(false)
+  : uuid_{}
+  , lite_member_(false)
   , version_{ 0, 0, 0 }
 {
 }
@@ -77,6 +78,7 @@ member::member(address member_address,
 
 member::member(address member_address)
   : address_(member_address)
+  , uuid_{}
   , lite_member_(false)
   , version_{ 0, 0, 0 }
 {

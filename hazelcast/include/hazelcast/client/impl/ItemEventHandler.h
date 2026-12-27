@@ -51,10 +51,13 @@ public:
         if (include_value_) {
             val = typed_data(std::move(*item), serialization_service_);
         }
-        auto member = cluster_service_.get_member(uuid);
+        auto m = cluster_service_.get_member(uuid);
+        if (!m.has_value()) {
+            m = member(uuid);
+        }
         item_event_type type(static_cast<item_event_type>(event_type));
         item_event itemEvent(
-          instance_name_, type, std::move(val), std::move(member).value());
+          instance_name_, type, std::move(val), std::move(m.value()));
         if (type == item_event_type::ADDED) {
             listener_.added_(std::move(itemEvent));
         } else if (type == item_event_type::REMOVED) {
