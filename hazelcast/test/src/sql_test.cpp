@@ -1712,6 +1712,54 @@ TEST_P(SqlTest, test_timestamp_with_timezone)
                  assert_entries_equal<offset_date_time>{ expecteds });
 }
 
+TEST_P(SqlTest, test_decimal)
+{
+    if (cluster_version() < member::version{ 5, 0, 0 })
+        GTEST_SKIP();
+
+    const std::unordered_map<std::string, big_decimal> expecteds{
+        { "9.25", { 925, 2 } },
+        { "-9.25", { -925, 2 } },
+        { "0", { 0, 0 } },
+        { "12E+20", { 12, -20 } },
+        { "-1E-30", { -1, 30 } },
+        { "-10000000000000000000000000000000000000007",
+          { boost::multiprecision::cpp_int(
+              "-10000000000000000000000000000000000000007"),
+            0 } },
+    };
+
+    std::string values = "(CAST(NULL AS VARCHAR))";
+    for (const auto& expected : expecteds) {
+        values += ", ('" + expected.first + "')";
+    }
+
+    // the column after the decimals tells which one is expected
+    auto result =
+      client.get_sql()
+        .execute(
+          (boost::format("SELECT CAST(v AS DECIMAL), v FROM (VALUES %1%) "
+                         "AS X(v)") %
+           values)
+            .str())
+        .get();
+
+    EXPECT_EQ(sql::sql_column_type::decimal,
+              result->row_metadata().column(0).type);
+
+    for_each_row(result,
+                 assert_row_count(expecteds.size() + 1),
+                 [&expecteds](const sql::sql_page::sql_row& row) {
+                     auto value = row.get_object<big_decimal>(0);
+                     auto text = row.get_object<std::string>(1);
+
+                     ASSERT_EQ(text.has_value(), value.has_value());
+                     if (text) {
+                         EXPECT_EQ(expecteds.at(*text), *value);
+                     }
+                 });
+}
+
 TEST_F(SqlTest, exception)
 {
     sql::sql_service service = client.get_sql();

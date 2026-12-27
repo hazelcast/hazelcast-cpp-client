@@ -515,6 +515,8 @@ public:
     typename std::enable_if<std::is_same<T, big_decimal>::value,
                             T>::type inline get()
     {
+        skip_frame_header_bytes();
+
         auto content_size = get<int32_t>();
         auto mem_ptr = rd_ptr(content_size);
         std::vector<int8_t> bytes(content_size);

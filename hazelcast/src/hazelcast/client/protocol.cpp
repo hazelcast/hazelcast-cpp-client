@@ -922,7 +922,7 @@ sql_page_codec::decode_column_values(ClientMessage& msg,
               builtin::list_cn_fixed_size_codec::decode<offset_date_time>(msg));
         case sql::sql_column_type::decimal:
             return to_vector_of_any(
-              builtin::list_cn_fixed_size_codec::decode<big_decimal>(msg));
+              msg.get<std::vector<boost::optional<big_decimal>>>());
         case sql::sql_column_type::null: {
             msg.skip_frame_header_bytes();
 
