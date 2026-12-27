@@ -169,7 +169,7 @@ public:
     boost::future<int64_t> add(const E& item,
                                rb::overflow_policy overflow_policy)
     {
-        return addData(to_data(item), overflow_policy);
+        return add_data(to_data(item), overflow_policy);
     }
 
     /**
