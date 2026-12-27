@@ -104,10 +104,17 @@ ProxyManager::init()
 void
 ProxyManager::destroy()
 {
-    std::lock_guard<std::recursive_mutex> guard(lock_);
-    for (auto& p : proxies_) {
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies = proxies_;
+    }
+    for (auto& p : proxies) {
+        if (!p.second.is_ready()) {
+            // Still being created, there is nothing to shut down
+            continue;
+        }
         try {
-            auto proxy = p.second.get();
             p.second.get()->on_shutdown();
         } catch (std::exception& se) {
             auto& lg = client_.get_logger();
@@ -120,7 +127,22 @@ ProxyManager::destroy()
                          se.what()));
         }
     }
-    shut_down_proxies_.swap(proxies_);
+}
+
+void
+ProxyManager::clear()
+{
+    proxy_map proxies;
+    {
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        proxies.swap(proxies_);
+    }
+    // Without the lock, which a creation that fails needs
+    for (auto& p : proxies) {
+        p.second.wait();
+    }
+    std::lock_guard<std::recursive_mutex> guard(lock_);
+    shut_down_proxies_.swap(proxies);
 }
 
 void
@@ -152,13 +174,28 @@ ProxyManager::destroy_proxy(ClientProxy& proxy)
 {
     DefaultObjectNamespace objectNamespace(proxy.get_service_name(),
                                            proxy.get_name());
-    std::shared_ptr<ClientProxy> registeredProxy;
+    boost::shared_future<std::shared_ptr<ClientProxy>> registered_future;
     {
         std::lock_guard<std::recursive_mutex> guard(lock_);
         auto it = proxies_.find(objectNamespace);
-        registeredProxy = it == proxies_.end() ? nullptr : it->second.get();
         if (it != proxies_.end()) {
+            registered_future = it->second;
+        }
+    }
+    std::shared_ptr<ClientProxy> registeredProxy;
+    if (registered_future.valid()) {
+        // It may still be created: without the lock, which a creation that
+        // fails needs
+        registeredProxy = registered_future.get();
+
+        std::lock_guard<std::recursive_mutex> guard(lock_);
+        auto it = proxies_.find(objectNamespace);
+        if (it != proxies_.end() && it->second.has_value() &&
+            it->second.get() == registeredProxy) {
             proxies_.erase(it);
+        } else {
+            // Another thread destroyed it meanwhile, or the client shuts down
+            registeredProxy.reset();
         }
     }
 
@@ -416,6 +453,7 @@ lifecycle_service::shutdown()
         client_context_.get_clientstatistics().shutdown();
         client_context_.get_proxy_manager().destroy();
         client_context_.get_connection_manager().shutdown();
+        client_context_.get_proxy_manager().clear();
         client_context_.get_client_cluster_service().shutdown();
         client_context_.get_invocation_service().shutdown();
         client_context_.get_client_listener_service().shutdown();
