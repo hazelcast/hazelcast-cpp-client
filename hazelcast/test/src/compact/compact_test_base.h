@@ -60,6 +60,14 @@ protected:
         }
     }
 
+    /// Another client, with so many user threads
+    static hazelcast_client connect(int user_threads)
+    {
+        auto cfg = config();
+        cfg.set_executor_pool_size(user_threads);
+        return new_client(std::move(cfg)).get();
+    }
+
     template<typename T>
     void replicate_schema()
     {
@@ -112,7 +120,6 @@ protected:
     std::unique_ptr<HazelcastServer> member_;
     std::unique_ptr<hazelcast_client> client;
 
-private:
     static client_config config()
     {
         client_config cfg;

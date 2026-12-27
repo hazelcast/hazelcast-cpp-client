@@ -276,7 +276,7 @@ ClientConnectionManagerImpl::authenticate_on_cluster(
       encode_authentication_request(client_.get_serialization_service());
     auto clientInvocation =
       spi::impl::ClientInvocation::create(client_, request, "", connection);
-    auto f = clientInvocation->invoke_urgent();
+    auto f = clientInvocation->invoke_for_client(true);
 
     struct auth_response result;
     try {

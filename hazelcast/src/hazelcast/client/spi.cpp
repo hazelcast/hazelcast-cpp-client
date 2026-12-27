@@ -1753,6 +1753,26 @@ ClientInvocation::invoke()
 }
 
 boost::future<protocol::ClientMessage>
+ClientInvocation::invoke_for_client(bool urgent)
+{
+    auto message = *client_message_.load();
+    assert(message->schemas_will_be_replicated().empty());
+    urgent_ = urgent;
+
+    auto id_seq = call_id_sequence_;
+    message->set_correlation_id(urgent ? id_seq->force_next() : id_seq->next());
+    invoke_on_selection();
+
+    auto self = shared_from_this();
+    return invocation_promise_.get_future().then(
+      boost::launch::sync,
+      [self, id_seq](boost::future<protocol::ClientMessage> f) {
+          id_seq->complete();
+          return f.get();
+      });
+}
+
+boost::future<protocol::ClientMessage>
 ClientInvocation::invoke_urgent()
 {
     assert(client_message_.load());
