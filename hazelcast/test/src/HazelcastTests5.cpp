@@ -4276,6 +4276,69 @@ protected:
 
 HazelcastServer* client_invocation_test::member_ = nullptr;
 
+// A call whose backup never acknowledges ends after the backup timeout, and the
+// task that ends it goes on with the next one.
+TEST_F(client_invocation_test, backup_timeout_ends_one_call_after_the_other)
+{
+    for (const bool fail : { false, true }) {
+        client_config cfg = get_config();
+        cfg.set_property(client_properties::OPERATION_BACKUP_TIMEOUT_MILLIS,
+                         "100");
+        cfg.set_property(
+          client_properties::FAIL_ON_INDETERMINATE_OPERATION_STATE,
+          fail ? "true" : "false");
+        // Deleted only if the calls end: a shutdown would wait for a task that
+        // is blocked.
+        auto client = new hazelcast_client(new_client(std::move(cfg)).get());
+        spi::ClientContext context{ *client };
+        auto& service = context.get_invocation_service();
+        auto connection =
+          context.get_connection_manager().get_random_connection();
+        ASSERT_TRUE(connection);
+
+        // The client itself does not use negative ids
+        for (const int64_t id : { -1, -2 }) {
+            auto request = protocol::codec::client_ping_encode();
+            request.set_correlation_id(id);
+            auto invocation = spi::impl::ClientInvocation::create(
+              context, request, "ping", connection);
+            auto result = invocation->get_promise().get_future();
+            service.register_invocation(id, invocation);
+            invocation->set_send_connection(connection);
+
+            // The response of the primary. A response has its number of backups
+            // where a request has the partition id.
+            auto response = std::make_shared<protocol::ClientMessage>(
+              protocol::codec::client_ping_encode());
+            response->set_correlation_id(id);
+            response->set_partition_id(1);
+            const auto answered = std::chrono::steady_clock::now();
+            invocation->notify(response);
+
+            ASSERT_EQ(boost::future_status::ready,
+                      result.wait_for(boost::chrono::seconds(30)))
+              << "fail " << fail << ", call " << id;
+            ASSERT_GE(std::chrono::steady_clock::now() - answered,
+                      std::chrono::milliseconds(100));
+            if (fail) {
+                ASSERT_THROW(result.get(),
+                             exception::indeterminate_operation_state);
+            } else {
+                ASSERT_NO_THROW(result.get());
+            }
+        }
+
+        // The task has ended after this
+        client->shutdown().get();
+        ASSERT_FALSE(service.get_invocation(-1));
+        ASSERT_FALSE(service.get_invocation(-2));
+
+        // A connection must not outlive its client
+        connection.reset();
+        delete client;
+    }
+}
+
 TEST_F(client_invocation_test,
        benign_double_completion_with_same_response_is_logged_at_finest)
 {
