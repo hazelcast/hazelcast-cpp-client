@@ -41,21 +41,22 @@ proxy_session_manager::proxy_session_manager(
 int64_t
 proxy_session_manager::acquire_session(const raft_group_id& group_id)
 {
-    return get_or_create_session(group_id).acquire(1);
+    return acquire_session(group_id, 1);
 }
 
 int64_t
 proxy_session_manager::acquire_session(const raft_group_id& group_id,
                                        int32_t count)
 {
-    return get_or_create_session(group_id).acquire(count);
+    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
+    return get_or_create_session(group_id, read_lock).acquire(count);
 }
 
 proxy_session_manager::session_state&
-proxy_session_manager::get_or_create_session(const raft_group_id& group_id)
+proxy_session_manager::get_or_create_session(
+  const raft_group_id& group_id,
+  boost::upgrade_lock<boost::shared_mutex>& read_lock)
 {
-    boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
-
     if (!running_) {
         BOOST_THROW_EXCEPTION(client::exception::hazelcast_instance_not_active(
           "proxy_session_manager::get_or_create_session",
@@ -171,12 +172,12 @@ proxy_session_manager::heartbeat(const raft_group_id& group_id,
 
 void
 proxy_session_manager::invalidate_session(const raft_group_id& group_id,
-                                          int64_t /* session_id */)
+                                          int64_t session_id)
 {
     {
         boost::upgrade_lock<boost::shared_mutex> read_lock(lock_);
         auto session = sessions_.find(group_id);
-        if (session != sessions_.end()) {
+        if (session != sessions_.end() && session->second.id == session_id) {
             // upgrade to write lock
             boost::upgrade_to_unique_lock<boost::shared_mutex> write_lock(
               read_lock);
