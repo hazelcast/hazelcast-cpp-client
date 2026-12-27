@@ -15,6 +15,7 @@
  */
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <ostream>
@@ -1831,6 +1832,245 @@ TEST_F(SimpleMapTest, DISABLED_testThroughput)
 }
 
 } // namespace performance
+} // namespace test
+} // namespace client
+} // namespace hazelcast
+
+namespace hazelcast {
+namespace client {
+namespace test {
+/// Calls a function of the test each time one is deserialized
+struct observed_value
+{
+    int number;
+
+    static std::function<void()>& on_read()
+    {
+        static std::function<void()> function;
+        return function;
+    }
+};
+} // namespace test
+
+namespace serialization {
+template<>
+struct hz_serializer<test::observed_value> : public custom_serializer
+{
+    static constexpr int32_t get_type_id() noexcept { return 7532; }
+
+    static void write(const test::observed_value& value,
+                      object_data_output& out)
+    {
+        out.write<int32_t>(value.number);
+    }
+
+    static test::observed_value read(object_data_input& in)
+    {
+        test::observed_value value{ in.read<int32_t>() };
+        if (test::observed_value::on_read()) {
+            test::observed_value::on_read()();
+        }
+        return value;
+    }
+};
+} // namespace serialization
+
+namespace test {
+namespace {
+constexpr int VALUES = 20;
+}
+
+class get_all_test : public ClientTest
+{
+protected:
+    get_all_test()
+      : server_(default_server_factory())
+    {
+        for (int i = 0; i < VALUES; ++i) {
+            keys_.insert(i);
+        }
+    }
+
+    ~get_all_test() override { observed_value::on_read() = nullptr; }
+
+    static hazelcast_client connect(int user_threads)
+    {
+        auto config = get_config();
+        config.set_executor_pool_size(user_threads);
+        config.add_near_cache_config(config::near_cache_config("near-cached"));
+        return new_client(std::move(config)).get();
+    }
+
+    static std::shared_ptr<imap> filled_map(hazelcast_client& client,
+                                            const std::string& name)
+    {
+        auto map = client.get_map(name).get();
+        for (int i = 0; i < VALUES; ++i) {
+            map->put(i, observed_value{ i }).get();
+        }
+        return map;
+    }
+
+    /// Whether the shutdown ends. If not, the client is never destroyed, since
+    /// its destructor would wait for ever.
+    static bool shuts_down(hazelcast_client& client)
+    {
+        if (client.shutdown().wait_for(boost::chrono::seconds(60)) ==
+            boost::future_status::ready) {
+            return true;
+        }
+        new hazelcast_client(client);
+        return false;
+    }
+
+    HazelcastServer server_;
+    std::unordered_set<int> keys_;
+};
+
+/// Runs the function on a thread that stops no test if it does not end
+template<typename F>
+std::future<void>
+run_detached(F&& function)
+{
+    std::packaged_task<void()> task(std::forward<F>(function));
+    auto future = task.get_future();
+    std::thread(std::move(task)).detach();
+    return future;
+}
+
+TEST_F(get_all_test, shutdown_waits_until_the_values_are_read)
+{
+    for (const char* name : { "plain", "near-cached" }) {
+        auto client = connect(2);
+        auto map = filled_map(client, name);
+        auto started = std::make_shared<boost::latch>(1);
+        auto shut_down = std::make_shared<boost::latch>(1);
+        auto read = std::make_shared<std::atomic<int>>(0);
+        observed_value::on_read() = [=]() {
+            if (*read == 0) {
+                started->count_down();
+                // A shutdown that waits for this value has to go on in the end
+                shut_down->wait_for(boost::chrono::seconds(3));
+            }
+            ++*read;
+        };
+
+        auto values = map->get_all<int, observed_value>(keys_);
+        ASSERT_OPEN_EVENTUALLY(*started);
+        ASSERT_TRUE(shuts_down(client));
+        int read_at_shutdown = *read;
+        shut_down->count_down();
+
+        // The client is still there, so this fails without the use of freed
+        // memory
+        ASSERT_EQ(boost::future_status::ready,
+                  values.wait_for(boost::chrono::seconds(60)));
+        ASSERT_EQ(VALUES, read_at_shutdown) << name;
+        ASSERT_EQ(static_cast<size_t>(VALUES), values.get().size());
+        observed_value::on_read() = nullptr;
+    }
+}
+
+TEST_F(get_all_test, ends_when_the_client_is_shut_down)
+{
+    auto client = connect(1);
+    auto map = filled_map(client, "plain");
+    auto release = std::make_shared<boost::latch>(1);
+    // Until this ends no response is handled
+    spi::ClientContext(client)
+      .get_client_execution_service()
+      .get_user_executor()
+      .submit([release]() { release->wait(); });
+
+    auto values =
+      std::make_shared<boost::future<std::unordered_map<int, observed_value>>>(
+        map->get_all<int, observed_value>(keys_));
+    auto open_at_shutdown = std::make_shared<std::atomic<bool>>(false);
+    // Sent when the connections are closed, just before the user threads end
+    client.add_lifecycle_listener(lifecycle_listener().on_shutdown([=]() {
+        *open_at_shutdown = !values->is_ready();
+        release->count_down();
+    }));
+    ASSERT_TRUE(shuts_down(client));
+
+    ASSERT_TRUE(*open_at_shutdown);
+    ASSERT_EQ(boost::future_status::ready,
+              values->wait_for(boost::chrono::seconds(60)));
+    try {
+        ASSERT_EQ(static_cast<size_t>(VALUES), values->get().size());
+    } catch (exception::hazelcast_client_not_active&) {
+        // If the connection was closed before the responses came
+    }
+}
+
+TEST_F(get_all_test, needs_no_second_user_thread)
+{
+    auto client = connect(1);
+    auto map = filled_map(client, "plain");
+
+    // Sent by the only thread that can handle the responses
+    auto keys = keys_;
+    auto& user_executor = spi::ClientContext(client)
+                            .get_client_execution_service()
+                            .get_user_executor();
+    auto values = boost::async(user_executor, [map, keys]() {
+                      return map->get_all<int, observed_value>(keys);
+                  }).unwrap();
+
+    if (values.wait_for(boost::chrono::seconds(60)) !=
+        boost::future_status::ready) {
+        // The shutdown would wait for the blocked thread for ever, so this
+        // client is never shut down
+        new hazelcast_client(client);
+        FAIL() << "get_all() blocks the user thread";
+    }
+    ASSERT_EQ(static_cast<size_t>(VALUES), values.get().size());
+    ASSERT_TRUE(shuts_down(client));
+}
+
+TEST_F(get_all_test,
+       fails_when_the_client_was_shut_down_before_the_values_are_read)
+{
+    auto client = connect(2);
+    auto map = filled_map(client, "plain");
+    std::atomic<int> read{ 0 };
+    observed_value::on_read() = [&read]() { ++read; };
+    // The shutdown does this too, but not at a known step of the call
+    spi::ClientContext(client).get_lifetime_guard()->close();
+
+    auto values = map->get_all<int, observed_value>(keys_);
+
+    ASSERT_EQ(boost::future_status::ready,
+              values.wait_for(boost::chrono::seconds(60)));
+    ASSERT_THROW(values.get(), exception::hazelcast_client_not_active);
+    ASSERT_EQ(0, read);
+}
+
+TEST(lifetime_guard_test, close_waits_for_the_threads_inside)
+{
+    auto guard = std::make_shared<util::lifetime_guard>();
+    ASSERT_TRUE(guard->enter());
+    ASSERT_TRUE(guard->enter());
+    auto closed = run_detached([guard]() { guard->close(); });
+    // Refused as soon as the other thread has begun to close
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (guard->enter()) {
+        guard->leave();
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::yield();
+    }
+
+    guard->leave();
+    ASSERT_EQ(std::future_status::timeout,
+              closed.wait_for(std::chrono::milliseconds(200)))
+      << "one thread is still inside";
+    guard->leave();
+    ASSERT_EQ(std::future_status::ready,
+              closed.wait_for(std::chrono::seconds(60)));
+    ASSERT_FALSE(guard->enter());
+    // Again, by the end of a client that was shut down
+    guard->close();
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast

@@ -24,6 +24,10 @@
 namespace hazelcast {
 class logger;
 
+namespace util {
+class lifetime_guard;
+} // namespace util
+
 namespace cp {
 namespace internal {
 namespace session {
@@ -145,6 +149,8 @@ public:
     client::impl::statistics::Statistics& get_clientstatistics();
 
     spi::impl::listener::cluster_view_listener& get_cluster_view_listener();
+
+    const std::shared_ptr<util::lifetime_guard>& get_lifetime_guard() const;
 
     boost::uuids::uuid random_uuid();
 

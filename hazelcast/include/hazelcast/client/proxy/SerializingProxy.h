@@ -15,12 +15,15 @@
  */
 #pragma once
 
+#include <memory>
 #include <unordered_map>
 #include <boost/thread/future.hpp>
 
 #include "hazelcast/client/serialization/serialization.h"
 #include "hazelcast/client/protocol/ClientMessage.h"
 #include "hazelcast/client/entry_view.h"
+#include "hazelcast/util/finally.h"
+#include "hazelcast/util/lifetime_guard.h"
 
 namespace hazelcast {
 namespace client {
@@ -76,6 +79,9 @@ protected:
 
     int get_partition_id(const serialization::pimpl::data& key);
 
+    /// For the threads that the shutdown of the client does not wait for
+    std::shared_ptr<util::lifetime_guard> client_guard() const;
+
     template<typename T>
     serialization::pimpl::data to_data(const T* object)
     {
@@ -92,23 +98,36 @@ protected:
     inline boost::future<std::unordered_map<K, V>> to_object_map(
       std::vector<boost::future<EntryVector>>& futures)
     {
+        // The continuation runs on a detached thread of when_all, which can go
+        // on when the client is gone
+        auto guard = client_guard();
+        auto& service = serialization_service_;
         return boost::when_all(futures.begin(), futures.end())
-          .then(boost::launch::sync,
-                [this](
-                  boost::future<boost::csbl::vector<boost::future<EntryVector>>>
-                    results_data) {
-                    std::unordered_map<K, V> result;
-                    for (auto& entryVectorFuture : results_data.get()) {
-                        for (auto& entry : entryVectorFuture.get()) {
-                            auto val = to_object<V>(entry.second);
-                            // it is guaranteed that all values are non-null
-                            assert(val.has_value());
-                            result.emplace(to_object<K>(entry.first).value(),
-                                           std::move(val.value()));
-                        }
+          .then(
+            boost::launch::sync,
+            [guard, &service](
+              boost::future<boost::csbl::vector<boost::future<EntryVector>>>
+                results_data) {
+                if (!guard->enter()) {
+                    BOOST_THROW_EXCEPTION(
+                      exception::hazelcast_client_not_active(
+                        "SerializingProxy::to_object_map",
+                        "Client is shut down"));
+                }
+                util::finally leave([&guard]() { guard->leave(); });
+                std::unordered_map<K, V> result;
+                for (auto& entryVectorFuture : results_data.get()) {
+                    for (auto& entry : entryVectorFuture.get()) {
+                        auto val = service.template to_object<V>(entry.second);
+                        // it is guaranteed that all values are non-null
+                        assert(val.has_value());
+                        result.emplace(
+                          service.template to_object<K>(entry.first).value(),
+                          std::move(val.value()));
                     }
-                    return result;
-                });
+                }
+                return result;
+            });
     }
 
     template<typename T>
