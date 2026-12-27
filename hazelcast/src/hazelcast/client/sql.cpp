@@ -853,12 +853,20 @@ sql_result::row_iterator_sync::timeout() const
     return iterator_.timeout();
 }
 
+void
+sql_result::row_iterator_sync::skip_empty_pages() const
+{
+    // only the first row of a page can be missing
+    while (row_idx_ == 0 && iterator_ != page_iterator_sync{} &&
+           iterator_->rows().empty()) {
+        ++iterator_;
+    }
+}
+
 const sql_page::sql_row&
 sql_result::row_iterator_sync::operator*() const
 {
-    while (iterator_->rows().empty()) {
-        ++iterator_;
-    }
+    skip_empty_pages();
 
     return iterator_->rows().at(row_idx_);
 }
@@ -872,7 +880,11 @@ sql_result::row_iterator_sync::operator->() const
 sql_result::row_iterator_sync&
 sql_result::row_iterator_sync::operator++()
 {
-    ++row_idx_;
+    // An empty page has no row to leave. If the next page does not arrive in
+    // time, the iterator stays as it was.
+    if (iterator_ != page_iterator_sync{} && !iterator_->rows().empty()) {
+        ++row_idx_;
+    }
 
     while (iterator_ != page_iterator_sync{} &&
            row_idx_ >= iterator_->rows().size()) {
@@ -887,6 +899,10 @@ bool
 operator==(const sql_result::row_iterator_sync& x,
            const sql_result::row_iterator_sync& y)
 {
+    // an empty first page does not tell if there is a row
+    x.skip_empty_pages();
+    y.skip_empty_pages();
+
     return x.iterator_ == y.iterator_;
 }
 
