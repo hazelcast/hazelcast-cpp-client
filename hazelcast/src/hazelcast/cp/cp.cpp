@@ -728,55 +728,55 @@ fenced_lock::try_lock_and_get_fence()
 boost::future<int64_t>
 fenced_lock::try_lock_and_get_fence(std::chrono::milliseconds timeout)
 {
-    auto thread_id = util::get_current_thread_id();
-    auto invocation_uid = get_context().random_uuid();
+    return try_lock_and_get_fence(
+      util::get_current_thread_id(), get_context().random_uuid(), timeout);
+}
 
-    auto do_try_lock_once = [=]() {
-        using namespace std::chrono;
-        auto start = steady_clock::now();
-        auto session_id = session_manager_.acquire_session(group_id_);
-        verify_locked_session_id_if_present(thread_id, session_id, true);
-        return do_try_lock(session_id, thread_id, invocation_uid, timeout)
-          .then(boost::launch::sync, [=](boost::future<int64_t> f) {
-              try {
-                  auto fence = f.get();
-                  if (fence != INVALID_FENCE) {
-                      locked_session_ids_.put(
-                        thread_id, std::make_shared<int64_t>(session_id));
-                      return std::make_pair(fence, false);
-                  } else {
-                      release_session(session_id);
-                  }
-                  return std::make_pair(fence, false);
-              } catch (client::exception::session_expired&) {
-                  invalidate_session(session_id);
-                  verify_no_locked_session_id_present(thread_id);
-                  auto timeout_left = timeout - (steady_clock::now() - start);
-                  if (timeout_left.count() <= 0) {
-                      return std::make_pair(INVALID_FENCE, false);
-                  }
-                  return std::make_pair(INVALID_FENCE, false);
-              } catch (client::exception::wait_key_cancelled&) {
-                  release_session(session_id);
-                  return std::make_pair(INVALID_FENCE, false);
-              } catch (...) {
-                  release_session(session_id);
-                  throw;
-              }
-          });
-    };
+boost::future<int64_t>
+fenced_lock::try_lock_and_get_fence(int64_t thread_id,
+                                    boost::uuids::uuid invocation_uid,
+                                    std::chrono::milliseconds timeout)
+{
+    using namespace std::chrono;
+    auto start = steady_clock::now();
+    auto session_id = session_manager_.acquire_session(group_id_);
+    verify_locked_session_id_if_present(thread_id, session_id, true);
+    return do_try_lock(session_id, thread_id, invocation_uid, timeout)
+      .then(boost::launch::sync,
+            [=](boost::future<int64_t> f) -> boost::future<int64_t> {
+                try {
+                    auto fence = f.get();
+                    if (fence != INVALID_FENCE) {
+                        locked_session_ids_.put(
+                          thread_id, std::make_shared<int64_t>(session_id));
+                    } else {
+                        release_session(session_id);
+                    }
+                    return boost::make_ready_future(fence);
+                } catch (client::exception::session_expired&) {
+                    invalidate_session(session_id);
+                    verify_no_locked_session_id_present(thread_id);
+                } catch (client::exception::wait_key_cancelled&) {
+                    release_session(session_id);
+                    return boost::make_ready_future(int64_t(INVALID_FENCE));
+                } catch (...) {
+                    release_session(session_id);
+                    throw;
+                }
 
-    return do_try_lock_once().then(
-      boost::launch::sync, [=](boost::future<std::pair<int64_t, bool>> f) {
-          auto result = f.get();
-          if (!result.second) {
-              return result.first;
-          }
-          // iterate in the user thread
-          for (result = do_try_lock_once().get(); result.second;) {
-          }
-          return result.first;
-      });
+                // The session was closed. Try again with a new one for the
+                // time that is left. The future of that call is returned, so
+                // that no thread waits for it here. This nests one more
+                // future for each closed session, not for each attempt.
+                auto elapsed =
+                  duration_cast<milliseconds>(steady_clock::now() - start);
+                if (elapsed >= timeout) {
+                    return boost::make_ready_future(int64_t(INVALID_FENCE));
+                }
+                return try_lock_and_get_fence(
+                  thread_id, invocation_uid, timeout - elapsed);
+            })
+      .unwrap();
 }
 
 boost::future<void>

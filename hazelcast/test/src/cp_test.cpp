@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+#include <chrono>
 #include <string>
 #include <memory>
+#include <thread>
 
 #include <hazelcast/client/hazelcast_client.h>
 
@@ -844,6 +846,119 @@ TEST_F(basic_lock_test,
 {
     test_when_session_closed(
       [=]() { cp_structure_->try_lock(std::chrono::seconds(1)).get(); });
+}
+
+TEST_F(basic_lock_test, test_try_lock_with_timeout_when_session_closed)
+{
+    // leaves a session in which this thread holds no lock
+    cp_structure_->lock().get();
+    cp_structure_->unlock().get();
+
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager =
+      spi::ClientContext(*client_).get_proxy_session_manager();
+    auto session_id = session_manager.get_session(group_id);
+    ASSERT_NE(
+      ::hazelcast::cp::internal::session::proxy_session_manager::NO_SESSION_ID,
+      session_id);
+    // the client learns of it when the member refuses the next call
+    close_session(group_id, session_id);
+
+    auto fence =
+      cp_structure_->try_lock_and_get_fence(std::chrono::minutes(1)).get();
+
+    ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE, fence);
+    ASSERT_TRUE(cp_structure_->is_locked_by_current_thread().get());
+    ASSERT_EQ(1, cp_structure_->get_lock_count().get());
+    auto new_session_id = session_manager.get_session(group_id);
+    ASSERT_NE(session_id, new_session_id);
+    ASSERT_EQ(
+      1, session_manager.get_session_acquire_count(group_id, new_session_id));
+
+    cp_structure_->unlock().get();
+    ASSERT_EQ(
+      0, session_manager.get_session_acquire_count(group_id, new_session_id));
+}
+
+TEST_F(basic_lock_test, test_try_lock_without_timeout_when_session_closed)
+{
+    cp_structure_->lock().get();
+    cp_structure_->unlock().get();
+
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager =
+      spi::ClientContext(*client_).get_proxy_session_manager();
+    close_session(group_id, session_manager.get_session(group_id));
+
+    // no time is left to try again
+    ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE,
+              cp_structure_->try_lock_and_get_fence().get());
+    ASSERT_FALSE(cp_structure_->is_locked().get());
+
+    ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE,
+              cp_structure_->try_lock_and_get_fence().get());
+}
+
+TEST_F(basic_lock_test, test_waiting_try_lock_when_session_closed)
+{
+    // Another client holds the lock, so the call waits and its session can be
+    // closed.
+    hazelcast_client holder(new_client(get_client_config()).get());
+    auto held_lock =
+      holder.get_cp_subsystem().get_lock(cp_structure_->get_name()).get();
+    held_lock->lock().get();
+
+    auto fence = cp_structure_->try_lock_and_get_fence(std::chrono::minutes(5));
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager =
+      spi::ClientContext(*client_).get_proxy_session_manager();
+    auto session_id = session_manager.get_session(group_id);
+    close_session(group_id, session_id);
+
+    held_lock->unlock().get();
+
+    ASSERT_EQ(boost::future_status::ready,
+              fence.wait_for(boost::chrono::seconds(120)));
+    ASSERT_NE(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
+    ASSERT_TRUE(cp_structure_->is_locked_by_current_thread().get());
+    ASSERT_EQ(1, cp_structure_->get_lock_count().get());
+    auto new_session_id = session_manager.get_session(group_id);
+    ASSERT_NE(session_id, new_session_id);
+    ASSERT_EQ(
+      1, session_manager.get_session_acquire_count(group_id, new_session_id));
+    holder.shutdown().get();
+}
+
+TEST_F(basic_lock_test,
+       test_waiting_try_lock_keeps_its_timeout_when_session_closed)
+{
+    hazelcast_client holder(new_client(get_client_config()).get());
+    auto held_lock =
+      holder.get_cp_subsystem().get_lock(cp_structure_->get_name()).get();
+    held_lock->lock().get();
+
+    auto start = std::chrono::steady_clock::now();
+    auto fence =
+      cp_structure_->try_lock_and_get_fence(std::chrono::seconds(10));
+    std::this_thread::sleep_for(std::chrono::seconds(8));
+    auto group_id = cp_structure_->get_group_id();
+    auto& session_manager =
+      spi::ClientContext(*client_).get_proxy_session_manager();
+    close_session(group_id, session_manager.get_session(group_id));
+
+    ASSERT_EQ(boost::future_status::ready,
+              fence.wait_for(boost::chrono::seconds(120)));
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    ASSERT_EQ(hazelcast::cp::fenced_lock::INVALID_FENCE, fence.get());
+    // the call went on waiting, for the time that was left and not longer
+    ASSERT_GE(elapsed_ms, 9000);
+    ASSERT_LT(elapsed_ms, 16000);
+    ASSERT_EQ(0,
+              session_manager.get_session_acquire_count(
+                group_id, session_manager.get_session(group_id)));
+    holder.shutdown().get();
 }
 
 TEST_F(basic_lock_test, test_reentrant_unlock_fails_when_session_closed)
