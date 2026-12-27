@@ -68,6 +68,14 @@ sql_service::create_query_id(
 boost::future<std::shared_ptr<sql_result>>
 sql_service::execute(const sql_statement& statement)
 {
+    // The query and its result refer to the service of the client, since they
+    // may live longer than a copy such as `auto sql = client.get_sql()`
+    auto& original =
+      client_context_.get_hazelcast_client_implementation()->get_sql();
+    if (&original != this) {
+        return original.execute(statement);
+    }
+
     using protocol::ClientMessage;
 
     auto statement_par_arg_index_ptr = statement.partition_argument_index();
