@@ -34,6 +34,9 @@ class sql_page_codec;
 }
 } // namespace codec
 } // namespace protocol
+namespace impl {
+class hazelcast_client_instance_impl;
+}
 namespace sql {
 
 /**
@@ -63,6 +66,8 @@ public:
          * column index is out of bounds
          * @throws boost::bad_any_cast if the type of the column type isn't
          * assignable to the type \codeT\endcode
+         * @throws hazelcast::client::exception::hazelcast_client_not_active if
+         * the type of the column is object and the client is destroyed
          *
          * @see row_metadata()
          * @see sql_column_metadata::type
@@ -90,6 +95,8 @@ public:
          * with the given name is not found
          * @throws boost::any_cast_exception if the type of the column type
          * isn't assignable to the type \codeT\endcode
+         * @throws hazelcast::client::exception::hazelcast_client_not_active if
+         * the type of the column is object and the client is destroyed
          *
          * @see row_metadata()
          * @see sql_row_metadata::find_column
@@ -181,8 +188,11 @@ private:
     /**
      * sets the serialization service to be used if column type is object
      * @param ss the serialization service pointer
+     * @param client the client that owns the serialization service
      */
-    void serialization_service(serialization::pimpl::SerializationService* ss);
+    void serialization_service(
+      serialization::pimpl::SerializationService* ss,
+      std::weak_ptr<client::impl::hazelcast_client_instance_impl> client);
 
     void construct_rows();
 
@@ -192,6 +202,7 @@ private:
         std::vector<column> columns_;
         std::shared_ptr<sql_row_metadata> row_metadata_;
         serialization::pimpl::SerializationService* serialization_service_;
+        std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_;
 
         template<typename T>
         boost::optional<T> get_column_value(std::size_t column_index,
@@ -211,6 +222,10 @@ private:
 
             // this is the object type, hence the value is `data`
             // and we need to de-serialize it
+            if (client_.expired()) {
+                BOOST_THROW_EXCEPTION(exception::hazelcast_client_not_active(
+                  "sql_page::get_column_value", "The client is destroyed"));
+            }
             return serialization_service_->to_object<T>(
               boost::any_cast<serialization::pimpl::data>(any_value));
         }

@@ -312,8 +312,18 @@ public:
 private:
     friend class sql_service;
 
+    /** The client may be destroyed before the result. No other member that
+     * points into the client may be used when this one is expired. A strong
+     * reference could be the last one, and would destroy the client on one of
+     * its own threads. */
+    std::weak_ptr<client::impl::hazelcast_client_instance_impl> client_;
     spi::ClientContext* client_context_;
     sql_service* service_;
+    serialization::pimpl::SerializationService* serialization_service_;
+    /** Owns the io_context that connection_ uses. Declared before it, to be
+     * destroyed after it. */
+    std::shared_ptr<connection::ClientConnectionManagerImpl>
+      connection_manager_;
     std::shared_ptr<connection::Connection> connection_;
     impl::query_id query_id_;
     int64_t update_count_;
@@ -332,6 +342,7 @@ private:
     /**
      * This is a PRIVATE API. Do NOT use it.
      *
+     * @param client The client which executed the query
      * @param client_context The client context object
      * @param service The sql service to be used
      * @param connection The connection used for the sql query
@@ -341,14 +352,16 @@ private:
      * @param first_page The first page of the sql result
      * @param cursor_buffer_size The cursor buffer size of the sql result
      */
-    sql_result(spi::ClientContext* client_context,
-               sql_service* service,
-               std::shared_ptr<connection::Connection> connection,
-               impl::query_id id,
-               int64_t update_count,
-               std::shared_ptr<sql_row_metadata> row_metadata,
-               std::shared_ptr<sql_page> first_page,
-               int32_t cursor_buffer_size);
+    sql_result(
+      std::weak_ptr<client::impl::hazelcast_client_instance_impl> client,
+      spi::ClientContext* client_context,
+      sql_service* service,
+      std::shared_ptr<connection::Connection> connection,
+      impl::query_id id,
+      int64_t update_count,
+      std::shared_ptr<sql_row_metadata> row_metadata,
+      std::shared_ptr<sql_page> first_page,
+      int32_t cursor_buffer_size);
 
 private:
     boost::future<std::shared_ptr<sql_page>> fetch_page();
