@@ -60,6 +60,10 @@ protected:
         std::unique_ptr<
           util::Iterable<EvictionCandidate<MAPKEY, MAPVALUE, A, E>>>
           samples = sampleable_evictable_store->sample(SAMPLE_COUNT);
+        if (!samples) {
+            // Another thread emptied the store
+            return 0;
+        }
         std::unique_ptr<std::vector<
           std::shared_ptr<eviction::EvictionCandidate<MAPKEY, MAPVALUE, A, E>>>>
           evictionCandidates = eviction_policy_evaluator->evaluate(*samples);
