@@ -88,27 +88,36 @@ protected:
         return to_data<T>(&object);
     }
 
+    /*
+     * The object can be gone when a call completes: the application can destroy
+     * and drop it, and it can drop a transactional one together with the
+     * context. So the functions which deserialize a result use the
+     * serialization service, which belongs to the client, and not the object.
+     */
     template<typename K, typename V>
     inline boost::future<std::unordered_map<K, V>> to_object_map(
       std::vector<boost::future<EntryVector>>& futures)
     {
+        auto& service = serialization_service_;
         return boost::when_all(futures.begin(), futures.end())
-          .then(boost::launch::sync,
-                [this](
-                  boost::future<boost::csbl::vector<boost::future<EntryVector>>>
-                    results_data) {
-                    std::unordered_map<K, V> result;
-                    for (auto& entryVectorFuture : results_data.get()) {
-                        for (auto& entry : entryVectorFuture.get()) {
-                            auto val = to_object<V>(entry.second);
-                            // it is guaranteed that all values are non-null
-                            assert(val.has_value());
-                            result.emplace(to_object<K>(entry.first).value(),
-                                           std::move(val.value()));
-                        }
+          .then(
+            boost::launch::sync,
+            [&service](
+              boost::future<boost::csbl::vector<boost::future<EntryVector>>>
+                results_data) {
+                std::unordered_map<K, V> result;
+                for (auto& entryVectorFuture : results_data.get()) {
+                    for (auto& entry : entryVectorFuture.get()) {
+                        auto val = service.template to_object<V>(entry.second);
+                        // it is guaranteed that all values are non-null
+                        assert(val.has_value());
+                        result.emplace(
+                          service.template to_object<K>(entry.first).value(),
+                          std::move(val.value()));
                     }
-                    return result;
-                });
+                }
+                return result;
+            });
     }
 
     template<typename T>
@@ -116,15 +125,17 @@ protected:
       boost::future<std::vector<serialization::pimpl::data>> f,
       std::vector<T>& elements)
     {
+        auto& service = serialization_service_;
         return f.then(
           boost::launch::sync,
           [&elements,
-           this](boost::future<std::vector<serialization::pimpl::data>> f) {
+           &service](boost::future<std::vector<serialization::pimpl::data>> f) {
               auto datas = f.get();
               auto size = datas.size();
               elements.reserve(elements.size() + size);
               for (auto& data : datas) {
-                  elements.push_back(to_object<T>(data).value());
+                  elements.push_back(
+                    service.template to_object<T>(data).value());
               }
               return size;
           });
@@ -136,9 +147,10 @@ protected:
                               query::anchor_data_list>> future,
       query::paging_predicate<K, V>& predicate)
     {
+        auto& service = serialization_service_;
         return future.then(
           boost::launch::sync,
-          [this, &predicate](
+          [&service, &predicate](
             boost::future<std::pair<std::vector<serialization::pimpl::data>,
                                     query::anchor_data_list>> f) {
               auto result = f.get();
@@ -147,7 +159,7 @@ protected:
               std::vector<K> keys;
               keys.reserve(entries.size());
               for (const auto& e : entries) {
-                  keys.emplace_back(*to_object<K>(e));
+                  keys.emplace_back(*service.template to_object<K>(e));
               }
               return keys;
           });
@@ -159,9 +171,10 @@ protected:
                               query::anchor_data_list>> future,
       query::paging_predicate<K, V>& predicate)
     {
+        auto& service = serialization_service_;
         return future.then(
           boost::launch::sync,
-          [this, &predicate](
+          [&service, &predicate](
             boost::future<std::pair<std::vector<serialization::pimpl::data>,
                                     query::anchor_data_list>> f) {
               auto result = f.get();
@@ -170,7 +183,7 @@ protected:
               std::vector<V> values;
               values.reserve(entries.size());
               for (const auto& e : entries) {
-                  values.emplace_back(*to_object<V>(e));
+                  values.emplace_back(*service.template to_object<V>(e));
               }
               return values;
           });
@@ -182,9 +195,10 @@ protected:
       boost::future<std::pair<EntryVector, query::anchor_data_list>> future,
       query::paging_predicate<K, V>& predicate)
     {
+        auto& service = serialization_service_;
         return future.then(
           boost::launch::sync,
-          [this, &predicate](
+          [&service, &predicate](
             boost::future<std::pair<EntryVector, query::anchor_data_list>> f) {
               auto result = f.get();
               predicate.set_anchor_data_list(std::move(result.second));
@@ -192,8 +206,9 @@ protected:
               std::vector<std::pair<K, V>> entries;
               entries.reserve(entries_data.size());
               for (const auto& e : entries_data) {
-                  entries.emplace_back(*to_object<K>(e.first),
-                                       *to_object<V>(e.second));
+                  entries.emplace_back(
+                    *service.template to_object<K>(e.first),
+                    *service.template to_object<V>(e.second));
               }
               return entries;
           });
@@ -203,10 +218,12 @@ protected:
     inline boost::future<boost::optional<T>> to_object(
       boost::future<boost::optional<serialization::pimpl::data>> f)
     {
+        auto& service = serialization_service_;
         return f.then(
           boost::launch::sync,
-          [this](boost::future<boost::optional<serialization::pimpl::data>> f) {
-              return to_object<T>(f.get().get_ptr());
+          [&service](
+            boost::future<boost::optional<serialization::pimpl::data>> f) {
+              return service.template to_object<T>(f.get().get_ptr());
           });
     }
 
@@ -214,9 +231,10 @@ protected:
     boost::future<boost::optional<T>> to_object(
       boost::future<serialization::pimpl::data> f)
     {
+        auto& service = serialization_service_;
         return f.then(boost::launch::sync,
-                      [this](boost::future<serialization::pimpl::data> f) {
-                          return to_object<T>(f.get());
+                      [&service](boost::future<serialization::pimpl::data> f) {
+                          return service.template to_object<T>(f.get());
                       });
     }
 
@@ -224,10 +242,12 @@ protected:
     boost::future<boost::optional<T>> to_object(
       boost::future<std::unique_ptr<serialization::pimpl::data>> f)
     {
+        auto& service = serialization_service_;
         return f.then(
           boost::launch::sync,
-          [this](boost::future<std::unique_ptr<serialization::pimpl::data>> f) {
-              return to_object<T>(f.get());
+          [&service](
+            boost::future<std::unique_ptr<serialization::pimpl::data>> f) {
+              return service.template to_object<T>(f.get());
           });
     }
 
@@ -235,15 +255,17 @@ protected:
     inline boost::future<std::vector<T>> to_object_vector(
       boost::future<std::vector<serialization::pimpl::data>> data_future)
     {
+        auto& service = serialization_service_;
         return data_future.then(
           boost::launch::sync,
-          [this](boost::future<std::vector<serialization::pimpl::data>> f) {
+          [&service](boost::future<std::vector<serialization::pimpl::data>> f) {
               auto dataResult = f.get();
               std::vector<T> result;
               result.reserve(dataResult.size());
               for (const auto& d : dataResult) {
                   // The object is guaranteed to exist (non-null)
-                  result.push_back(std::move(to_object<T>(d).value()));
+                  result.push_back(
+                    std::move(service.template to_object<T>(d).value()));
               }
               return result;
           });
@@ -253,14 +275,16 @@ protected:
     boost::future<std::unordered_map<K, boost::optional<V>>> to_object_map(
       boost::future<EntryVector> entries_data)
     {
+        auto& service = serialization_service_;
         return entries_data.then(
-          boost::launch::sync, [this](boost::future<EntryVector> f) {
+          boost::launch::sync, [&service](boost::future<EntryVector> f) {
               auto entries = f.get();
               std::unordered_map<K, boost::optional<V>> result;
               result.reserve(entries.size());
               for (const auto& e : entries) {
-                  result.insert({ std::move(to_object<K>(e.first)).value(),
-                                  to_object<V>(e.second) });
+                  result.insert(
+                    { std::move(service.template to_object<K>(e.first)).value(),
+                      service.template to_object<V>(e.second) });
               }
               return result;
           });
@@ -271,24 +295,25 @@ protected:
     to_object_entry_view(
       boost::future<boost::optional<map::data_entry_view>> data_future)
     {
+        auto& service = serialization_service_;
         return data_future.then(
           boost::launch::sync,
-          [this](boost::future<boost::optional<map::data_entry_view>> f) {
+          [&service](boost::future<boost::optional<map::data_entry_view>> f) {
               auto dataView = f.get();
               if (!dataView) {
                   return boost::optional<entry_view<K, V>>();
               }
-              return boost::make_optional(
-                entry_view<K, V>(to_object<K>(dataView->get_key()).value(),
-                                 to_object<V>(dataView->get_value()).value(),
-                                 dataView->get_cost(),
-                                 dataView->get_creation_time(),
-                                 dataView->get_expiration_time(),
-                                 dataView->get_hits(),
-                                 dataView->get_last_access_time(),
-                                 dataView->get_last_stored_time(),
-                                 dataView->get_last_update_time(),
-                                 dataView->get_version()));
+              return boost::make_optional(entry_view<K, V>(
+                service.template to_object<K>(dataView->get_key()).value(),
+                service.template to_object<V>(dataView->get_value()).value(),
+                dataView->get_cost(),
+                dataView->get_creation_time(),
+                dataView->get_expiration_time(),
+                dataView->get_hits(),
+                dataView->get_last_access_time(),
+                dataView->get_last_stored_time(),
+                dataView->get_last_update_time(),
+                dataView->get_version()));
           });
     }
 
@@ -296,16 +321,17 @@ protected:
     inline boost::future<std::vector<std::pair<K, V>>> to_entry_object_vector(
       boost::future<EntryVector> data_future)
     {
+        auto& service = serialization_service_;
         return data_future.then(
-          boost::launch::sync, [this](boost::future<EntryVector> f) {
+          boost::launch::sync, [&service](boost::future<EntryVector> f) {
               auto dataEntryVector = f.get();
               std::vector<std::pair<K, V>> result;
               result.reserve(dataEntryVector.size());
               for (const auto& e : dataEntryVector) {
                   // please note that the key and value will never be null
                   result.emplace_back(
-                    std::move(to_object<K>(e.first)).value(),
-                    std::move(to_object<V>(e.second)).value());
+                    std::move(service.template to_object<K>(e.first)).value(),
+                    std::move(service.template to_object<V>(e.second)).value());
               }
               return result;
           });

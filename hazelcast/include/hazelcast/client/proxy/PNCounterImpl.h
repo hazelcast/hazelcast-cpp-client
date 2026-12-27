@@ -30,7 +30,9 @@ class logger;
 
 namespace client {
 namespace proxy {
-class HAZELCAST_API PNCounterImpl : public ProxyImpl
+class HAZELCAST_API PNCounterImpl
+  : public ProxyImpl
+  , public std::enable_shared_from_this<PNCounterImpl>
 {
 public:
     friend std::ostream& operator<<(std::ostream& os,

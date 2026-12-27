@@ -27,7 +27,9 @@
 namespace hazelcast {
 namespace client {
 namespace proxy {
-class HAZELCAST_API ReplicatedMapImpl : public ProxyImpl
+class HAZELCAST_API ReplicatedMapImpl
+  : public ProxyImpl
+  , public std::enable_shared_from_this<ReplicatedMapImpl>
 {
 public:
     /**
@@ -241,7 +243,9 @@ protected:
                  boost::optional<serialization::pimpl::data>>(request, key)
           .then(
             boost::launch::sync,
-            [=](boost::future<boost::optional<serialization::pimpl::data>> f) {
+            // The application can destroy and drop the map meanwhile
+            [=, self = shared_from_this()](
+              boost::future<boost::optional<serialization::pimpl::data>> f) {
                 try {
                     auto response = f.get();
                     if (!response) {

@@ -25,7 +25,9 @@
 namespace hazelcast {
 namespace client {
 namespace proxy {
-class HAZELCAST_API flake_id_generator_impl : public ProxyImpl
+class HAZELCAST_API flake_id_generator_impl
+  : public ProxyImpl
+  , public std::enable_shared_from_this<flake_id_generator_impl>
 {
 public:
     /**
