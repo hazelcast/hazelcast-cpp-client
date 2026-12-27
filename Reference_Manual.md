@@ -2705,7 +2705,7 @@ Expiration means the eviction of expired records. A record is expired:
 - if it is not touched (accessed/read) for `max_idle_seconds`
 - `time_to_live_seconds` passed since it is put to Near Cache
 
-The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster.
+The actual expiration is performed when a record is accessed: it is checked if the record is expired or not. If it is expired, it is evicted and the value shall be looked up from the cluster. Expired records are also removed by a background task that runs every 5 seconds.
 
 #### 7.8.2.5. Near Cache Invalidation
 

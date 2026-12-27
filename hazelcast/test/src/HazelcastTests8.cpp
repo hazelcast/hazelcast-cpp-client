@@ -929,6 +929,91 @@ TEST_F(ClientMapNearCacheTest, testRemoveAllNearCache)
 
     assert_that_owned_entry_count_equals(*map, 0);
 }
+
+TEST_F(ClientMapNearCacheTest, testRecordsExpireAgainAndAgain)
+{
+    auto near_cache = new_near_cache_config();
+    near_cache.set_name(get_test_name());
+    near_cache.set_time_to_live_seconds(1);
+    auto config = get_config();
+    config.add_near_cache_config(near_cache);
+    auto client = new_client(std::move(config)).get();
+    auto map = client.get_map(get_test_name()).get();
+    auto stats = get_near_cache_stats(*map);
+
+    // The task runs every 5 seconds
+    for (int64_t round = 1; round <= 2; ++round) {
+        map->get<int, int>(1).get();
+        ASSERT_EQ(1, stats->get_owned_entry_count());
+
+        // No other read of the key, since that would expire the record as well
+        ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT(round, stats->get_expirations(), 30);
+        ASSERT_EQ(0, stats->get_owned_entry_count());
+    }
+}
+
+TEST_F(ClientMapNearCacheTest, testExpirationThatStartsAfterDestroy)
+{
+    auto near_cache = new_near_cache_config();
+    near_cache.set_name(get_test_name());
+    near_cache.set_time_to_live_seconds(1);
+    auto config = get_config();
+    config.add_near_cache_config(near_cache);
+    // One thread, so that the test decides when the expiration starts
+    config.set_property(client_properties::INTERNAL_EXECUTOR_POOL_SIZE, "1");
+    auto client = new_client(std::move(config)).get();
+    auto& service = spi::ClientContext(client).get_client_execution_service();
+    auto map = client.get_map(get_test_name()).get();
+
+    // Keeps the thread until the timer below and the one of the near cache (5
+    // seconds) are due. Both waits then end at once, the earlier timer first.
+    service.execute(
+      []() { std::this_thread::sleep_for(std::chrono::seconds(6)); });
+    auto started = std::make_shared<boost::latch>(1);
+    auto destroyed = std::make_shared<boost::latch>(1);
+    service.schedule(
+      [started, destroyed]() {
+          started->count_down();
+          destroyed->wait_for(boost::chrono::seconds(30));
+      },
+      std::chrono::milliseconds(1));
+    ASSERT_OPEN_EVENTUALLY(*started);
+
+    // Too late for the cancel. Needs AddressSanitizer to fail.
+    map->destroy().get();
+    map.reset();
+    destroyed->count_down();
+    client.shutdown().get();
+}
+
+TEST_F(ClientMapNearCacheTest, testCancelledTimerIsNotArmedAgainByItsTask)
+{
+    auto client = new_client().get();
+    auto& service = spi::ClientContext(client).get_client_execution_service();
+
+    struct task_state
+    {
+        std::atomic<int> runs{ 0 };
+        boost::latch started{ 1 };
+        boost::latch cancelled{ 1 };
+    };
+    auto state = std::make_shared<task_state>();
+    auto timer = service.schedule_with_repetition(
+      [state]() {
+          if (++state->runs == 1) {
+              state->started.count_down();
+              state->cancelled.wait_for(boost::chrono::seconds(30));
+          }
+      },
+      std::chrono::milliseconds(1),
+      std::chrono::milliseconds(1));
+
+    ASSERT_OPEN_EVENTUALLY(state->started);
+    service.cancel(timer);
+    state->cancelled.count_down();
+
+    ASSERT_EQ_ALL_THE_TIME(1, state->runs, 1);
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
