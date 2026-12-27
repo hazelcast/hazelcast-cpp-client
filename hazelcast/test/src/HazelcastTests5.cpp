@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -41,6 +42,7 @@
 #include <hazelcast/client/exception/protocol_exceptions.h>
 #include <hazelcast/client/hazelcast_client.h>
 #include <hazelcast/client/hazelcast_json_value.h>
+#include <hazelcast/client/iexecutor_service.h>
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
@@ -52,6 +54,7 @@
 #include <hazelcast/client/query/predicates.h>
 #include <hazelcast/client/protocol/ClientMessage.h>
 #include <hazelcast/client/protocol/codec/codecs.h>
+#include <hazelcast/client/serialization/generic_record_builder.h>
 #include <hazelcast/client/serialization/serialization.h>
 #include <hazelcast/client/spi/ClientContext.h>
 #include <hazelcast/client/spi/impl/ClientInvocation.h>
@@ -69,6 +72,7 @@
 #include "TestHelperFunctions.h"
 #include "serialization/Serializables.h"
 #include "CountDownLatchWaiter.h"
+#include "executor/tasks/Tasks.h"
 #include "remote_controller_client.h"
 
 #if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
@@ -4271,6 +4275,80 @@ protected:
           }));
     }
 
+    // Whether wait_invoked() returns
+    static bool invoked_or_failed(const invocation_ptr& invocation)
+    {
+        return invocation->invoked_or_exception_set_;
+    }
+
+    // A task whose request the client has not given to a connection yet, as
+    // while the request waits for a retry or for the schema of the task. A
+    // cancel that the member gets before the task is answered with false, and
+    // the task runs.
+    void check_cancel_is_sent_after_the_task(bool to_member)
+    {
+        auto client = new_client(get_config()).get();
+        spi::ClientContext context{ client };
+        const auto name = get_test_name();
+        const auto task_id = context.random_uuid();
+        const auto task = context.get_serialization_service().to_data(
+          executor::tasks::CancellationAwareTask{ INT64_MAX });
+
+        int partition_id = -1;
+        boost::uuids::uuid member_id{};
+        invocation_ptr submit;
+        if (to_member) {
+            member_id = context.get_client_cluster_service()
+                          .get_member_list()[0]
+                          .get_uuid();
+            auto request =
+              protocol::codec::executorservice_submittomember_encode(
+                name, task_id, task, member_id);
+            submit = spi::impl::ClientInvocation::create(
+              context, request, name, member_id);
+        } else {
+            partition_id = 0;
+            auto request =
+              protocol::codec::executorservice_submittopartition_encode(
+                name, task_id, task);
+            submit = spi::impl::ClientInvocation::create(
+              context, request, name, partition_id);
+        }
+        EXPECT_FALSE(invoked_or_failed(submit));
+
+        boost::promise<boost::optional<bool>> result;
+        auto result_future = result.get_future();
+        iexecutor_service::executor_promise<bool> promise(
+          result_future, task_id, partition_id, member_id, context, submit);
+        auto cancelled = std::async(
+          std::launch::async, [&promise]() { return promise.cancel(true); });
+
+        // The time in which a cancel that does not wait would get its answer
+        ASSERT_EQ(std::future_status::timeout,
+                  cancelled.wait_for(std::chrono::seconds(1)));
+
+        auto response = submit->invoke();
+        if (cancelled.wait_for(std::chrono::seconds(120)) !=
+            std::future_status::ready) {
+            // The shutdown fails the call of the task, which ends the wait
+            client.shutdown().get();
+            FAIL() << "The cancel still waits after the task was sent";
+        }
+        if (to_member) {
+            // The member runs the task of a member and its cancel on threads
+            // of their own. A cancel right behind the task can be the first
+            // there, and then the next cancel finds the task.
+            if (!cancelled.get()) {
+                ASSERT_TRUE_EVENTUALLY(promise.cancel(true));
+            }
+        } else {
+            ASSERT_TRUE(cancelled.get());
+        }
+        ASSERT_THROW(response.get(), exception::cancellation);
+
+        client.shutdown().get();
+    }
+
     static HazelcastServer* member_;
 };
 
@@ -4402,6 +4480,144 @@ TEST_F(client_invocation_test,
           // Every call that waits for a backup is over this timeout
           service.check_backup_timeouts(std::chrono::milliseconds(-1));
       });
+    client.shutdown().get();
+}
+
+TEST_F(client_invocation_test, cancel_of_a_task_is_sent_after_the_task)
+{
+    check_cancel_is_sent_after_the_task(false);
+}
+
+TEST_F(client_invocation_test,
+       cancel_of_a_task_of_a_member_is_sent_after_the_task)
+{
+    check_cancel_is_sent_after_the_task(true);
+}
+
+// A call that fails before its request is given to a connection ends the wait
+// too.
+TEST_F(client_invocation_test,
+       wait_invoked_returns_when_the_call_failed_before_it_was_sent)
+{
+    auto client = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    client.shutdown().get();
+
+    auto request = protocol::codec::client_ping_encode();
+    auto call = spi::impl::ClientInvocation::create(context, request, "ping");
+    EXPECT_FALSE(invoked_or_failed(call));
+
+    ASSERT_THROW(call->invoke().get(), exception::hazelcast_client_not_active);
+    ASSERT_TRUE(invoked_or_failed(call));
+}
+
+// A try that finds its connection closed gives the request to nobody.
+TEST_F(client_invocation_test, a_request_that_was_not_sent_is_not_invoked)
+{
+    auto client = new_client(get_config()).get();
+    auto other = new_client(get_config()).get();
+    spi::ClientContext context{ client };
+    spi::ClientContext other_context{ other };
+    auto& service = context.get_invocation_service();
+    auto alive = context.get_connection_manager().get_random_connection();
+    auto closed =
+      other_context.get_connection_manager().get_random_connection();
+    ASSERT_TRUE(alive);
+    ASSERT_TRUE(closed);
+    other.shutdown().get();
+    ASSERT_FALSE(closed->is_alive());
+
+    auto request = protocol::codec::client_ping_encode();
+    // Negative ids are not used by the client itself
+    request.set_correlation_id(-1);
+    auto call = spi::impl::ClientInvocation::create(context, request, "ping");
+    auto answer = call->get_promise().get_future();
+
+    ASSERT_FALSE(service.invoke_on_connection(call, closed));
+    ASSERT_FALSE(invoked_or_failed(call));
+
+    ASSERT_TRUE(service.invoke_on_connection(call, alive));
+    ASSERT_TRUE(invoked_or_failed(call));
+    ASSERT_NO_THROW(answer.get());
+
+    client.shutdown().get();
+}
+
+// The schema of a value goes to the cluster before the request. When that
+// fails, the request is never written, and nobody may wait for it.
+TEST_F(client_invocation_test,
+       wait_invoked_returns_when_the_schema_was_not_sent)
+{
+    auto config = get_config();
+    config.set_property(client_properties::MAX_CONCURRENT_INVOCATIONS, "10");
+    config.set_property(client_properties::BACKPRESSURE_BACKOFF_TIMEOUT_MILLIS,
+                        "0");
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext context{ client };
+    const auto name = get_test_name();
+
+    // No call is accepted any more, so the schema cannot be sent. Far more ids
+    // are taken than the limit, so that the ids which calls of the client
+    // itself give back make no room.
+    auto sequence = context.get_call_id_sequence();
+    const int taken = 10000;
+    for (int i = 0; i < taken; ++i) {
+        sequence->force_next();
+    }
+
+    auto value = serialization::generic_record::generic_record_builder{ name }
+                   .set_int32("id", 1)
+                   .build();
+    auto request = protocol::codec::queue_offer_encode(
+      name, context.get_serialization_service().to_data(value), 0);
+    auto call = spi::impl::ClientInvocation::create(context, request, name, 0);
+    EXPECT_FALSE(invoked_or_failed(call));
+
+    ASSERT_THROW(call->invoke().get(), exception::hazelcast_overload);
+    ASSERT_TRUE(invoked_or_failed(call));
+    call->wait_invoked();
+
+    for (int i = 0; i < taken; ++i) {
+        sequence->complete();
+    }
+    client.shutdown().get();
+}
+
+// The test stops its member, so it has one of its own
+class client_invocation_retry_test : public client_invocation_test
+{
+protected:
+    static void SetUpTestSuite() {}
+    static void TearDownTestSuite() {}
+};
+
+// While the client has no connection, a call is tried again and again and its
+// request is given to nobody.
+TEST_F(client_invocation_retry_test,
+       a_call_that_waits_for_its_retry_is_not_invoked)
+{
+    std::unique_ptr<HazelcastServer> member{ new HazelcastServer{
+      default_server_factory() } };
+    boost::latch disconnected(1);
+    auto config = get_config();
+    config.add_listener(lifecycle_listener().on_disconnected(
+      [&disconnected]() { disconnected.try_count_down(); }));
+    auto client = new_client(std::move(config)).get();
+    spi::ClientContext context{ client };
+
+    member.reset();
+    ASSERT_OPEN_EVENTUALLY(disconnected);
+
+    auto request = protocol::codec::client_ping_encode();
+    auto call = spi::impl::ClientInvocation::create(context, request, "ping");
+    auto answer = call->invoke();
+    ASSERT_FALSE(invoked_or_failed(call));
+
+    // The retry sends it when the client is connected again
+    member.reset(new HazelcastServer{ default_server_factory() });
+    ASSERT_NO_THROW(answer.get());
+    ASSERT_TRUE(invoked_or_failed(call));
+
     client.shutdown().get();
 }
 
