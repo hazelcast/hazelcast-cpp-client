@@ -1849,6 +1849,80 @@ TEST_F(SocketInterceptorTest, interceptBasic)
     interceptorLatch.wait_for(boost::chrono::seconds(2));
     hz.shutdown().get();
 }
+
+TEST_F(SocketInterceptorTest, shutdown_should_end_after_the_interceptor_threw)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    config.set_socket_interceptor(socket_interceptor().on_connect(
+      [calls](const hazelcast::client::socket&) {
+          switch (++*calls) {
+              case 1:
+                  throw exception::io("test", "refused");
+              case 2:
+                  throw std::runtime_error("refused");
+          }
+      }));
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    ASSERT_LE(3, *calls);
+
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(SocketInterceptorTest,
+       shutdown_should_end_after_a_different_partition_count)
+{
+    client_config config = get_config();
+    config.get_connection_strategy_config().set_async_start(true);
+    boost::latch third_attempt(3);
+    config.set_socket_interceptor(socket_interceptor().on_connect(
+      [&third_attempt](const hazelcast::client::socket&) {
+          third_attempt.try_count_down();
+      }));
+    auto hz = hazelcast::new_client(std::move(config)).get();
+    // As if the client had been connected to a cluster with one partition
+    ASSERT_TRUE(spi::ClientContext(hz)
+                  .get_partition_service()
+                  .check_and_set_partition_count(1));
+    HazelcastServer instance(default_server_factory());
+    ASSERT_OPEN_EVENTUALLY(third_attempt);
+
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+}
+
+TEST_F(SocketInterceptorTest, client_should_work_if_a_lifecycle_listener_throws)
+{
+    HazelcastServer instance(default_server_factory());
+    client_config config = get_config();
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    auto fail = [calls]() {
+        return [calls]() {
+            ++*calls;
+            throw std::runtime_error("listener");
+        };
+    };
+    config.add_listener(lifecycle_listener()
+                          .on_starting(fail())
+                          .on_started(fail())
+                          .on_connected(fail())
+                          .on_shutting_down(fail())
+                          .on_shutdown(fail()));
+    auto started = hazelcast::new_client(std::move(config));
+    ASSERT_EQ(boost::future_status::ready,
+              started.wait_for(boost::chrono::seconds(60)));
+    auto hz = started.get();
+
+    auto map = hz.get_map("my_map");
+    EXPECT_EQ(boost::future_status::ready,
+              map.wait_for(boost::chrono::seconds(60)));
+    ASSERT_EQ(boost::future_status::ready,
+              hz.shutdown().wait_for(boost::chrono::seconds(60)));
+    ASSERT_NO_THROW(map.get());
+    ASSERT_EQ(5, *calls);
+}
 } // namespace test
 } // namespace client
 } // namespace hazelcast
