@@ -388,7 +388,10 @@ member::version::operator>=(const member::version& rhs) const
 std::ostream&
 operator<<(std::ostream& os, const member::version& version)
 {
-    os << version.major << "." << version.minor << "." << version.patch;
+    // the fields are bytes, which a stream writes as characters
+    os << static_cast<int>(version.major) << "."
+       << static_cast<int>(version.minor) << "."
+       << static_cast<int>(version.patch);
     return os;
 }
 } // namespace client

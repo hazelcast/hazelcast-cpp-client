@@ -674,6 +674,11 @@ query_utils::member_of_same_larger_version_group(
     // The members should have at most 2 different version (ignoring the patch
     // version). Find a random member from the larger same-version group.
 
+    const auto same_group = [](const member::version& a,
+                               const member::version& b) {
+        return a.major == b.major && a.minor == b.minor;
+    };
+
     // we don't use 2-element array to save on litter
     boost::optional<member::version> version0;
     boost::optional<member::version> version1;
@@ -685,18 +690,18 @@ query_utils::member_of_same_larger_version_group(
             continue;
         }
         auto v = m.get_version();
-        if (!version0 || *version0 == v) {
+        if (!version0 || same_group(*version0, v)) {
             version0 = v;
             ++count0;
-        } else if (!version1 || *version1 == v) {
+        } else if (!version1 || same_group(*version1, v)) {
             version1 = v;
             ++count1;
         } else {
             throw exception::runtime(
               "query_utils::member_of_same_larger_version_group",
               (boost::format(
-                 "More than 2 distinct member versions found: %1% , %2%") %
-               version0 % version1)
+                 "More than 2 distinct member versions found: %1%, %2%, %3%") %
+               *version0 % *version1 % v)
                 .str());
         }
     }
@@ -719,11 +724,14 @@ query_utils::member_of_same_larger_version_group(
     }
 
     // otherwise return a random member from the larger group
-    static thread_local std::mt19937 generator;
+    // A small generator: every thread of the process has room for a
+    // thread_local object, also the threads which never come here. Seeded,
+    // for otherwise the first query of every thread goes to the same member.
+    static thread_local std::minstd_rand generator{ std::random_device{}() };
     std::uniform_int_distribution<int> distribution(0, (int)(count - 1));
     auto random_member_index = distribution(generator);
     for (const auto& m : members) {
-        if (!m.is_lite_member() && m.get_version() == version) {
+        if (!m.is_lite_member() && same_group(m.get_version(), version)) {
             random_member_index--;
             if (random_member_index < 0) {
                 return m;
