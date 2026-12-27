@@ -614,10 +614,8 @@ PNCounterImpl::choose_target_replica(
     if (replicaAddresses.empty()) {
         return nullptr;
     }
-    // TODO: Use a random generator as used in Java (ThreadLocalRandomProvider)
-    // which is per thread
-    int randomReplicaIndex = std::abs(rand()) % (int)replicaAddresses.size();
-    return boost::make_shared<member>(replicaAddresses[randomReplicaIndex]);
+    return boost::make_shared<member>(
+      replicaAddresses[util::random_below((int32_t)replicaAddresses.size())]);
 }
 
 std::vector<member>

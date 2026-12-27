@@ -941,7 +941,7 @@ int
 iexecutor_service::random_partition_id()
 {
     auto& partitionService = get_context().get_partition_service();
-    return rand() % partitionService.get_partition_count();
+    return util::random_below(partitionService.get_partition_count());
 }
 
 void

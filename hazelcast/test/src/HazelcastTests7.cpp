@@ -16,10 +16,12 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <memory>
 #include <regex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1214,6 +1216,41 @@ TEST_F(ClientExecutorServiceTest, testSubmitCallable_withMemberSelector)
     auto result = f.get();
     ASSERT_TRUE(result);
     ASSERT_EQ(msg + APPENDAGE, *result);
+}
+
+TEST_F(ClientExecutorServiceTest,
+       a_task_without_a_target_goes_to_a_random_member)
+{
+    auto service = client->get_executor_service(get_test_name()).get();
+    executor::tasks::GetMemberUuidTask task;
+    executor::tasks::SelectAllMembers select_all;
+
+    std::set<boost::uuids::uuid> of_a_partition;
+    std::set<boost::uuids::uuid> of_a_selector;
+    for (int i = 0; i < 40; ++i) {
+        // The same seed for rand(), as in every process that sets none
+        srand(1);
+        auto member_of_partition =
+          service
+            ->submit<executor::tasks::GetMemberUuidTask, boost::uuids::uuid>(
+              task)
+            .get_future()
+            .get();
+        ASSERT_TRUE(member_of_partition);
+        of_a_partition.insert(*member_of_partition);
+
+        srand(1);
+        auto selected_member =
+          service
+            ->submit<executor::tasks::GetMemberUuidTask, boost::uuids::uuid>(
+              task, select_all)
+            .get_future()
+            .get();
+        ASSERT_TRUE(selected_member);
+        of_a_selector.insert(*selected_member);
+    }
+    EXPECT_GT(of_a_partition.size(), 1U);
+    EXPECT_GT(of_a_selector.size(), 1U);
 }
 
 TEST_F(ClientExecutorServiceTest,
