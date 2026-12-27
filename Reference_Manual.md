@@ -2642,7 +2642,7 @@ In a client/server system you must enable the Near Cache separately on the clien
 
 If you are using the Near Cache, you should take into account that your hits to the keys in the Near Cache are not reflected as hits to the original keys on the primary members. This has for example an impact on imap's maximum idle seconds or time-to-live seconds expiration. Therefore, even though there is a hit on a key in the Near Cache, your original key on the primary member may expire.
 
-NOTE: Near Cache works only when you access data via the `map->get(k)` method. Data returned using a predicate is not stored in the Near Cache.
+NOTE: Near Cache works only when you access data via the `map->get(k)` or `map->get_all(keys)` method. Data returned using a predicate is not stored in the Near Cache.
 
 A Near Cache can have its own `in-memory-format` which is independent of the `in-memory-format` of the data structure.
 

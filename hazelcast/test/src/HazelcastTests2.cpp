@@ -37,6 +37,7 @@
 #include <hazelcast/client/imap.h>
 #include <hazelcast/client/impl/Partition.h>
 #include <hazelcast/client/initial_membership_event.h>
+#include <hazelcast/client/internal/nearcache/impl/KeyStateMarkerImpl.h>
 #include <hazelcast/client/internal/nearcache/impl/NearCacheRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheDataRecordStore.h>
 #include <hazelcast/client/internal/nearcache/impl/store/NearCacheObjectRecordStore.h>
@@ -2781,6 +2782,24 @@ TEST_P(
 INSTANTIATE_TEST_SUITE_P(BasicStoreTest,
                          NearCacheRecordStoreTest,
                          ::testing::Values(config::BINARY, config::OBJECT));
+
+TEST(key_state_marker_test, clear_does_not_free_the_mark_of_a_read)
+{
+    hazelcast::client::internal::nearcache::impl::KeyStateMarkerImpl marker(1);
+    serialization::pimpl::data first_key;
+    serialization::pimpl::data second_key;
+    ASSERT_TRUE(marker.try_mark(first_key));
+
+    // What a clear of the near cache does
+    marker.init();
+
+    ASSERT_FALSE(marker.try_mark(second_key));
+    // The first read learns that its value can be old, and frees the mark
+    ASSERT_FALSE(marker.try_unmark(first_key));
+    marker.force_unmark(first_key);
+    ASSERT_TRUE(marker.try_mark(second_key));
+    ASSERT_TRUE(marker.try_unmark(second_key));
+}
 
 } // namespace nearcache
 } // namespace internal
