@@ -698,13 +698,18 @@ TransactionalObject::destroy()
     on_destroy();
     auto request =
       protocol::codec::client_destroyproxy_encode(name_, service_name_);
-    return to_void_future(
-      invoke_on_connection(request, context_.get_connection()));
+    return to_void_future(invoke(request));
 }
 
 void
 TransactionalObject::on_destroy()
 {
+}
+
+boost::future<protocol::ClientMessage>
+TransactionalObject::invoke(protocol::ClientMessage& request)
+{
+    return invoke_on_connection(request, context_.get_connection());
 }
 
 boost::uuids::uuid

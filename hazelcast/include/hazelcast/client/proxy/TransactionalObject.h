@@ -47,6 +47,11 @@ protected:
 
     std::chrono::milliseconds get_timeout() const;
 
+    /// Sends the request to the member on which the transaction was started.
+    /// The other members do not know the transaction.
+    boost::future<protocol::ClientMessage> invoke(
+      protocol::ClientMessage& request) override;
+
     const std::string service_name_;
     const std::string name_;
     txn::TransactionProxy& context_;

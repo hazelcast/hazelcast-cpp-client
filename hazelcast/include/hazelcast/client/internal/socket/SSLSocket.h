@@ -62,7 +62,8 @@ public:
      */
     std::vector<SSLSocket::CipherInfo> get_ciphers();
 
-    void post_connect() override;
+    void post_connect(
+      std::function<void(const boost::system::error_code&)> done) override;
 };
 
 std::ostream&

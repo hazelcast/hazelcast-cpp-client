@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 
@@ -35,6 +36,7 @@
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/classification.hpp>
 
+#include <boost/asio/steady_timer.hpp>
 #ifdef HZ_BUILD_WITH_SSL
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/basic_resolver.hpp>
@@ -1247,12 +1249,24 @@ hz_thread_pool::hz_thread_pool(size_t num_threads)
 {
 }
 
+hz_thread_pool::~hz_thread_pool()
+{
+    // Running work, and queued work while it is dropped, may still use the
+    // members. End both before the members go away.
+    closed_ = true;
+    pool_->stop();
+    pool_->join();
+    pool_.reset();
+}
+
 void
 hz_thread_pool::close()
 {
-    bool expected = false;
-    if (!closed_.compare_exchange_strong(expected, true)) {
-        return;
+    {
+        std::lock_guard<std::shared_timed_mutex> guard(close_mutex_);
+        if (closed_.exchange(true)) {
+            return;
+        }
     }
     pool_->join();
 }
@@ -1266,7 +1280,36 @@ hz_thread_pool::closed()
 void
 hz_thread_pool::submit(boost::executors::work&& closure)
 {
-    boost::asio::post(*pool_, closure);
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            boost::asio::post(*pool_, closure);
+            return;
+        }
+    }
+    closure();
+}
+
+void
+hz_thread_pool::submit_after(const std::chrono::milliseconds& delay,
+                             boost::executors::work&& closure)
+{
+    {
+        std::shared_lock<std::shared_timed_mutex> guard(close_mutex_);
+        if (!closed_) {
+            auto timer =
+              std::make_shared<boost::asio::steady_timer>(*pool_, delay);
+            // the handler owns the timer: destroying a timer cancels it
+            timer->async_wait(
+              [timer, closure](boost::system::error_code ec) mutable {
+                  if (!ec) {
+                      closure();
+                  }
+              });
+            return;
+        }
+    }
+    closure();
 }
 
 bool
