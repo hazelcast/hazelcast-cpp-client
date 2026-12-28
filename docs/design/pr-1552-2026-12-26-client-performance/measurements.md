@@ -19,6 +19,10 @@ program run twice in a round, and they do not add up. Some come from a host with
 and two members, whose clock follows the load; the text says so. Profiles and hardware counters ran
 apart from the measurements, because they cost processor time themselves.
 
+**Java's warm-up of 5 seconds is short for its processor time.** With 120 seconds its calls per second
+stay the same with 32 callers (within 2%), and its time per call falls by up to 4% (6 loads, 4 rounds on
+each of two hosts). The lead in processor time is then 1 to 4 points smaller in these loads.
+
 ## Final figures
 
 "Java" is calls per second and µs of processor time for each call. The other columns are changes, first
@@ -115,6 +119,10 @@ back, and the medians were 8 and 11% ahead. We do not know what disturbed the th
 
 The figures are from before two late changes: the PN counter reads without a lock, and the reading
 thread tries again to deliver. The later series of the PN counter is in the table.
+
+`put` of 10 KB with 80 to 160 callers was measured later (8 rounds of 10 seconds, two hosts): between
+level and 15% more calls than Java, for 24 to 30% less time. It varies a lot. In another comparison with
+15 minutes for each test, Java was 6% ahead in the mean of 3 rounds that differed by up to 18%.
 
 **Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state
 ([tls.md](tls.md) has older figures).
