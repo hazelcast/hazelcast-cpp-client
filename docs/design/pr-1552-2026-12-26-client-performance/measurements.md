@@ -120,9 +120,19 @@ back, and the medians were 8 and 11% ahead. We do not know what disturbed the th
 The figures are from before two late changes: the PN counter reads without a lock, and the reading
 thread tries again to deliver. The later series of the PN counter is in the table.
 
-`put` of 10 KB with 80 to 160 callers was measured later (8 rounds of 10 seconds, two hosts): between
-level and 15% more calls than Java, for 24 to 30% less time. It varies a lot. In another comparison with
-15 minutes for each test, Java was 6% ahead in the mean of 3 rounds that differed by up to 18%.
+**Values of 10 KB with many callers** were measured later, against Java with a heap of 5 GB, on two hosts
+with 40 hardware threads (12 rounds). With the 2 GB of the final run Java loses up to 9% of its calls in
+a `put` with 160 callers, and nothing that we can measure with 32.
+
+| Load, 10 KB | Calls, host 1 and 2 | Processor time |
+|---|---|---|
+| **set, 80 callers** | **-5% and -4%** | -28% and -28% |
+| put, 80 callers | +18% (spread 17%) and +2% | -26% and -24% |
+| put, 160 callers | -2% and +8% | -24% and -25% |
+
+`put` with 160 callers changes from series to series: in another one it was 6% behind on host 2, and in a
+comparison of 15 minutes for each test 8% behind in the mean of 5 rounds. A write thread for each
+connection brings `set` level with Java, but [costs too much](writing-requests.md#key-decisions).
 
 **Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state
 ([tls.md](tls.md) has older figures).
