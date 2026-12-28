@@ -30,7 +30,7 @@ jobs:
           git push origin ${{ steps.project_version.outputs.version }}
 
       # https://github.com/madhead/semver-utils/releases/tag/v4.3.0
-      - uses: madhead/semver-utils@4cf918affe9106ea59f86c6250e5ec4570ac4389
+      - uses: madhead/semver-utils@b1422b43403574ed9de5b73bc37b3a33fa63ba48
         id: parse-version
         with:
           version: ${{ steps.project_version.outputs.version }}
