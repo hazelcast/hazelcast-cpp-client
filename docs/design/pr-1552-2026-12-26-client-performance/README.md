@@ -185,16 +185,16 @@ continuation runs it. The topics name smaller ones, such as flake ids, and link 
 
 ## What is still slower than Java
 
-- **`get_map()` of a map that exists:** 99 million per second with 32 callers, Java 293. Keep the
-  map in a variable. The cause is the mutex in `boost::shared_future::get()`.
-- **`pn_counter::get()`, 32 callers, 40 hardware threads:** 12 to 16% fewer calls for 22% less
-  processor time, level on 8. With 128 callers it is level on 40 and 6 to 13% ahead on 8.
-- **Flake ids, 32 callers that never pause:** 13% more ids per second, for more than 5 times the
-  processor time. We keep that [on purpose](structures.md#key-decisions).
-- **`topic.publish()`, 128 callers:** level. The final run shows 20% fewer calls on 40 hardware threads.
-  That was the [member](measurements.md#behind-java), not the client.
-- **An older host** with 24 hardware threads: `get` with 128 callers 4 to 6% behind for 6 to 12%
-  more processor time (earlier states, two members).
+| Load | Against Java | Why it stays |
+|---|---|---|
+| `get` and `put`, 128 callers, on an older host with 24 hardware threads | 5 to 6% fewer calls, 10% more processor time. With 32 callers 3 to 9% more calls for 22% less | **Open.** We look for the cause. On 8 and 40 hardware threads C++ is ahead with 128 callers |
+| `pn_counter::get()`, 32 callers, 40 hardware threads | 8 to 16% fewer calls for 12 to 22% less processor time | Mostly the member: its queue for client calls. With 8 threads there instead of 40 both clients are level and 34 to 49% faster. Why it slows C++ more is not known |
+| `set` of 10 KB, 80 callers | 4 to 5% fewer calls for 28% less processor time | More write threads close it, for 9 to 22% more processor time [on every load](writing-requests.md#key-decisions) |
+| `get_map()` of a map that exists | 99 million per second with 32 callers, Java 293 | The mutex in `boost::shared_future::get()`. Another return type would change the public API. Keep the map in a variable |
+| Flake ids, 32 callers that never pause | 13% more ids per second, for more than 5 times the processor time | [On purpose](structures.md#key-decisions): every waiting caller is served at once |
+
+Loads on a topic, list, set or ringbuffer with many callers scatter by up to a third with either client. They go
+to one member, and [where its threads run](measurements.md#behind-java) decides.
 
 All loads that are behind: [measurements.md](measurements.md#behind-java).
 

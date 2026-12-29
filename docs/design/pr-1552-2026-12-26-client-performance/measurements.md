@@ -124,8 +124,24 @@ the slow case in 3 of 5 rounds and Java in 1. With the member's threads held in 
 | forced onto both | 421,000 to 558,000 | 451,000 to 548,000 |
 | where Linux puts them | 363,000 to 598,000 | 464,000 to 594,000 |
 
-Other structures in a single partition, such as a list or a set, probably scatter for the same reason. We
-have not tested that.
+Other structures in a single partition behave the same way. This design against Java, 8 rounds, members where
+Linux puts them and held on one socket:
+
+| Load, callers | Calls, free | Calls, held |
+|---|---|---|
+| Ringbuffer add, 128 | 0% | +2% |
+| Set contains, 128 | -3% | 0% |
+| List set, 32 | -3% | 0% |
+| PN counter get, 32 (no single partition) | -11% | -8% |
+
+**An older host,** 24 hardware threads on 2 sockets, clock that follows the load, two members, 10 rounds:
+
+| Load, callers | Calls | Processor time |
+|---|---|---|
+| **get, 128** | -6% | +11% |
+| **put, 128** | -5% | +10% |
+| get, 32 | +9% | -22% |
+| put, 32 | +3% | -23% |
 
 One load is left out: `get` with one caller and 32 calls in flight, 40 hardware threads. Its median in the
 final run is 20% behind (spread 31%), because 3 of 5 rounds were slow. In 25 later rounds no slow one came
