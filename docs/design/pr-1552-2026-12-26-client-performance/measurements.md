@@ -113,6 +113,20 @@ Loads whose median is behind, in calls or in processor time. **Bold** is more th
 | Flake id, 32 | 40 | +13% | 5.5 times | not computed |
 | CP: try_lock, atomic get, set and increment, semaphore, 32 | 40 | -1% to -3% | -25% to -48% | not computed |
 
+**Why `topic.publish` with 128 callers is no loss.** A topic lives in one partition, so one member serves
+all callers, with three busy threads. Its host has two sockets. When Linux keeps the three on one socket,
+a run reaches 590,000 calls per second, else about 460,000, with either client. In the final run C++ met
+the slow case in 3 of 5 rounds and Java in 1. With the member's threads held in place (6 rounds):
+
+| Threads of the member | This design | Java |
+|---|---|---|
+| on one socket | 592,000 (579,000 to 600,000) | 590,000 (582,000 to 597,000) |
+| forced onto both | 421,000 to 558,000 | 451,000 to 548,000 |
+| where Linux puts them | 363,000 to 598,000 | 464,000 to 594,000 |
+
+Other structures in a single partition, such as a list or a set, probably scatter for the same reason. We
+have not tested that.
+
 One load is left out: `get` with one caller and 32 calls in flight, 40 hardware threads. Its median in the
 final run is 20% behind (spread 31%), because 3 of 5 rounds were slow. In 25 later rounds no slow one came
 back, and the medians were 8 and 11% ahead. We do not know what disturbed the three rounds.
@@ -130,8 +144,8 @@ a `put` with 160 callers, and nothing that we can measure with 32.
 | put, 80 callers | +18% (spread 17%) and +2% | -26% and -24% |
 | put, 160 callers | -2% and +8% | -24% and -25% |
 
-`put` with 160 callers changes from series to series: in another one it was 6% behind on host 2, and in a
-comparison of 15 minutes for each test 8% behind in the mean of 5 rounds. A write thread for each
+`put` with 160 callers changes from series to series: in another one it was 6% behind on host 2. In a
+comparison of 15 minutes for each test both clients were level in the mean of 5 rounds. A write thread for each
 connection brings `set` level with Java, but [costs too much](writing-requests.md#key-decisions).
 
 **Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state

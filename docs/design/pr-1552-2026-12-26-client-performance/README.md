@@ -191,8 +191,8 @@ continuation runs it. The topics name smaller ones, such as flake ids, and link 
   processor time, level on 8. With 128 callers it is level on 40 and 6 to 13% ahead on 8.
 - **Flake ids, 32 callers that never pause:** 13% more ids per second, for more than 5 times the
   processor time. We keep that [on purpose](structures.md#key-decisions).
-- **`topic.publish()`, 128 callers, 40 hardware threads:** 20% behind in the median. Both clients
-  run on two levels there and are equal on the upper one. We do not know the cause.
+- **`topic.publish()`, 128 callers:** level. The final run shows 20% fewer calls on 40 hardware threads.
+  That was the [member](measurements.md#behind-java), not the client.
 - **An older host** with 24 hardware threads: `get` with 128 callers 4 to 6% behind for 6 to 12%
   more processor time (earlier states, two members).
 
