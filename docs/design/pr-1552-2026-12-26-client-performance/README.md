@@ -187,8 +187,8 @@ continuation runs it. The topics name smaller ones, such as flake ids, and link 
 
 | Load | Against Java | Why it stays |
 |---|---|---|
-| `get` and `put`, 128 callers, on an older host with 24 hardware threads | 5 to 6% fewer calls, 10% more processor time. With 32 callers 3 to 9% more calls for 22% less | **Open.** We look for the cause. On 8 and 40 hardware threads C++ is ahead with 128 callers |
-| `pn_counter::get()`, 32 callers, 40 hardware threads | 8 to 16% fewer calls for 12 to 22% less processor time | Mostly the member: its queue for client calls. With 8 threads there instead of 40 both clients are level and 34 to 49% faster. Why it slows C++ more is not known |
+| `get` and `put`, 128 callers, on an older host with 24 hardware threads | 5 to 6% fewer calls, 10% more processor time. With 32 callers 3 to 9% more calls for 22% less | [The clock](measurements.md#behind-java) of that host follows the load. C++ needs 12 to 15% fewer cycles for a call, so it gets a slower clock. At an equal, high clock it uses 2 to 18% less time, and is still about 3% behind in `get` |
+| `pn_counter::get()`, 32 callers, 40 hardware threads | 8 to 16% fewer calls for 12 to 22% less processor time | Mostly the member: its queue for client calls. With 8 threads there instead of 40 both clients are level and 34 to 49% faster. The median call is as fast as in Java, the slow calls are slower. Why the queue stalls more often for C++ is not known |
 | `set` of 10 KB, 80 callers | 4 to 5% fewer calls for 28% less processor time | More write threads close it, for 9 to 22% more processor time [on every load](writing-requests.md#key-decisions) |
 | `get_map()` of a map that exists | 99 million per second with 32 callers, Java 293 | The mutex in `boost::shared_future::get()`. Another return type would change the public API. Keep the map in a variable |
 | Flake ids, 32 callers that never pause | 13% more ids per second, for more than 5 times the processor time | [On purpose](structures.md#key-decisions): every waiting caller is served at once |

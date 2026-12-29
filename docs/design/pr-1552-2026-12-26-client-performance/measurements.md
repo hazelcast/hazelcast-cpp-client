@@ -143,6 +143,17 @@ Linux puts them and held on one socket:
 | get, 32 | +9% | -22% |
 | put, 32 | +3% | -23% |
 
+The extra processor time with 128 callers is a slower clock and not more work. The host sets its clock by how
+busy it is, and C++ keeps it less busy. We held the clock high for both programs (8 rounds, `uclampset`):
+
+| 128 callers | Clock as the host sets it: C++, Java | Time, as it is | Time, equal clock | Calls, equal clock |
+|---|---|---|---|---|
+| get | 1.91, 2.34 GHz | +7% | **-18%** | -3% |
+| put | 1.70, 2.17 GHz | +8% | **-5%** | -2% (inside the spread) |
+
+A second series gave -18% and -2% for the time, -3% and -4% for the calls. No setting of the client closes the
+rest. With 512 callers C++ makes 48% more calls than Java on this host.
+
 One load is left out: `get` with one caller and 32 calls in flight, 40 hardware threads. Its median in the
 final run is 20% behind (spread 31%), because 3 of 5 rounds were slow. In 25 later rounds no slow one came
 back, and the medians were 8 and 11% ahead. We do not know what disturbed the three rounds.
