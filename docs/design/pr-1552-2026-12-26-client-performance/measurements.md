@@ -13,6 +13,64 @@
 | Processor time | User and system time of the whole client process, divided by its calls |
 | Spread | How far the rounds of a client differ. A smaller difference between two clients is no result |
 
+**The two machines are comparable.** They differ in their members and in the version of the Java client, see
+the table. As a check, the second machine also ran all loads with its 40 hardware threads. Medians over all
+loads, against Java:
+
+| Machine | Calls per second | Processor time per call |
+|---|---|---|
+| first, 40 hardware threads | +6.6% | -22.1% |
+| second, 40 hardware threads | +7.3% | -23.2% |
+| second, bound to 8 | +10.3% | -11.8% |
+
+So the difference between the "40" and "8" columns comes mostly from the number of hardware threads. Loads
+with 128 callers scatter on the second machine with 40, so do not compare single ones.
+
+### Hardware threads and cores
+
+Each of the two machines has 2 processors with 10 cores each, and each core has 2 hardware threads
+(Hyper-Threading): 2 x 10 x 2 = 40. The two hardware threads of a core share its execution units, so
+together they are slower than two cores. 40 hardware threads are therefore not 40 cores.
+
+"Bound to 8" is `taskset -c 0-7`: 8 hardware threads on 8 different cores of one processor. No two of them
+share a core.
+
+```mermaid
+flowchart TB
+    subgraph ours["Our test, bound to 8: 8 cores, one busy CPU in each"]
+        direction LR
+        a0["core 1<br/>CPU 0: client<br/>CPU 20: free"]:::own
+        a1["core 2<br/>CPU 1: client<br/>CPU 21: free"]:::own
+        a2["core 3<br/>CPU 2: client<br/>CPU 22: free"]:::own
+        a3["core 4<br/>CPU 3: client<br/>CPU 23: free"]:::own
+        a4["core 5<br/>CPU 4: client<br/>CPU 24: free"]:::own
+        a5["core 6<br/>CPU 5: client<br/>CPU 25: free"]:::own
+        a6["core 7<br/>CPU 6: client<br/>CPU 26: free"]:::own
+        a7["core 8<br/>CPU 7: client<br/>CPU 27: free"]:::own
+        a0 ~~~ a1 ~~~ a2 ~~~ a3
+        a4 ~~~ a5 ~~~ a6 ~~~ a7
+    end
+    subgraph cloud["Many cloud machines with 8 CPUs: 4 cores, two busy CPUs in each"]
+        direction LR
+        b0["core 1<br/>CPU 0: client<br/>CPU 1: client"]:::both
+        b1["core 2<br/>CPU 2: client<br/>CPU 3: client"]:::both
+        b2["core 3<br/>CPU 4: client<br/>CPU 5: client"]:::both
+        b3["core 4<br/>CPU 6: client<br/>CPU 7: client"]:::both
+        b0 ~~~ b1 ~~~ b2 ~~~ b3
+    end
+    ours ~~~ cloud
+    classDef own fill:#96f2d7,stroke:#099268,color:#1f2328
+    classDef both fill:#ffd8a8,stroke:#e8590c,color:#1f2328
+```
+
+*Are 8 hardware threads always the same? No. "CPU" is the Linux name for a hardware thread. Green: the client
+has the whole core for one CPU. Orange: two CPUs with work share one core. Both have 8 hardware threads, but
+the lower one has half the cores. We have not measured it, so do not read the "8" columns as its result.*
+
+The [terms](README.md#appendix-terms) say how the client counts the hardware threads it may use.
+
+### How to read the figures
+
 **What to read carefully.** The final tables compare the finished design. The gains of single changes in
 the topic documents are older: they compare a state with and without one change, mostly with each
 program run twice in a round, and they do not add up. Some come from a host with 24 hardware threads

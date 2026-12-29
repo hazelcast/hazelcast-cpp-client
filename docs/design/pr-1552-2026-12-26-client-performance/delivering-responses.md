@@ -21,8 +21,8 @@ a response thread.*
 - **Two response threads are too few for 128 callers.** They were 99% busy, half of it with waking
   callers. Four gave 21% more `get` calls (2 rounds). With 32 callers more threads gave nothing.
 - **Thread counts ignore the machine.** Master has the rule of the Java client for small machines, but
-  the default of the property is 3, so the rule never runs. The user executor counts the cores of the
-  host, also in a container with a quota.
+  the default of the property is 3, so the rule never runs. The user executor counts the hardware threads
+  of the host, also in a container with a quota.
 - **Every event is a task of its own** for the event threads.
 
 ## Java client reference
@@ -31,7 +31,7 @@ a response thread.*
   the input thread delivers while the client is not used concurrently, else one of 2 response threads.
   Our reading thread delivers under load too.
 - [`TcpClientConnectionManager`](https://github.com/hazelcast/hazelcast/blob/v5.7.0/hazelcast/src/main/java/com/hazelcast/client/impl/connection/tcp/TcpClientConnectionManager.java):
-  3 input threads, or 1 with at most 8 processors. We follow it.
+  3 input threads, or 1 with at most 8 usable hardware threads (`availableProcessors()`). We follow it.
 
 ## Design
 
@@ -48,10 +48,11 @@ a response thread.*
   [`ClientResponseHandler`](../../../hazelcast/include/hazelcast/client/spi/impl/ClientResponseHandler.h)
   prefers a thread that is awake.
 - **The awake wait.** A response thread looks for more work for up to 100 µs before it sleeps, but only
-  if its last responses came less than 10 µs apart. It stops when the system takes processors away
-  from it, and never runs with at most 4 cores.
-- **Cores.** On Linux the client counts the cores from the CPU affinity and the quota of its control
-  group. With at most 8 it starts one reading thread, else three.
+  if its last responses came less than 10 µs apart. It stops when the system takes the hardware
+  thread away from it, and never runs with at most 4 usable hardware threads.
+- **Usable hardware threads.** On Linux the client counts them from the CPU affinity and the quota of its
+  control group ([terms](README.md#appendix-terms)). With at most 8 it starts one reading thread, else
+  three.
 - **Events.** The events of one read that must keep their order go to
   [`listener_service_impl`](../../../hazelcast/include/hazelcast/client/spi/impl/listener/listener_service_impl.h)
   as one task.
@@ -96,12 +97,12 @@ Figures here are older series, the branch without and with the change, unless th
   after 1 to 5 seconds in the 7 of 80 normal runs where it came by itself. In the mean over all normal
   runs the time per call is level.
 
-  In calls we found no loss that both hosts confirm (13 loads on all cores, 13 on 8 processors, 10
-  rounds or more). The largest one outside the spread is 2.3% on one host, near cache misses with 128
-  callers on 8 processors. Processor time moved by at most 3%, less than two builds can differ by their
+  In calls we found no loss that both hosts confirm (13 loads on all 40 hardware threads, 13 on 8,
+  10 rounds or more). The largest one outside the spread is 2.3% on one host, near cache misses with 128
+  callers on 8 hardware threads. Processor time moved by at most 3%, less than two builds can differ by their
   [layout](measurements.md#how-to-repeat-it).
-- **One reading thread on up to 8 cores.** Calls and time against Java, earlier state, quota of 8
-  cores (5 rounds):
+- **One reading thread with up to 8 usable hardware threads.** Calls and time against Java, earlier state,
+  CPU quota of 8 (5 rounds):
 
   | | 3 reading threads | 1 reading thread |
   |---|---|---|
@@ -109,7 +110,7 @@ Figures here are older series, the branch without and with the change, unless th
   | get, 32 callers | +8%, +3% | **+7%, -5%** |
   | get of 10 KB, 32 callers | +43%, -4% | **-4%, -1%** |
 
-  Large values pay for it. In the final run, bound to 8 processors, `get` of 10 KB with one reading
+  Large values pay for it. In the final run, bound to 8 hardware threads, `get` of 10 KB with one reading
   thread is 39% ahead of Java. We have not measured three threads in that state. An application that
   moves them on a small machine sets `hazelcast.client.io.thread.count` to 3.
 
@@ -135,7 +136,8 @@ burst of 300 responses in one read. `CpuQuotaTest`, `IoThreadCountTest`, `UserEx
 - **The awake wait costs processor time to save waiting time.** It is the first part to drop if you
   do not want it. With `hazelcast.client.response.thread.spin.micros=0` it is off.
 - **PR 19 was measured with write threads of their own,** so it follows PR 14. It follows PR 18 because
-  one thread for both directions of TLS [is slower than master](tls.md#problem) on 8 processors.
+  one thread for both directions of TLS [is slower than master](tls.md#problem) on 8 hardware
+  threads.
 - **The gain of PR 29 is weak evidence:** single runs of 3 seconds, 9.6 to 7.0 µs for an event of a
   map with 4 listeners.
 
@@ -145,5 +147,5 @@ burst of 300 responses in one read. `CpuQuotaTest`, `IoThreadCountTest`, `UserEx
 |---|---|---|---|---|
 | 4 | Hand the responses of one read over together and wait awake while more come | One lock and one wake-up for a read. `get` with 32 callers 233K to 277K, `put` 160K to 179K | 380 | - |
 | 17 | Deliver the responses on the reading thread while it has time | One hand-over less under load: 9 to 14% less processor time with 32 callers, measured on top of the core; before PR 9 expect less | 320 | 4, 15 |
-| 19 | Size the thread pools by the cores that the process may use | With a quota of 4 CPUs, 128 callers: 10 to 13% more calls for 9 to 12% less time | 175 | 14, 18 |
+| 19 | Size the thread pools by the usable hardware threads | With a CPU quota of 4, 128 callers: 10 to 13% more calls for 9 to 12% less time | 175 | 14, 18 |
 | 29 | Give the events that arrive together to the listeners in one task | Less work for each event | 170 | - |

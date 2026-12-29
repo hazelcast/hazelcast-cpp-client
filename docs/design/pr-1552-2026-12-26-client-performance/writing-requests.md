@@ -22,9 +22,9 @@ rule.*
 - **One IO thread reads and writes.** Under load a request waits behind the responses.
 - **Queueing touches three shared words** and allocates two blocks. 9.5% of the slow memory accesses
   of the callers were in the push of `boost::lockfree::queue`.
-- **Too few requests in each system call.** With 128 callers a send carried two or three requests:
-  176,000 segments per second where Java sent 123,000. A `get_all` of 100 keys has about 85 requests,
-  and each could wake the writer.
+- **Too few requests in each system call.** With 128 callers one system call sent only two or
+  three requests. So the client sent more and smaller TCP packets: 176,000 per second, Java 123,000.
+  A `get_all` of 100 keys has about 85 requests, and each could wake the writer.
 
 ## Java client reference
 
@@ -40,9 +40,10 @@ write threads are ours.
   writes. One compare-and-swap adds the request and tells the caller if it has to find a writer. The
   queue replaces the one in
   [`BaseSocket`](../../../hazelcast/include/hazelcast/client/internal/socket/BaseSocket.h).
-- **`write_threads`** gives a write thread three connections before the next thread gets one, or two
-  with TLS, where the writer also encrypts. There are never more write threads than reading threads, so
-  a client on up to 8 cores has one. We have not measured that with more than three members.
+- **`write_threads`** gives a write thread three connections before the next thread gets one, or two with
+  TLS, where the writer also encrypts. There are never more write threads than reading threads, so a
+  client with up to 8 usable hardware threads has one. We have not measured that with more than three
+  members.
 - **`concurrency_detection`** remembers for 100 ms that callers met.
 - **`call_pattern`** counts the calls of a thread that it has not read yet. Such a thread leaves the
   write to the write thread, which sends several requests together. The count starts again after a

@@ -71,12 +71,12 @@ This design against Java (final state, 32 callers, 5 rounds):
 | Atomic long and reference, 6 operations | -2% to +3% | -45% to -49% |
 | Executor service, key owner | +12% | -46% |
 | PN counter `get` (later series, 6 rounds) | -12% and -16% | -22% |
-| the same, 128 callers | +4% and +2%; 8 processors +13% and +6% | -2% and 0%; 8 processors -11% and -8% |
+| the same, 128 callers | +4% and +2%; 8 hardware threads +13% and +6% | -2% and 0%; 8 hardware threads -11% and -8% |
 | Flake id | +13% | 5.5 times |
 
 - **Flake ids: every waiting caller gets its id at once.** Java gives most ids to the threads that run and
   lets the others wait, which saves wake-ups. We built that too, to compare (32 callers, 3 rounds on 8
-  processors, 5 on 40 hardware threads):
+  hardware threads, 5 on 40):
 
   | | Java | this design | like Java |
   |---|---|---|---|

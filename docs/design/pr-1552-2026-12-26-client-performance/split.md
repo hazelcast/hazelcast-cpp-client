@@ -23,7 +23,7 @@ flowchart LR
         direction LR
         n14["14 write<br/>threads"] --> n15["15 caller<br/>writes"] --> n16["16 gather"]
         n15 --> n17["17 reading thread<br/>delivers"]
-        n15 --> n18["18 TLS"]:::big --> n19["19 cores"]
+        n15 --> n18["18 TLS"]:::big --> n19["19 thread counts"]
         n4["4 batches"] --> n17
     end
     subgraph structs["structures"]
@@ -64,7 +64,7 @@ PR 20. PR 2, 3, 5, 6, 29, 36 and 37 are not in the picture.*
 | 16 | Gather requests before they are sent | 425 | 11, 15 | - | [writing](writing-requests.md) |
 | 17 | Deliver the responses on the reading thread while it has time | 320 | 4, 15 | #1547 | [responses](delivering-responses.md) |
 | 18 | Read and write a TLS connection on two threads | 720 | 15 | - | [TLS](tls.md) |
-| 19 | Size the thread pools by the cores that the process may use | 175 | 14, 18 | - | [responses](delivering-responses.md) |
+| 19 | Size the thread pools by the usable hardware threads | 175 | 14, 18 | - | [responses](delivering-responses.md) |
 | 20 | Start a call without writing to memory that all callers write | 705 | 1 | #1512, #1531, #1539 | [memory](memory.md) |
 | 21 | Read collections, ringbuffers and map views where the caller asks | 840 | 11, 12 | #1520, #1538, #1543 | [values](reading-values.md) |
 | 22 | Read a SQL result where the caller asks for it, with fewer allocations | 930 | 12, 20 | #1509, #1510, #1513, #1514, #1535, #1538, #1539 | [values](reading-values.md) |
@@ -162,7 +162,7 @@ measured again.
    [some seconds](delivering-responses.md#key-decisions).
    The latch in PR 25: a call that programs make rarely. The events in PR 29: weak evidence.
 7. **New defaults and properties** ([README](README.md#what-changes-for-an-application)): one reading
-   thread on up to 8 cores. In the final run it is ahead of Java there, also with 10 KB (+39%); in an older
-   series three threads were faster still with 10 KB. Is one the right default?
+   thread with up to 8 usable hardware threads. In the final run it is ahead of Java there, also with 10
+   KB (+39%); in an older series three threads were faster still with 10 KB. Is one the right default?
 8. **Who reviews what?** We need one person for 9, 10 and 12, one for the network side, and somebody who
    knows memory orders for 8.

@@ -1,4 +1,4 @@
-# Memory: shared words and blocks
+# Memory: shared words and memory blocks
 
 ```mermaid
 flowchart LR
@@ -30,9 +30,9 @@ from core to core.*
   changed by another core were there.
 - **`get_map()` for a map that exists** counts on one pointer for all threads: 77% of the samples with 32
   callers. Master makes 0.6 million such calls per second.
-- **Blocks travel.** A request with only a key takes a block of 1 KB. The IO thread allocates each
-  response and another thread frees it. After a continuation the pool thread frees what the caller
-  allocated.
+- **One thread allocates, another frees.** A memory block is one heap allocation. A request with only a
+  key takes a block of 1 KB. The IO thread allocates each response and another thread frees it.
+  After a continuation the pool thread frees what the caller allocated.
 
 ## Java client reference
 
@@ -55,12 +55,12 @@ This topic is work that C++ needs and Java does not.
   [`ClientMessage`](../../../hazelcast/include/hazelcast/client/protocol/ClientMessage.h),
   and new bytes are no longer filled with zeros first. A connection reads the next response into a
   message that nobody holds any more.
-- **`thread_blocks`**: a pool thread that frees a call puts its blocks on a list of the caller, without a
-  lock.
+- **`thread_blocks`**: a pool thread that frees a call puts its memory blocks on a list of the caller,
+  without a lock.
 
 ```mermaid
 flowchart LR
-    c["caller takes<br/>two blocks"]:::caller --> k["call"]:::caller
+    c["caller takes two<br/>memory blocks"]:::caller --> k["call"]:::caller
     k --> e["pool thread runs f,<br/>frees both"]:::executor
     e -->|"puts them back"| l["list of<br/>this caller"]:::caller
     l -->|"next call"| c
@@ -84,10 +84,10 @@ Figures here are older series, the branch without and with the change, unless th
 | Response into an old message | `put` with 32 callers 4% more calls (3 rounds); values of 1 KB with 128 callers 7 to 10% more on one host | at most 1,024 messages of up to 8 KB for each connection |
 | Blocks return to their caller | 9% more calls for 15% less time: the same load (8 rounds) | `put` with 32 callers 2.7% more time; at most 131 KB for each thread |
 
-**One idle client** on a host with 40 cores uses about 0.9 MB of heap. Its process has 16.5 MB resident
-and 115 threads, with a quota of 4 CPUs 13.8 MB and 37 threads (one run each). The prices above come on
-top as far as a load needs them. A near cache adds 65 KB of marks, a TLS connection [about 80
-KB](tls.md#key-decisions). A later change with its own ticket lowers the number of threads.
+**One idle client** on a host with 40 hardware threads uses about 0.9 MB of heap. Its process has 16.5 MB
+resident and 115 threads, with a CPU quota of 4 it is 13.8 MB and 37 threads (one run each). The prices
+above come on top as far as a load needs them. A near cache adds 65 KB of marks, a TLS connection [about
+80 KB](tls.md#key-decisions). A later change with its own ticket lowers the number of threads.
 
 | Idea | Result | Why not |
 |---|---|---|

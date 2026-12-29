@@ -22,10 +22,10 @@ decrypts, encrypts, reads and writes. Each step is a turn of its event loop. We 
 throughput.
 
 The other changes help TLS only in part. With all of them and without this one, a `get` with 128 callers
-was still 37% behind Java. On 8 processors, where the client then had one IO thread, a TLS client lost
-against master: `put` with 128 callers went from 63% to 77% behind Java, `put` of 10 KB with 32 callers
-from 14% to 44%. So the rule for few cores (PR 19) comes after this change, and until then a TLS client
-keeps its three IO threads. We have not measured that state on 8 processors.
+was still 37% behind Java. On 8 hardware threads, where the client then had one IO thread, a TLS client
+lost against master: `put` with 128 callers went from 63% to 77% behind Java, `put` of 10 KB with 32
+callers from 14% to 44%. So the rule for few hardware threads (PR 19) comes after this change, and until
+then a TLS client keeps its three IO threads. We have not measured that state on 8 hardware threads.
 
 ## Java client reference
 
@@ -52,7 +52,7 @@ repository, so we link none.
 - **Our own code between OpenSSL and the socket.** Calls and processor time against Java, TLS 1.3 with
   AES-256-GCM, 5 rounds, 3 members, earlier state ("without" has all other changes of that time):
 
-  | Load | 40 hardware threads: master | without | with | 8 processors: master | with |
+  | Load | 40 hardware threads: master | without | with | 8 hardware threads: master | with |
   |---|---|---|---|---|---|
   | get, 32 callers | -38%, +131% | +6%, -17% | **+8%, -19%** | -45%, +179% | **+15%, -10%** |
   | get, 128 callers | -69%, +220% | -37%, 0% | **+11%, -8%** | -68%, +263% | **+12%, -2%** |
@@ -80,9 +80,9 @@ repository, so we link none.
 
 - **An error here can cut or mix up requests.** Review the mutex, the partial write and the new handshake of
   TLS 1.2 first. A test covers a context that allows partial writes.
-- **Large values on up to 8 cores.** One reading thread also decrypts. With values of 10 KB three
-  threads gave 30 to 64% more throughput than one (32 and 128 callers, 3 rounds). A `get` then took 26
-  to 39% more processor time.
+- **Large values with up to 8 usable hardware threads.** One reading thread also decrypts. With values of
+  10 KB three threads gave 30 to 64% more throughput than one (32 and 128 callers, 3 rounds). A `get` then
+  took 26 to 39% more processor time.
 - **Not measured:** OpenSSL other than 3.0, Windows, macOS.
 
 ## Pull requests of this topic

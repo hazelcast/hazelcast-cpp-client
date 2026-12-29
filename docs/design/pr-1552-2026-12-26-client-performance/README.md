@@ -25,16 +25,19 @@ We found four causes. Each has a measurement behind it.
 |---|---|---|
 | Too many thread switches: the response of one `get` passes through three threads of the client before the caller has its value | A prototype without them made 108K calls per second instead of 71K. Without the hand-over to the user executor alone it was no faster (one run on a laptop) | [Call and result](call-and-result.md), [responses](delivering-responses.md) |
 | A new thread for some calls: `then(f)` without a policy, `get_all`, `put_all` | `get_all` of 10 keys: 20% of Java's throughput, 7 times its processor time | [Continuations](continuations.md), [reading values](reading-values.md) |
-| Too few requests in each system call | 176K network segments per second where Java sends 123K | [Writing requests](writing-requests.md) |
-| Memory that all threads write, and blocks that another thread frees | A test build without the shared reference counts made 12% more asynchronous calls | [Memory](memory.md) |
+| Too few requests in each system call | With 128 callers one system call sends only two or three requests. So the client sends more and smaller TCP packets: 176K per second, Java 123K | [Writing requests](writing-requests.md) |
+| Memory costs: all threads update the same reference counts, and memory that one thread allocates is freed by another | A test build without the shared reference counts made 12% more asynchronous calls | [Memory](memory.md) |
 
 ## Result
 
-Each cell has the change in calls per second, then in processor time per call. "40" and "8" are two hosts
-with the same processors, 40 hardware threads each. On the second one the client may use 8. Medians of 5
-rounds, 3 members, values of 512 bytes. [measurements.md](measurements.md) has the method and more loads.
+Each cell has the change in calls per second, then in processor time per call. We measured on two different
+machines with the same processors, 40 hardware threads each. On the first one the client may use all 40, on
+the second one it is bound to 8, [on 8 separate cores](measurements.md#hardware-threads-and-cores). The
+[terms](#appendix-terms) say what a hardware thread and a caller are. Medians of 5 rounds, 3 members, values
+of 512 bytes. [measurements.md](measurements.md#method) has the method, a check that the two machines are
+comparable, and more loads.
 
-| Load: calls, time per call | 40: against master | 40: against Java | 8: against master | 8: against Java |
+| Load: calls, time per call | 40 hardware threads: against master | 40 hardware threads: against Java | 8 hardware threads: against master | 8 hardware threads: against Java |
 |---|---|---|---|---|
 | get, 32 callers | +53%, -72% | +4%, -22% | +112%, -68% | +14%, -10% |
 | put, 32 callers | +37%, -68% | +5%, -25% | +56%, -63% | +6%, -8% |
@@ -51,39 +54,43 @@ Over all 106 loads the median against Java is +7% calls and -22% processor time 
 threads, and +10% and -12% with 8. No load is behind master by more than the spread of its rounds.
 
 ```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2da44e, #8c959f"}}}}%%
+%%{init: {"xyChart": {"width": 760, "height": 460}, "themeVariables": {"xyChart": {"plotColorPalette": "#8c959f, #f08c00, #2da44e"}}}}%%
+%% -18 hides the bar: each client has its own color, and Mermaid draws a short bar for 0
 xychart-beta horizontal
-  title "Calls per second, Java = 100"
-  x-axis ["get, 32 callers", "put, 32", "get, 128", "put, 128"]
-  y-axis "percent of Java" 0 --> 130
-  bar [104, 105, 122, 112]
-  bar [68, 77, 38, 38]
+  title "Calls per second in thousands (longer is better)"
+  x-axis ["get, 32 callers: master 207", "Java 304", "this design 317", "put, 32 callers: master 149", "Java 193", "this design 203", "get, 128 callers: master 248", "Java 657", "this design 803", "put, 128 callers: master 170", "Java 443", "this design 498"]
+  y-axis 0 --> 900
+  bar [207, -18, -18, 149, -18, -18, 248, -18, -18, 170, -18, -18]
+  bar [-18, 304, -18, -18, 193, -18, -18, 657, -18, -18, 443, -18]
+  bar [-18, -18, 317, -18, -18, 203, -18, -18, 803, -18, -18, 498]
 ```
 
-*How far is master from Java, and where does the design end? Green is this design, the grey bar
-inside it is master. 40 hardware threads.*
+*How many calls does each client make? Three bars for each load: grey is the C++ client of master, orange
+is the Java client, green is the C++ client with this design. First machine, 40 hardware threads,
+medians of 5 rounds. [measurements.md](measurements.md#final-figures) has more loads.*
 
 ## The way of a call, before and now
 
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "20px"}, "flowchart": {"nodeSpacing": 30, "rankSpacing": 50, "subGraphTitleMargin": {"top": 5, "bottom": 25}}}}%%
 flowchart TB
+    subgraph after["this design: two hand-overs"]
+        c3["caller"]:::caller -->|"1"| w1["write thread"]:::writing
+        w1 --> m2["member"]:::other
+        m2 --> rd["reading thread"]:::reading
+        rd ---->|"2"| c4["caller decodes<br/>the value"]:::caller
+    end
     subgraph before["master: four hand-overs"]
-        direction LR
-        c1["caller"]:::caller -->|"1"| io1["IO thread<br/>writes"]:::reading
+        c1["caller"]:::caller -->|"1"| io1["IO thread writes"]:::reading
         io1 --> m1["member"]:::other
-        m1 --> io2["IO thread<br/>reads"]:::reading
-        io2 -->|"2"| r1["response<br/>thread"]:::response
-        r1 -->|"3"| e1["user<br/>executor"]:::executor
+        m1 --> io2["IO thread reads"]:::reading
+        io2 -->|"2"| r1["response thread"]:::response
+        r1 -->|"3"| e1["user executor"]:::executor
         e1 -->|"4"| c2["caller has<br/>the value"]:::caller
     end
-    subgraph after["this design: two hand-overs"]
-        direction LR
-        c3["caller"]:::caller -->|"1"| w1["write<br/>thread"]:::writing
-        w1 --> m2["member"]:::other
-        m2 --> rd["reading<br/>thread"]:::reading
-        rd -->|"2"| c4["caller decodes<br/>the value"]:::caller
-    end
-    before ~~~ after
+    %% These hidden links keep the same steps of both sides on the same row
+    c3 ~~~ io1
+    e1 ~~~ c4
     classDef caller fill:#ffd8a8,stroke:#e8590c,color:#1f2328
     classDef reading fill:#a5d8ff,stroke:#1971c2,color:#1f2328
     classDef writing fill:#96f2d7,stroke:#099268,color:#1f2328
@@ -92,22 +99,30 @@ flowchart TB
     classDef other fill:#dee2e6,stroke:#868e96,color:#1f2328
 ```
 
-*How many threads does a `get` pass through? A numbered arrow is a hand-over: one thread queues work
+*How many threads does a `get` pass through? The same steps are on the same row; the long arrow on the right
+skips the two threads that a `get` no longer needs. A numbered arrow is a hand-over: one thread queues work
 and wakes another one. This is the usual case under load. A caller that is alone writes itself and saves
 arrow 1. A busy reading thread hands over to a response thread, one arrow more.*
 
-The reading thread never decodes a value and never runs a continuation.
+The reading thread never runs a deserializer or a continuation of the application. A few other handlers of
+the application can still run there, see the [risks](#risks). The client's own bookkeeping, such as the count
+for `hazelcast.client.max.concurrent.invocations`, does not block. It runs directly on the thread that
+delivers the response, before the caller gets its result.
 
-These names hold in all documents:
+These names hold in all documents. "Usable" hardware threads are those that the client process may use, see the
+[terms](#appendix-terms):
 
 | Thread | What it does | How many |
 |---|---|---|
 | caller | Thread of the application that calls the client | yours |
-| reading thread | Reads the responses of its connections; #1410 calls it IO thread | 3; 1 on up to 8 cores or without smart routing |
+| reading thread | Reads the responses of its connections; #1410 calls it IO thread | 1 or 3, see "number of reading threads" below |
 | write thread (new) | Sends the requests of its connections | 1 for every 3 connections, 1 for every 2 with TLS; never more than reading threads |
 | response thread | Helps a reading thread that is busy | 4 |
-| user executor | Pool for continuations | 2 for each core, at least 8 |
+| user executor | Pool for continuations | 2 for each usable hardware thread, at least 8 |
 
+- **Number of reading threads:** by default the client starts 3. It starts only 1 in two cases: if it may use
+  8 hardware threads or fewer, or if smart routing is off, because it then has a connection to one member
+  only. `hazelcast.client.io.thread.count` sets another number.
 - **Awake wait:** a response thread looks for more work for a moment before it sleeps.
 - **Mark:** a note that a read of a near cache key is under way. Without its mark a value is not kept.
 - **Before and after:** results of the finished design come from one final run, or from a later one with
@@ -117,10 +132,18 @@ These names hold in all documents:
 ## Java client reference
 
 We took the structure from the Java client: the caller writes when it is alone, input and output
-have threads of their own, the caller decodes. There are four main departures, each because a
-measurement asked for it: the reading thread also delivers under load, the write thread waits 8 µs
-to gather requests, one write thread serves three connections, and a caller that waits for its
-continuation runs it. The topics name smaller ones, such as flake ids, and link the Java classes.
+have threads of their own, the caller decodes. The design differs from Java in four main points, each
+because a measurement asked for it:
+
+- The reading thread also delivers under load.
+- The write thread waits 8 µs to gather requests.
+- One write thread serves three connections.
+- A caller that waits for its continuation runs it.
+
+There are smaller differences too. For example, with [flake ids](structures.md#key-decisions) every waiting
+caller gets its id at once, while Java gives most ids to the threads that are already running. The topic
+documents describe these differences. Their section "Java client reference" links the Java classes that we
+compared with.
 
 ## Key decisions
 
@@ -141,18 +164,21 @@ continuation runs it. The topics name smaller ones, such as flake ids, and link 
    1% less with a thread for each connection.
    *Rejected:* one thread for all; with eight members it was up to 20% behind Java.
    [Writing requests](writing-requests.md)
-5. **The reading thread delivers up to 16 responses of each read.** This saves 9 to 14% processor
-   time with 32 callers. The price: a small call beside bursts of others waits 11 to 17% longer at
-   the 99th percentile in three of four patterns. *Rejected:* no limit; up to four times as long.
-   [Responses](delivering-responses.md)
+5. **The reading thread hands the first 16 responses of each read to their callers itself.** One read from
+   a socket can bring hundreds of responses. The reading thread gives the first 16 straight to their
+   callers and passes the rest to a response thread, so its other connections do not wait too long. If it
+   is more than 85% busy, the response threads deliver all of them. Compared with response threads only,
+   this saves 9 to 14% processor time with 32 callers. The price: a small call beside bursts of others
+   waits 11 to 17% longer at the 99th percentile in three of four patterns. *Rejected:* no limit; such a
+   call then waits up to four times as long. [Responses](delivering-responses.md)
 6. **`then(f)` without a policy runs on the user executor, or on the caller that waits for it.**
    With 32 callers `then(f)` reaches 122% of Java's throughput, on master 16%. *Rejected:* a new
    thread for each, as Boost does. *Price:* continuations that wait for each other can block the
    pool. [Continuations](continuations.md)
-7. **A hit in the near cache writes no shared memory.** 60 million hits per second with 32 callers;
-   master has 1.1 million, Java 47. *Rejected:* a mutex for each of 128 shards. It gave 20 million where
-   the first form of this map gave 51.
-   *Price:* a map of our own. [Near cache](near-cache.md)
+7. **A hit in the near cache takes no lock and writes almost no memory that other callers use.** So
+   callers hardly slow each other down: 60 million hits per second with 32 callers; master has 1.1
+   million, Java 47. *Rejected:* a mutex for each of 128 shards. It gave 20 million where the first form
+   of this map gave 51. *Price:* a map of our own. [Near cache](near-cache.md)
 8. **One connection for each member stays.** A second one gave 2 to 3% more calls with 512 bytes and 28%
    more writes of 10 KB (2 rounds), and costs every member a socket and its buffers for each client.
    Java has one by default too.
@@ -170,12 +196,13 @@ continuation runs it. The topics name smaller ones, such as flake ids, and link 
 
   | `hazelcast.client.` ... | Default | Meaning |
   |---|---|---|
-  | `io.thread.count` | -1, was 3 | reading threads; -1 chooses 1 or 3, see the table above |
+  | `io.thread.count` | -1, was 3 | number of reading threads; -1 lets the client choose [1 or 3](#the-way-of-a-call-before-and-now) |
   | `response.thread.count` | 4, was 2 | 0: the reading thread delivers all responses |
   | `response.thread.dynamic` | true, new | false: response threads deliver all responses, as on master |
-  | `response.thread.spin.micros` | -1, new | length of the awake wait; -1 is 100, or 0 on up to 4 cores |
+  | `response.thread.spin.micros` | -1, new | length of the awake wait; -1 is 100, or 0 with up to 4 usable hardware threads |
 
-- **The user executor** counts the cores that the process may use and no longer those of the host.
+- **The user executor** counts the [usable hardware threads](#appendix-terms) and no longer all of the
+  host.
 - **`get_all` and `put_all` at the call limit.** With `hazelcast.client.max.concurrent.invocations`
   and no backoff timeout, a call that needs more requests than the limit always fails. Java has the
   same rule.
@@ -212,13 +239,13 @@ were killed; no call hung, was lost or ran twice. That run is of an earlier stat
 | Risk | What limits it |
 |---|---|
 | A new Boost version changes `boost::detail::shared_state` | One header uses it. The open fix #1511 adds a nightly build with Boost 1.93. We tested 1.83, 1.90 and 1.93 |
-| Library code that blocks on the reading thread stops all its connections | Continuations and deserializers never run there. A log handler, the destructor of a value whose future is dropped during the delivery and, until #1547 is merged, the `disconnected` handler of a lifecycle listener can. For our own handlers only review and tests check it |
+| One reading thread serves several connections. If code on it blocks, for example waits for a lock or for another call, the client reads no response from any of these connections until that code returns | *Code of the application:* continuations and deserializers never run there. By default they run on the caller that waits for the result or on the user executor ([details](continuations.md)). Three things can still run on the reading thread: a log handler, the destructor of a value whose future the application has dropped, and the `disconnected` handler of a lifecycle listener, until #1547 is merged. *Code of the client:* it must not block there. Nothing enforces this rule; only review and tests check it |
 | Continuations that wait for each other block the user executor | At least 8 threads, a warning in the log after 5 seconds, `boost::launch::async`, the manual |
 | Values such as the pause of 8 µs, 16 responses for each read, 85% for a busy reading thread and 3 connections for each write thread come from our hosts | The pause turns itself off with late timers. The others are constants |
 | More code: queues, meters, tables, a map | Each part has unit tests without a member. A part that does not pay for itself can be left out, see [split.md](split.md) |
-| A response thread stays awake after a busy moment and uses up to a whole processor | The reading thread [tries to take the work back](delivering-responses.md#key-decisions) after a second. The state still begins, in about 1 of 10 to 20 runs of `set` with 32 callers. It then lasted 1 to 5 seconds, not to the end of the run |
+| A response thread stays awake after a busy moment and uses up to one whole hardware thread | The reading thread [tries to take the work back](delivering-responses.md#key-decisions) after a second. The state still begins, in about 1 of 10 to 20 runs of `set` with 32 callers. It then lasted 1 to 5 seconds, not to the end of the run |
 | Something goes wrong in production | `response.thread.dynamic=false` gives the responses back to the response threads, `boost::launch::async` gives a continuation its own thread, both as on master. The write path and the near cache have no switch |
-| Only on Linux: the sleep on a futex, the 8 µs pause, the count of cores by affinity and quota, the end of the awake wait on a full host | Other systems use the condition variable, no pause, the cores of the host. Where a system does not tell the processor time of a thread, response threads deliver under load |
+| Only on Linux: the sleep on a futex, the 8 µs pause, the count of usable hardware threads by affinity and quota, the end of the awake wait on a full host | Other systems use the condition variable, no pause, all hardware threads of the host. Where a system does not tell the processor time of a thread, response threads deliver under load |
 | Speed on ARM, Windows and virtual machines | Not measured |
 
 ## How to read and review
@@ -240,3 +267,14 @@ the CI; look there for the code, but do not review it there.
 | [tls.md](tls.md) | TLS |
 | [memory.md](memory.md) | allocations, shared memory, `get_map()` |
 | [measurements.md](measurements.md) | the figures |
+
+## Appendix: terms
+
+| Term | Meaning |
+|---|---|
+| processor | The chip in a socket. Our test machines have two. In "processor time" it is the time that the threads of the client process run |
+| core | A physical core of a processor |
+| hardware thread | What Linux calls a CPU: it runs one software thread at a time. A core has one or two, see [the test machines](measurements.md#hardware-threads-and-cores) |
+| usable hardware threads | Those that the client process may use. On Linux: the number in its CPU affinity (`taskset`, cpuset), or the CPU quota of its control group, rounded up, if that is smaller. On other systems: all of the host |
+| software thread | A thread that a program opens, for example with `std::thread`. There can be many more of them than hardware threads; the operating system shares the hardware threads among them |
+| caller | A software thread of the application that calls the client. "128 callers" are 128 such threads. The threads of the client come on top |
