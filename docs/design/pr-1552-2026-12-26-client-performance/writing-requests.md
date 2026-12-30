@@ -102,7 +102,7 @@ Figures here are older series, the branch without and with the change, unless th
 | Callers write small requests under load | 10 to 19% fewer calls (3 rounds) | the system call costs a busy caller more than the hand-over |
 | The reading thread writes small requests | 3 to 4% fewer calls (4 rounds) | it has to read |
 | A second thread for each IO context | asynchronous `get` of 10 KB 20% slower (3 rounds) | more processor time on every load |
-| A write thread for each connection | `set` of 10 KB with 80 callers 6 and 10% more calls, small values level (12 rounds, two hosts) | 9 to 22% more processor time on every load |
+| A write thread for each connection | `set` of 10 KB with 80 callers 6 and 10% more calls, small values no difference (12 rounds, two hosts) | 9 to 22% more processor time on every load |
 | The client finds the number of write threads itself | built and dropped | nothing it can measure tells a good number from a bad one |
 
 ## Tests

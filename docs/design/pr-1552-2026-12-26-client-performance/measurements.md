@@ -74,7 +74,7 @@ The [terms](README.md#appendix-terms) say how the client counts the hardware thr
 **What to read carefully.** The final tables compare the finished design. The gains of single changes in
 the topic documents are older: they compare a state with and without one change, mostly with each
 program run twice in a round, and they do not add up. Some come from a host with 24 hardware threads
-and two members, whose clock follows the load; the text says so. Profiles and hardware counters ran
+and two members, whose [clock follows the load](README.md#appendix-terms); the text says so. Profiles and hardware counters ran
 apart from the measurements, because they cost processor time themselves.
 
 **Java's warm-up of 5 seconds is short for its processor time.** With 120 seconds its calls per second
@@ -230,8 +230,8 @@ a `put` with 160 callers, and nothing that we can measure with 32.
 | put, 160 callers | -2% and +8% | -24% and -25% |
 
 `put` with 160 callers changes from series to series: in another one it was 6% behind on host 2. In a
-comparison of 15 minutes for each test both clients were level in the mean of 5 rounds. A write thread for each
-connection brings `set` level with Java, but [costs too much](writing-requests.md#key-decisions).
+comparison of 15 minutes for each test both clients were equally fast in the mean of 5 rounds. A write thread for each
+connection makes `set` as fast as in Java, but [costs too much](writing-requests.md#key-decisions).
 
 **Not covered:** ARM, Windows, macOS and virtual machines; more than 8 members; TLS with this final state
 ([tls.md](tls.md) has older figures).

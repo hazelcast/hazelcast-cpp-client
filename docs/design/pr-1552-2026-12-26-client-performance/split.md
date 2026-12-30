@@ -160,7 +160,8 @@ measured again.
    µs before it sleeps: it costs 2 to 4% processor time with a fixed clock and saves 9% of the calls
    where the clock follows the load. With PR 17 a busy moment can keep a response thread awake for
    [some seconds](delivering-responses.md#key-decisions).
-   The latch in PR 25: a call that programs make rarely. The events in PR 29: weak evidence.
+   The latch in PR 25: a call that programs make rarely. The events in PR 29: weak evidence, so it [waits](delivering-responses.md#risks) for a
+   measurement in several rounds and a test.
 7. **New defaults and properties** ([README](README.md#what-changes-for-an-application)): one reading
    thread with up to 8 usable hardware threads. In the final run it is ahead of Java there, also with 10
    KB (+39%); in an older series three threads were faster still with 10 KB. Is one the right default?

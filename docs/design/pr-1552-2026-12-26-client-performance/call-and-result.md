@@ -112,12 +112,16 @@ Figures here are older series, the branch without and with the change, unless th
 - **The caller owns the call.** Of the 9.3 frees on another thread 4.2 were left, and the
   asynchronous `get` doubled with glibc, from about 275,000 to about 540,000 calls per second (3
   rounds, 40 hardware threads).
+- **A caller sleeps on a futex.** Without it a call takes 3 to 8% more processor time with 32 and 128
+  callers and makes up to 2% fewer calls. With one caller we can measure no difference (10 rounds, two
+  hosts). The build without it, which other systems use, passes the tests with both sanitizers.
 - **No continuation, also for calls without a value.** `set` with 32 callers went from 14% behind
   Java to 4% ahead, and its processor time from +103% to +6% (5 rounds).
 
 | Idea | Result | Why not |
 |---|---|---|
 | A future type of our own | same cost at run time (not built) | changes every public signature |
+| Remove only the response thread: the reading thread delivers, the user executor and `boost::promise` stay | against master 6% fewer to 10% more calls for 9 to 18% less processor time. The branch: 27 to 229% more for 50 to 74% less (1, 32 and 128 callers, 10 rounds, two hosts) | the hand-over to the executor costs more than the one to the response thread. With it, our design takes 34 to 70% more processor time with 32 and 128 callers |
 | Fewer allocations only, same owner | 17 to 13 blocks for a `get`: about 3% more calls | who frees matters more than how many |
 | Queue entry inside the invocation, alone | no gain | useful only with the [new write queue](writing-requests.md), and kept there |
 | Invocation and result in one block | not built | 1,112 bytes, above the size that glibc keeps for each thread |

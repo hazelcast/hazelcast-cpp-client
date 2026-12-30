@@ -169,8 +169,9 @@ compared with.
    callers and passes the rest to a response thread, so its other connections do not wait too long. If it
    is more than 85% busy, the response threads deliver all of them. Compared with response threads only,
    this saves 9 to 14% processor time with 32 callers. The price: a small call beside bursts of others
-   waits 11 to 17% longer at the 99th percentile in three of four patterns. *Rejected:* no limit; such a
-   call then waits up to four times as long. [Responses](delivering-responses.md)
+   waits 11 to 17% longer at the 99th percentile in [three of the four loads](delivering-responses.md#key-decisions)
+   that we put beside it. *Rejected:* no limit; such a call then waits up to four times as long.
+   [Responses](delivering-responses.md)
 6. **`then(f)` without a policy runs on the user executor, or on the caller that waits for it.**
    With 32 callers `then(f)` reaches 122% of Java's throughput, on master 16%. *Rejected:* a new
    thread for each, as Boost does. *Price:* continuations that wait for each other can block the
@@ -215,7 +216,7 @@ compared with.
 | Load | Against Java | Why it stays |
 |---|---|---|
 | `get` and `put`, 128 callers, on an older host with 24 hardware threads | 5 to 6% fewer calls, 10% more processor time. With 32 callers 3 to 9% more calls for 22% less | [The clock](measurements.md#behind-java) of that host follows the load. C++ needs 12 to 15% fewer cycles for a call, so it gets a slower clock. At an equal, high clock it uses 2 to 18% less time, and is still about 3% behind in `get` |
-| `pn_counter::get()`, 32 callers, 40 hardware threads | 8 to 16% fewer calls for 12 to 22% less processor time | Mostly the member: its queue for client calls. With 8 threads there instead of 40 both clients are level and 34 to 49% faster. The median call is as fast as in Java, the slow calls are slower. Why the queue stalls more often for C++ is not known |
+| `pn_counter::get()`, 32 callers, 40 hardware threads | 8 to 16% fewer calls for 12 to 22% less processor time | Mostly the member: its queue for client calls. With 8 threads there instead of 40, Java is 34% and C++ 49% faster, and the two are equally fast. The median call is as fast as in Java, the slow calls are slower. Why the queue stalls more often for C++ is not known |
 | `set` of 10 KB, 80 callers | 4 to 5% fewer calls for 28% less processor time | More write threads close it, for 9 to 22% more processor time [on every load](writing-requests.md#key-decisions) |
 | `get_map()` of a map that exists | 99 million per second with 32 callers, Java 293 | The mutex in `boost::shared_future::get()`. Another return type would change the public API. Keep the map in a variable |
 | Flake ids, 32 callers that never pause | 13% more ids per second, for more than 5 times the processor time | [On purpose](structures.md#key-decisions): every waiting caller is served at once |
@@ -277,4 +278,5 @@ the CI; look there for the code, but do not review it there.
 | hardware thread | What Linux calls a CPU: it runs one software thread at a time. A core has one or two, see [the test machines](measurements.md#hardware-threads-and-cores) |
 | usable hardware threads | Those that the client process may use. On Linux: the number in its CPU affinity (`taskset`, cpuset), or the CPU quota of its control group, rounded up, if that is smaller. On other systems: all of the host |
 | software thread | A thread that a program opens, for example with `std::thread`. There can be many more of them than hardware threads; the operating system shares the hardware threads among them |
+| clock that follows the load | The clock is the speed of a processor in GHz. On our older host the system lowers it when a hardware thread has little to do, to save power, and raises it when it is busy. So a thread that sleeps often runs slower after it wakes up. On a host with a fixed or constant clock the speed stays the same |
 | caller | A software thread of the application that calls the client. "128 callers" are 128 such threads. The threads of the client come on top |
