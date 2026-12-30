@@ -21,6 +21,8 @@ flowchart LR
 *Why do more callers make each call slower? All of them write the same word, and its cache line moves
 from core to core.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 - **Reference counts** were 20 to 30% of the callers' time in an asynchronous `get`. The expensive ones

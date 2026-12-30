@@ -17,6 +17,8 @@ flowchart TB
 *Which thread writes a request? One thread at a time writes to a connection. TLS follows the same
 rule.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 - **One IO thread reads and writes.** Under load a request waits behind the responses.

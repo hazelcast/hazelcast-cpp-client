@@ -15,6 +15,8 @@ flowchart TB
 *Which thread gives a response to its caller? Responses that change many near cache keys always go to
 a response thread.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 - **Every response takes a lock and a wake-up** on its way to a response thread.

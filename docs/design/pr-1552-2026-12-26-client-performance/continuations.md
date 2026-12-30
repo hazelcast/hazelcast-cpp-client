@@ -16,6 +16,8 @@ flowchart TB
 *Where does my continuation run? If the result is there already, `launch::sync` runs `f` at once on
 the thread that calls `then()`. While all pool threads are busy, your executor waits too.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 A continuation is code of the application and may block, so the reading thread must not run it.

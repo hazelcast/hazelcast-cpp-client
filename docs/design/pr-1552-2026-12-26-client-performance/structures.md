@@ -12,6 +12,8 @@ flowchart LR
 *Who does the bookkeeping of a call? The thread that has the response. Only a failure needs a thread
 that may block.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 Some structures do more than return a value. A fenced lock notes its session, a PN counter stores its

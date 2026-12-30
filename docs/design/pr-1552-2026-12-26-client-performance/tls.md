@@ -14,6 +14,8 @@ flowchart LR
 *Who works on a TLS connection? Two threads at the same time. They exclude each other only while
 OpenSSL works on one record.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 The TLS stream of Boost.Asio does not allow a read and a write at the same time. So one IO thread

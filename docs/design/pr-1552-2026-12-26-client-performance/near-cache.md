@@ -16,6 +16,8 @@ flowchart TB
 
 *How does an old value stay out of the near cache? A value without its mark is not kept.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 Final run, 40 hardware threads, calls per second and processor time per call:

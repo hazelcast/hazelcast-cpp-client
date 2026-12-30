@@ -47,13 +47,15 @@ the same.
 - **A caller sleeps once.** On Linux it waits on a futex word. Boost's condition variable needs a
   second system call after each wake-up. Other platforms use it, and so does a `boost::thread`,
   which can be interrupted.
-- **Delivery may refuse.** The reading thread must not run code that can block. If an outcome needs
-  such code and no caller waits to run it, the delivery is repeated on the user executor.
+- **Delivery may refuse.** The reading thread must not run code that can block. There are three kinds:
+  a continuation, a call that fills a container of the caller, such as `drain_to`, and some error
+  handlers of the client. If an outcome needs such code and no caller waits to run it, the delivery is
+  repeated on the user executor.
 
 ```mermaid
 flowchart TB
-    a["reading thread has<br/>the response"]:::reading --> q1(["Does the outcome need<br/>code that may block?"])
-    q1 -->|"no"| b["stores it,<br/>wakes the caller"]:::reading
+    a["reading thread stores<br/>the response"]:::reading --> q1(["Must other code run,<br/>such as a continuation?"])
+    q1 -->|"no"| b["wakes the caller,<br/>which decodes the value"]:::reading
     q1 -->|"yes"| q2(["Does a caller<br/>wait for it?"])
     q2 -->|"yes"| c["wakes the caller,<br/>which runs the code"]:::caller
     q2 -->|"no"| d["user executor<br/>runs the code"]:::executor
@@ -62,14 +64,40 @@ flowchart TB
     classDef executor fill:#ffec99,stroke:#f08c00,color:#1f2328
 ```
 
-*Which thread finishes a call? Most calls take the first way.*
+*Which thread finishes a call? Most calls, such as a plain `get`, take the way on the left. The other two
+keep code that may block off the reading thread.*
+
+**Who runs the code that may block?** `invocation_state` keeps this in one of four states, under the mutex
+of the future:
+
+```mermaid
+stateDiagram-v2
+    [*] --> none
+    none --> ready: no such code
+    none --> promised: a caller sleeps in get()
+    none --> offered: nobody waits
+    promised --> taken: that caller wakes up
+    offered --> taken: a pool thread or<br/>a caller that comes now
+    taken --> ready
+    ready --> [*]
+```
+
+*What if a caller comes right after the delivery was refused? The code is `offered`, and the first thread
+that takes it runs it, so it runs once. `ready` is the state of the future, not one of the four.*
 
 **Life cycle.**
 
 - If a connection closes, the client sends its open calls again with a new id, or ends them with
-  `target_disconnected` if they must not be repeated. A call that only waits for its backup keeps
-  waiting for it or for its timeout.
-- At a shutdown the open calls end with `hazelcast_client_not_active`.
+  `target_disconnected` if they must not be repeated.
+- If an attempt fails after the invocation timeout, the call is not sent again. It ends with
+  `operation_timeout`.
+- A call that has its response and waits only for its backup keeps waiting when the connection closes. If
+  the backup does not answer in time, the caller gets the response. With
+  `hazelcast.client.operation.fail.on.indeterminate.state` it gets `indeterminate_operation_state`.
+- At a shutdown the open calls end with `hazelcast_client_not_active`. A call between two attempts gets
+  the same error when its next attempt starts, and the shutdown waits for that.
+- The thread that ends the call frees its call id, just before the caller can see the outcome. So the
+  caller can start its next call at once.
 - If the caller drops the future, the request still goes out and the response ends the invocation.
 
 ## Key decisions
@@ -77,8 +105,10 @@ flowchart TB
 Figures here are older series, the branch without and with the change, unless the text says otherwise.
 
 - **Derive from Boost's shared state.** Public signatures keep `boost::future`, and the dependence
-  sits in one header. If Boost renames something, the client does not compile. If Boost changes the
-  behaviour, we rely on the tests of the results. We checked Boost 1.83, 1.90 and 1.93.
+  sits in one header, `invocation_result.h`. The public header `imap.h` includes it. So if a newer Boost
+  renames something, neither the client nor an application that includes `imap.h` compiles. If Boost
+  changes the behaviour, we rely on the tests of the results. We checked Boost 1.83, 1.90 and 1.93, and
+  PR 9 has to name the supported versions in the user docs.
 - **The caller owns the call.** Of the 9.3 frees on another thread 4.2 were left, and the
   asynchronous `get` doubled with glibc, from about 275,000 to about 540,000 calls per second (3
   rounds, 40 hardware threads).
@@ -101,9 +131,14 @@ Figures here are older series, the branch without and with the change, unless th
 
 ## Risks
 
-- **PR 9 is the hardest to review.** Read `deliver`, then `wait_for_outcome` against `publish`, then
-  the ownership in the first picture.
-- **`retry()` while the first request is still queued.** The copy protects it; PR 1 has the test.
+The work is split into 37 planned pull requests. "PR 1" and "PR 9" are numbers in
+[that plan](split.md), not on GitHub. The table below lists the two that build this design.
+
+- **PR 9, "Complete a call without a second thread", is the hardest to review here.** It adds
+  `invocation_state`, where the reading thread and the caller meet. Read `deliver`, then
+  `wait_for_outcome` against `publish`, then the ownership in the first picture.
+- **`retry()` while the first request is still queued.** The copy protects it; PR 1, which moves
+  the request into the invocation, has the test.
 
 ## Pull requests of this topic
 

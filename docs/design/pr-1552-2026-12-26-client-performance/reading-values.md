@@ -11,6 +11,8 @@ flowchart LR
 
 *When does a response become a value? When somebody asks for it, on the thread that asks.*
 
+PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
+
 ## Problem
 
 On master a client thread copies the value out of the response and decodes it, and the caller frees
