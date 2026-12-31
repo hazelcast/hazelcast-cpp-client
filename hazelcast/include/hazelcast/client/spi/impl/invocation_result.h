@@ -210,7 +210,11 @@ public:
     T get(boost::unique_lock<boost::mutex>& lock) override
     {
         await_and_decode(lock);
-        return boost::detail::shared_state<T>::get(lock);
+        // An application may keep a future that it has read. The owner goes
+        // after the unlock: its destructor may want the mutex.
+        const auto owner = take_owner();
+        boost::unique_lock<boost::mutex> until_read(std::move(lock));
+        return boost::detail::shared_state<T>::get(until_read);
     }
 
     typename boost::detail::shared_state<T>::shared_future_get_result_type
@@ -276,8 +280,9 @@ public:
         // It keeps this state until it has run
         this->continuations.push_back(std::move(continuation));
         if (this->done) {
+            const auto pool = user_executor();
             lock.unlock();
-            ask_for_thread();
+            ask_for_thread(pool.get());
             lock.lock();
         }
     }
@@ -313,12 +318,20 @@ protected:
     virtual void decode_outcome() {}
 
     /**
-     * To be called only when the outcome is there: the owner of a result can
-     * come with it, on another thread.
-     * @return the user executor of the client, valid as long as this state, or
-     * null if it is not known
+     * To be called only when the outcome is there and with the mutex held: the
+     * owner of a result can come with the outcome, on another thread, and goes
+     * when the value is read.
+     * @return the user executor of the client, or null if it is not known
      */
-    virtual util::hz_thread_pool* user_executor() const { return nullptr; }
+    virtual std::shared_ptr<util::hz_thread_pool> user_executor() const
+    {
+        return nullptr;
+    }
+
+    /// Called with the mutex held when get() reads the outcome: nothing needs
+    /// the owner after that. A then() on a future that was read gets a new
+    /// thread.
+    virtual std::shared_ptr<result_owner> take_owner() { return nullptr; }
 
     /**
      * As user_executor.
@@ -587,26 +600,28 @@ private:
         auto waiting = this->continuations.size();
         // A continuation may be what keeps this state
         const auto self = this->shared_from_this();
+        const bool runs_here = may_run && waiting == 1 && launched.empty();
+        const auto pool = waiting > 0 && !runs_here ? user_executor() : nullptr;
         lock.unlock();
         wake(word_sleeps);
         for (const auto& each : launched) {
             each->launch_continuation();
         }
-        if (may_run && waiting == 1 && launched.empty()) {
+        if (runs_here) {
             run_waiting_continuation();
             return;
         }
         for (; waiting > 0; --waiting) {
-            ask_for_thread();
+            ask_for_thread(pool.get());
         }
     }
 
     /// Asks the user executor for a thread which runs a continuation that waits
     /// in this state
-    void ask_for_thread()
+    void ask_for_thread(util::hz_thread_pool* pool)
     {
         auto self = this->shared_from_this();
-        default_executor::run(user_executor(), boost::executors::work([self]() {
+        default_executor::run(pool, boost::executors::work([self]() {
                                   static_cast<invocation_state*>(self.get())
                                     ->run_waiting_continuation();
                               }));
@@ -925,9 +940,14 @@ private:
         leave_guard();
     }
 
-    util::hz_thread_pool* user_executor() const override
+    std::shared_ptr<util::hz_thread_pool> user_executor() const override
     {
-        return owner_ ? &owner_->user_executor() : nullptr;
+        return { owner_, owner_ ? &owner_->user_executor() : nullptr };
+    }
+
+    std::shared_ptr<result_owner> take_owner() override
+    {
+        return std::move(owner_);
     }
 
     /// The invocation, which lives as long as the outcome may be read
@@ -1103,9 +1123,14 @@ private:
         }
     }
 
-    util::hz_thread_pool* user_executor() const override
+    std::shared_ptr<util::hz_thread_pool> user_executor() const override
     {
-        return owner_ ? &owner_->user_executor() : nullptr;
+        return { owner_, owner_ ? &owner_->user_executor() : nullptr };
+    }
+
+    std::shared_ptr<result_owner> take_owner() override
+    {
+        return std::move(owner_);
     }
 
     util::lifetime_guard* client_guard() const override
@@ -1257,9 +1282,9 @@ private:
         this->result.emplace(std::forward<Value>(value));
     }
 
-    util::hz_thread_pool* user_executor() const override
+    std::shared_ptr<util::hz_thread_pool> user_executor() const override
     {
-        return user_executor_.get();
+        return user_executor_;
     }
 
     std::shared_ptr<util::hz_thread_pool> user_executor_;
@@ -1555,7 +1580,9 @@ struct collected_decoder
 
     auto operator()(protocol::ClientMessage&) -> decltype(merger(*collector))
     {
-        return merger(*collector);
+        // The invocations of the parts go with it, not with the future
+        const auto read = std::move(collector);
+        return merger(*read);
     }
 };
 
