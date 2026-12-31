@@ -1,4 +1,4 @@
-# Memory: shared words and memory blocks
+# Memory: shared memory words and memory blocks
 
 ```mermaid
 flowchart LR
@@ -18,8 +18,8 @@ flowchart LR
     classDef shared fill:#dee2e6,stroke:#868e96,color:#1f2328
 ```
 
-*Why do more callers make each call slower? All of them write the same word, and its cache line moves
-from core to core.*
+*Why do more callers make each call slower? All of them write the same
+[memory word](README.md#appendix-terms), and its cache line moves from core to core.*
 
 PR numbers in this document are those of [the plan](split.md), not GitHub numbers.
 

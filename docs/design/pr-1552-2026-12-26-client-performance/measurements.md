@@ -148,14 +148,15 @@ The last two rows have 4 callers with 64 `get` calls in flight each, and 8 round
 
 ## Behind Java
 
-Loads whose median is behind, in calls or in processor time. **Bold** is more than the spread.
+Loads whose median is behind, in calls or in processor time. ❗ marks those that are behind by more than
+the spread.
 
 | Load, callers | Cores | Calls | Time | Spread of the calls |
 |---|---|---|---|---|
-| **`get_map()` of a map that exists, 32** | 40 | -66% | 3 times | 5% |
-| | 8 | -68% | 2 times | 3% |
-| **Topic publish, 128** | 40 | -20% | +8% | 14% |
-| **`execute_on_keys()`, 32** | 8 | -1.9% | -39% | 1.4% |
+| ❗ **`get_map()` of a map that exists, 32** | 40 | -66% | 3 times | 5% |
+| ❗ the same | 8 | -68% | 2 times | 3% |
+| ❗ **Topic publish, 128** | 40 | -20% | +8% | 14% |
+| ❗ **`execute_on_keys()`, 32** | 8 | -1.9% | -39% | 1.4% |
 | the same | 40 | -1.6% | -39% | 5% |
 | Ringbuffer add, 128 | 40 | -7% | +3% | 35% |
 | Set contains, 128 | 40 | -3% | -3% | 22% |
@@ -165,7 +166,7 @@ Loads whose median is behind, in calls or in processor time. **Bold** is more th
 | Map entries, 128; ringbuffer add_all, 32; get_all of 10 keys, 32 | 40 | -1% | -19% to -38% | 5% to 30% |
 | List set, 32 | 8 | -1% | -1% | 18% |
 | Map clear, 32; replicated map put_all, 32 | 40 | 0% | -28%, -15% | 2% to 7% |
-| **Map remove, 128** | 8 | +7% | +2.6% | 3% |
+| ❗ **Map remove, 128** | 8 | +7% | +2.6% | 3% |
 | `put_if_absent()`, 128 | 8 | +4% | +1% | 3% |
 | PN counter get, 32 (later series, 6 rounds) | 40 | -12% and -16% | -22% | two runs of one build |
 | Flake id, 32 | 40 | +13% | 5.5 times | not computed |

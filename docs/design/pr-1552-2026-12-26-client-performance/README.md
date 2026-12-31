@@ -205,6 +205,8 @@ compared with.
   | `response.thread.count` | 4, was 2 | 0: the reading thread delivers all responses |
   | `response.thread.dynamic` | true, new | false: response threads deliver all responses, as on master |
   | `response.thread.spin.micros` | -1, new | length of the awake wait; -1 is 100, or 0 with up to 4 usable hardware threads |
+  | `concurrent.window.ms` | 100, new | for advanced use, as in Java: how long the client counts as used by several threads after it noticed that. Change it only if you measured your own load. Not built yet |
+  | `io.write.through` | true, new | as in Java; false: a caller never writes its request itself. Not built yet |
 
 - **The user executor** counts the [usable hardware threads](#appendix-terms) and no longer all of the
   host.
@@ -282,5 +284,6 @@ the CI; look there for the code, but do not review it there.
 | hardware thread | What Linux calls a CPU: it runs one software thread at a time. A core has one or two, see [the test machines](measurements.md#hardware-threads-and-cores) |
 | usable hardware threads | Those that the client process may use. On Linux: the number in its CPU affinity (`taskset`, cpuset), or the CPU quota of its control group, rounded up, if that is smaller. On other systems: all of the host |
 | software thread | A thread that a program opens, for example with `std::thread`. There can be many more of them than hardware threads; the operating system shares the hardware threads among them |
+| shared memory word, shared memory words | A small piece of memory, 8 bytes or less, that several threads write, for example a counter or a pointer. It is like one pen that many people share: writing takes a moment, passing the pen around takes most of the time. The "pen" is the cache line, the 64 bytes around the word. Only the core that has it can write, so it moves from core to core and the others wait, although there is no lock |
 | clock that follows the load | The clock is the speed of a processor in GHz. On our older host the system lowers it when a hardware thread has little to do, to save power, and raises it when it is busy. So a thread that sleeps often runs slower after it wakes up. On a host with a fixed or constant clock the speed stays the same |
 | caller | A software thread of the application that calls the client. "128 callers" are 128 such threads. The threads of the client come on top |
