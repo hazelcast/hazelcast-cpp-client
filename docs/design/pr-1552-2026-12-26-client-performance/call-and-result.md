@@ -12,7 +12,7 @@ flowchart LR
 ```
 
 *Who keeps whom alive? Orange belongs to one call, grey to the client. After the response only the
-future holds the orange part, so the caller frees it.*
+future holds the orange part. So the caller frees it: when `get()` returns, or when it drops the future.*
 
 ## Problem
 
@@ -112,6 +112,19 @@ Figures here are older series, the branch without and with the change, unless th
 - **The caller owns the call.** Of the 9.3 frees on another thread 4.2 were left, and the
   asynchronous `get` doubled with glibc, from about 275,000 to about 540,000 calls per second (3
   rounds, 40 hardware threads).
+- **`get()` lets go of the call when it returns or throws.** Else a future that is read and kept would
+  hold its request and response. Heap in use after 100,000 `put` calls, all futures kept (3 rounds):
+
+  | | master | without this | with it |
+  |---|---|---|---|
+  | 10 KB, after `get()` | 40 MB | 1,985 MB | **85 MB** |
+  | 1 KB, after `get()` | 40 MB | 401 MB | **57 MB** |
+  | 10 KB, not read | 1,018 MB | 2,173 MB | 2,173 MB |
+
+  No load is slower by a rule that we fixed before (two hosts, 10 or 20 rounds). A future that nobody
+  reads still holds both messages; 1,018 MB of the last row are the old values that `put` returns. A
+  `shared_future` also keeps its call, because another copy may still attach a continuation. The master
+  column is from an earlier series.
 - **A caller sleeps on a futex.** Without it a call takes 3 to 8% more processor time with 32 and 128
   callers and makes up to 2% fewer calls. With one caller we can measure no difference (10 rounds, two
   hosts). The build without it, which other systems use, passes the tests with both sanitizers.
@@ -122,6 +135,7 @@ Figures here are older series, the branch without and with the change, unless th
 |---|---|---|
 | A future type of our own | same cost at run time (not built) | changes every public signature |
 | Remove only the response thread: the reading thread delivers, the user executor and `boost::promise` stay | against master 6% fewer to 10% more calls for 9 to 18% less processor time. The branch: 27 to 229% more for 50 to 74% less (1, 32 and 128 callers, 10 rounds, two hosts) | the hand-over to the executor costs more than the one to the response thread. With it, our design takes 34 to 70% more processor time with 32 and 128 callers |
+| Free the request when the call ends, also for futures that nobody reads | 41% less memory for such futures at 10 KB. The peak with 4 threads does not fall | about 270 lines with state for each thread, for futures that an application should read or drop |
 | Fewer allocations only, same owner | 17 to 13 blocks for a `get`: about 3% more calls | who frees matters more than how many |
 | Queue entry inside the invocation, alone | no gain | useful only with the [new write queue](writing-requests.md), and kept there |
 | Invocation and result in one block | not built | 1,112 bytes, above the size that glibc keeps for each thread |
@@ -130,6 +144,7 @@ Figures here are older series, the branch without and with the change, unless th
 
 - `decoded_invocation_result_test`: the test plays the reading thread. Who decodes, who waits,
   exceptions, dropped futures, a reader between two attempts of a delivery.
+- `default_policy_test` and others: `get()` frees the call, also when it throws. A `shared_future` keeps it.
 - `client_invocation_test`: a retry leaves the request alone that it sent before; one call has one
   outcome when a response and a closing connection race.
 
@@ -149,4 +164,4 @@ The work is split into 37 planned pull requests. "PR 1" and "PR 9" are numbers i
 | PR | Title | Purpose | Product lines | Needs |
 |---|---|---|---|---|
 | 1 | Keep the request and the state of a call inside its invocation | Fewer blocks for each call, and one owner | 340 | - |
-| 9 | Complete a call without a second thread | The reading thread completes the future; first for calls that return nothing or a number | 950 | 1 |
+| 9 | Complete a call without a second thread | The reading thread completes the future; first for calls that return nothing or a number | 995 | 1 |

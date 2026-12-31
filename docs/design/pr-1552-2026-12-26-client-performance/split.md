@@ -6,7 +6,7 @@ each three. The numbers give the order of merging.
 **All sizes are estimates.** We gave each line of the final difference to the commit that wrote it,
 and each commit to a pull request. Lines that a later one replaces are not in the sum, so a pull
 request can have up to a third more: the method said 259 lines for PR 1, and the branch that we built
-has 340. A plain diff of the whole branch against master gives 19,949 product and 15,699 test lines. It
+has 340. A plain diff of the whole branch against master gives 19,976 product and 15,894 test lines. It
 also holds the open fixes (about 1,200 product lines) and three parts that we [leave out](#left-out)
 (about 300).
 
@@ -54,7 +54,7 @@ PR 20. PR 2, 3, 5, 6, 29, 36 and 37 are not in the picture.*
 | 6 | Share the lock of the CP session manager between readers | 130 | - | #1516, #1546 | [structures](structures.md) |
 | 7 | Write less to shared memory when the near cache has the value | 190 | - | - | [near cache](near-cache.md) |
 | 8 | Add a hash map that threads read without a lock | 850 | - | - | [near cache](near-cache.md) |
-| 9 | Complete a call without a second thread | 950 | 1 | #1511, #1512, #1531, #1532 | [call](call-and-result.md) |
+| 9 | Complete a call without a second thread | 995 | 1 | #1511, #1512, #1531, #1532 | [call](call-and-result.md) |
 | 10 | Read a value in the response, on the thread that asks for it | 430 | 9 | #1536 | [values](reading-values.md) |
 | 11 | Collect the responses of get_all and put_all without a thread for each call | 300 | 10 | #1536 | [values](reading-values.md) |
 | 12 | Run a continuation without a launch policy on the user executor | 850 | 10 | #1537, #1538 | [continuations](continuations.md) |

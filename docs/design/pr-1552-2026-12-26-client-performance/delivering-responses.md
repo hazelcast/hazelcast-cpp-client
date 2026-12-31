@@ -66,8 +66,8 @@ PR numbers in this document are those of [the plan](split.md), not GitHub number
 - **Why not split a batch?** Each further thread costs the reading thread a lock, and a wake-up if it
   sleeps. An earlier version split each read over all response threads. Even a small read woke several,
   and under load all stayed awake where one or two were enough. The price: in a burst of hundreds of
-  responses in one read, the last ones wait for one thread. We have no figure for splitting only
-  such large batches.
+  responses in one read, the last ones wait for one thread. Such batches are rare, and to avoid the wait
+  [brought nothing](#rejected-ideas).
 - **The awake wait.** A response thread looks for more work for up to 100 µs before it sleeps, but only
   if its last responses came less than 10 µs apart. It stops when the system takes the hardware
   thread away from it, and never runs with at most 4 usable hardware threads.
@@ -166,6 +166,8 @@ Figures here are older series, the branch without and with the change, unless th
 | **Awake wait:** a moving average of the distance between responses, not a count over 4 ms | `get`, 32 callers: 248K calls per second; our count 267K, always awake 264K (5 rounds) | The average kept crossing the limit, so the thread switched back and forth |
 | **Taking the delivery back:** a try passes at up to 85% busy, not 75% | `get`, 8 callers, 64 in flight: 6% fewer calls in 16 runs, 2% (inside the spread) in 10 later rounds | Weak evidence, but at 85% the thread has hardly any time left for reading |
 | **Reading:** at most 64 KB at a time from a connection, so that the others get their turn sooner | Small `get` beside large responses, median: 1,453 µs, without the limit 1,525, with response threads only 1,177 (3 rounds) | Little gain, and the lead over Java for `get` of 10 KB with 128 callers fell from 31% to 17% |
+| **Large batches:** share them over several threads that are awake | Not built. With 500 blocked callers 8 to 10% of the responses come in batches above 64, in other loads at most 4% (3 runs, two hosts) | In the bursts there were never two idle threads awake to share one |
+| **Batches behind a busy thread:** wake another thread, or prefer one with no work | No better p99 in the bursts (12 rounds, two hosts). On one host the second way made 3.5 to 5.2% more calls with 128 and 256 callers. Another load test disturbed part of the runs, so a gain of about 10% is not excluded | The other threads sleep in a burst, so avoiding the wait costs a wake-up. On one host it took 5.6% more processor time with 500 blocked callers (first way) and 2.7% more for `put` with 128 callers (second way) |
 
 ## Tests
 

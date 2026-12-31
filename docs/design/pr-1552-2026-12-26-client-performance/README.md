@@ -191,6 +191,10 @@ compared with.
   blocks `boost::launch::async`. [Which calls need care](continuations.md#what-an-application-has-to-know).
 - **A continuation can run on the thread that calls `get()`** and sees its locks and
   `thread_local` data.
+- **Read or drop your futures.** A future that is ready but not read keeps the request and the response
+  of its call, and so does a `shared_future`. On master the request is freed when the call ends. 100,000
+  unread futures of `put` calls with 10 KB hold about 2.2 GB, on master 1 GB. After `get()` a
+  `boost::future` [holds hardly anything](call-and-result.md#key-decisions).
 - **Exceptions of a deserializer** come from `get()`. A future that is read after its client was
   destroyed throws `hazelcast_client_not_active`.
 - **Properties and defaults:**
