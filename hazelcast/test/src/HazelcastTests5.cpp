@@ -5869,7 +5869,9 @@ TEST(removed_objects_test, takes_the_objects_of_many_threads_at_once)
     std::atomic<int> freed{ 0 };
     std::atomic<int> dead_read{ 0 };
     std::atomic<bool> stop{ false };
-    int freed_meanwhile = 0;
+    // Each call frees several, so these are enough for all that came before
+    const int later = threads * count / 4;
+    int freed_later = 0;
     {
         // Each thread replaces its slot; the reader goes over them all
         std::array<std::atomic<slot*>, threads> slots;
@@ -5902,7 +5904,13 @@ TEST(removed_objects_test, takes_the_objects_of_many_threads_at_once)
         }
         stop = true;
         reader.join();
-        freed_meanwhile = freed;
+        // Before this the reader may have kept everything: on a machine with
+        // few cores it can lose its core within a section
+        for (int i = 0; i < later; ++i) {
+            removed.add(
+              std::unique_ptr<util::removed_objects::object>(new slot(freed)));
+        }
+        freed_later = freed;
         for (auto& each : slots) {
             delete each.load();
         }
@@ -5910,8 +5918,8 @@ TEST(removed_objects_test, takes_the_objects_of_many_threads_at_once)
 
     ASSERT_EQ(0, dead_read);
     // The calls which found another one at work left their objects to it
-    ASSERT_LT(threads * count / 2, freed_meanwhile);
-    ASSERT_EQ(threads * (count + 1), freed);
+    ASSERT_LE(threads * count, freed_later);
+    ASSERT_EQ(threads * (count + 1) + later, freed);
 }
 
 /**
