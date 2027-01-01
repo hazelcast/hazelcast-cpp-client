@@ -43,6 +43,15 @@ protected:
         return spi::ClientContext{ *client }.get_schema_service();
     }
 
+    /// @return a client which knows no schema
+    static hazelcast_client new_reader(int32_t user_threads)
+    {
+        client_config config;
+        config.set_cluster_name("compact-dev");
+        config.set_executor_pool_size(user_threads);
+        return new_client(std::move(config)).get();
+    }
+
     void put_record_with_rc()
     {
         Response response;
@@ -110,6 +119,67 @@ TEST_F(CompactSchemaFetchOnRead, imap_get)
 
     EXPECT_EQ(a_t->x, 100);
     EXPECT_EQ(a_t->nested.y, 101);
+}
+
+/// Each thread of the user executor decodes a value of a class whose schema the
+/// client has to fetch first. The fetch must not need another one of them.
+TEST_F(CompactSchemaFetchOnRead, while_all_user_threads_decode)
+{
+    put_record_with_rc();
+    using value_future = boost::future<boost::optional<sample_compact_type>>;
+
+    for (bool result_is_there : { false, true }) {
+        SCOPED_TRACE(result_is_there ? "result is there" : "result comes");
+        // A client whose threads are blocked cannot be destroyed, so it is not
+        // if the test fails
+        auto* reader = new hazelcast_client(new_reader(2));
+        auto map = reader->get_map(map_name_).get();
+        auto& user_executor = spi::ClientContext{ *reader }
+                                .get_client_execution_service()
+                                .get_user_executor();
+        std::vector<value_future> values;
+        for (int i = 0; i < 20; ++i) {
+            values.push_back(map->get<std::string, sample_compact_type>(key_));
+            if (result_is_there) {
+                values.back().wait();
+            }
+        }
+        std::vector<boost::future<int32_t>> read;
+        for (auto& value : values) {
+            read.push_back(value.then(
+              user_executor, [](value_future f) { return f.get()->x; }));
+        }
+
+        for (auto& x : read) {
+            ASSERT_EQ(boost::future_status::ready,
+                      x.wait_for(boost::chrono::seconds(60)));
+            ASSERT_EQ(100, x.get());
+        }
+        map.reset();
+        delete reader;
+    }
+}
+
+TEST_F(CompactSchemaFetchOnRead, a_schema_is_sent_while_all_user_threads_wait)
+{
+    auto* writer = new hazelcast_client(new_reader(1));
+    auto map = writer->get_map(map_name_).get();
+    boost::promise<void> written;
+    auto done = written.get_future();
+
+    // On the only thread of the user executor
+    spi::ClientContext{ *writer }
+      .get_client_execution_service()
+      .get_user_executor()
+      .submit([&]() {
+          map->put(key_, sample_compact_type{ 1, nested_type{ 2 } }).get();
+          written.set_value();
+      });
+
+    ASSERT_EQ(boost::future_status::ready,
+              done.wait_for(boost::chrono::seconds(60)));
+    map.reset();
+    delete writer;
 }
 
 TEST_F(CompactSchemaFetchOnRead, ensure_schema_is_cached)

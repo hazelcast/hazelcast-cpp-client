@@ -32,6 +32,7 @@ public:
 
 private:
     std::unordered_map<std::string, field_descriptor> field_definition_map_;
+    std::vector<std::string> field_names_;
     std::string type_name_;
 };
 

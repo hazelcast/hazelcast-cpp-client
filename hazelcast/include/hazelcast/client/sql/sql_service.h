@@ -109,7 +109,7 @@ public:
         sql_statement s{ client_context_, query };
         int _[] = { 0, (s.add_parameter(params), 0)... };
         (void)_;
-        return execute(s);
+        return execute(s, std::move(s.sql_));
     }
 
     /**
@@ -146,13 +146,19 @@ private:
         bool is_partition_argument_index_exists = false;
     };
 
-    struct sql_fetch_response_parameters
-    {
-        boost::optional<std::shared_ptr<sql_page>> page;
-        boost::optional<impl::sql_error> error;
-    };
+    struct held_connection;
+    held_connection hold(std::shared_ptr<connection::Connection> connection);
+
+    /// Make the result and the pages from the responses
+    struct execute_decoder;
+    struct page_decoder;
 
     explicit sql_service(client::spi::ClientContext& context);
+
+    /// @param query the text of the statement, which is not read from it
+    boost::future<std::shared_ptr<sql_result>> execute(
+      const sql_statement& statement,
+      std::string query);
 
     std::shared_ptr<connection::Connection> query_connection();
     std::shared_ptr<connection::Connection> query_connection(
@@ -168,17 +174,21 @@ private:
 
     boost::uuids::uuid client_id();
 
-    std::shared_ptr<sql_result> handle_execute_response(
-      const std::string& sql_query,
-      const int32_t original_partition_argument_index,
-      protocol::ClientMessage& msg,
-      std::shared_ptr<connection::Connection> connection,
-      impl::query_id id,
-      int32_t cursor_buffer_size,
-      std::weak_ptr<std::atomic<int32_t>> statement_par_arg_index_ptr);
-
-    static sql_execute_response_parameters decode_execute_response(
+    /// Reads the first frame of the response
+    static sql_execute_response_parameters decode_execute_header(
       protocol::ClientMessage& msg);
+
+    /// Reads what follows the first frame
+    static void decode_execute_body(protocol::ClientMessage& msg,
+                                    sql_execute_response_parameters& response);
+
+    /// Keeps the index that the member returned, if it is not the one with
+    /// which the request was routed
+    void update_partition_argument_index(
+      const std::string& sql_query,
+      int32_t original_index,
+      int32_t index,
+      const std::weak_ptr<std::atomic<int32_t>>& statement_index);
 
     impl::query_id create_query_id(
       const std::shared_ptr<connection::Connection>& query_conn);
@@ -186,13 +196,8 @@ private:
     boost::future<std::shared_ptr<sql_page>> fetch_page(
       const impl::query_id& q_id,
       int32_t cursor_buffer_size,
-      const std::shared_ptr<connection::Connection>& connection);
-
-    static sql_fetch_response_parameters decode_fetch_response(
-      protocol::ClientMessage message);
-
-    static void handle_fetch_response_error(
-      boost::optional<impl::sql_error> error);
+      const std::shared_ptr<connection::Connection>& connection,
+      page_decoder decoder);
 
     /**
      * Close remote query cursor.
@@ -201,6 +206,12 @@ private:
      * @param id    Query ID.
      */
     boost::future<void> close(
+      const std::shared_ptr<connection::Connection>& connection,
+      impl::query_id id);
+
+    /// Closes the cursor of a result that nobody has any more: a failure is
+    /// logged
+    void close_quietly(
       const std::shared_ptr<connection::Connection>& connection,
       impl::query_id id);
 };

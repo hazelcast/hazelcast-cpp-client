@@ -116,7 +116,13 @@ private:
     static constexpr int64_t SHUTDOWN_TIMEOUT_SECONDS = 60;
 
     client::spi::ClientContext& client_;
+    /**
+     * Guards the fields below. Response handlers take it on the thread which
+     * received the response, so it is never held during an invocation.
+     */
     boost::shared_mutex lock_;
+    /// Held by the thread which creates a session or shuts the manager down
+    boost::mutex creation_mutex_;
     bool running_ = true;
     std::atomic_bool scheduled_heartbeat_ = { false };
     std::unordered_map<raft_group_id, session_state> sessions_;
@@ -124,10 +130,10 @@ private:
     std::unordered_map<key_type, int64_t, boost::hash<key_type>> thread_ids_;
     std::shared_ptr<boost::asio::steady_timer> heartbeat_timer_;
 
-    session_state& get_or_create_session(const raft_group_id& group_id);
-
-    std::unordered_map<raft_group_id, session_state>::iterator
-    create_new_session(const raft_group_id& group_id);
+    /**
+     * @return NO_SESSION_ID if there is no valid session of the group
+     */
+    int64_t try_acquire_session(const raft_group_id& group_id, int32_t count);
 
     session_response request_new_session(const raft_group_id& group_id);
 

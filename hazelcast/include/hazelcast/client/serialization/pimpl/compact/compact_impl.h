@@ -64,7 +64,7 @@ T
 compact_reader::read_primitive(const std::string& field_name,
                                field_kind primitive,
                                field_kind nullable,
-                               const std::string& method_suffix)
+                               const char* method_suffix)
 {
     const auto& fd = get_field_descriptor(field_name);
     const auto& field_kind = fd.kind;
@@ -101,9 +101,8 @@ boost::optional<T>
 compact_reader::read_variable_size(
   const pimpl::field_descriptor& field_descriptor)
 {
-    int current_pos = object_data_input.position();
-    util::finally set_position_back(
-      [this, current_pos]() { this->object_data_input.position(current_pos); });
+    position_guard set_position_back{ object_data_input,
+                                      object_data_input.position() };
 
     int pos = read_var_size_position(field_descriptor);
     if (pos == pimpl::offset_reader::NULL_OFFSET) {
@@ -127,7 +126,7 @@ T
 compact_reader::read_variable_size_as_non_null(
   const pimpl::field_descriptor& field_descriptor,
   const std::string& field_name,
-  const std::string& method_suffix)
+  const char* method_suffix)
 {
     auto value = read_variable_size<T>(field_descriptor);
     if (value.has_value()) {
@@ -253,7 +252,7 @@ boost::optional<T>
 compact_reader::read_array_of_primitive(const std::string& field_name,
                                         field_kind kind,
                                         field_kind nullable_kind,
-                                        const std::string& method_suffix)
+                                        const char* method_suffix)
 {
     auto& field_descriptor = get_field_descriptor(field_name);
     if (field_descriptor.kind == kind) {
@@ -270,9 +269,8 @@ boost::optional<std::vector<boost::optional<T>>>
 compact_reader::read_array_of_variable_size(
   const pimpl::field_descriptor& field_descriptor)
 {
-    int current_pos = object_data_input.position();
-    util::finally set_position_back(
-      [this, current_pos]() { this->object_data_input.position(current_pos); });
+    position_guard set_position_back{ object_data_input,
+                                      object_data_input.position() };
 
     int32_t position = read_var_size_position(field_descriptor);
     if (position == util::Bits::NULL_ARRAY) {
@@ -300,11 +298,10 @@ boost::optional<T>
 compact_reader::read_nullable_array_as_primitive_array(
   const pimpl::field_descriptor& field_descriptor,
   const std::string& field_name,
-  const std::string& method_suffix)
+  const char* method_suffix)
 {
-    int current_pos = object_data_input.position();
-    util::finally set_position_back(
-      [this, current_pos]() { this->object_data_input.position(current_pos); });
+    position_guard set_position_back{ object_data_input,
+                                      object_data_input.position() };
 
     int32_t position = read_var_size_position(field_descriptor);
     if (position == util::Bits::NULL_ARRAY) {
@@ -362,9 +359,8 @@ boost::optional<std::vector<boost::optional<T>>>
 compact_reader::read_primitive_array_as_nullable_array(
   const pimpl::field_descriptor& field_descriptor)
 {
-    int32_t current_pos = object_data_input.position();
-    util::finally set_position_back(
-      [this, current_pos]() { this->object_data_input.position(current_pos); });
+    position_guard set_position_back{ object_data_input,
+                                      object_data_input.position() };
 
     int32_t pos = read_var_size_position(field_descriptor);
     if (pos == pimpl::offset_reader::NULL_OFFSET) {
@@ -484,7 +480,7 @@ default_compact_writer::write_array_of_variable_size(
     int item_count = (int)v.size();
     object_data_output_.write<int32_t>(item_count);
     size_t offset = object_data_output_.position();
-    std::vector<int32_t> offsets(item_count);
+    offsets_t offsets(item_count);
     for (int i = 0; i < item_count; ++i) {
         if (v[i].has_value()) {
             offsets[i] =

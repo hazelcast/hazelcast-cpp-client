@@ -63,18 +63,21 @@ public:
               EvictionChecker* eviction_checker,
               EvictionListener<A, E>* eviction_listener) override
     {
-        if (eviction_checker != NULL) {
-            if (eviction_checker->is_eviction_required()) {
-                return evict_internal(evictable_store,
-                                      eviction_policy_evaluator,
-                                      eviction_listener);
-            } else {
-                return 0;
-            }
-        } else {
+        if (eviction_checker == NULL) {
             return evict_internal(
               evictable_store, eviction_policy_evaluator, eviction_listener);
         }
+        // Several threads which add an entry at the same time may find room for
+        // one, and an eviction may find its entry gone. With one eviction for
+        // each addition such an excess would stay for good, so there is a
+        // second one until it is gone.
+        int evicted = 0;
+        for (int i = 0; i < 2 && eviction_checker->is_eviction_required();
+             ++i) {
+            evicted += evict_internal(
+              evictable_store, eviction_policy_evaluator, eviction_listener);
+        }
+        return evicted;
     }
 
     /**

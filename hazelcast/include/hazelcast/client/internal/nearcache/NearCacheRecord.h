@@ -17,16 +17,11 @@
 
 #include <assert.h>
 #include <memory>
-#include <boost/uuid/uuid.hpp>
 
 #include "hazelcast/client/internal/eviction/Evictable.h"
 #include "hazelcast/client/internal/eviction/Expirable.h"
 
 namespace hazelcast {
-namespace util {
-class UUID;
-}
-
 namespace client {
 namespace internal {
 namespace nearcache {
@@ -40,9 +35,7 @@ namespace nearcache {
  * @see com.hazelcast.internal.eviction.Evictable
  */
 template<typename V>
-class NearCacheRecord
-  : public eviction::Expirable
-  , public eviction::Evictable<V>
+class NearCacheRecord : public eviction::Evictable<V>
 {
 public:
     static const int TIME_NOT_SET = -1;
@@ -99,30 +92,6 @@ public:
      */
     virtual bool is_idle_at(int64_t /* max_idle_milli_seconds */,
                             int64_t /* now */) = 0;
-
-    /**
-     * @return last known invalidation sequence at time of this records'
-     * creation
-     */
-    virtual int64_t get_invalidation_sequence() const = 0;
-
-    /**
-     * @param sequence last known invalidation sequence at time of this records'
-     * creation
-     */
-    virtual void set_invalidation_sequence(int64_t /* sequence */) = 0;
-
-    /**
-     * @param uuid last known uuid of invalidation source at time of this
-     * records' creation
-     */
-    virtual void set_uuid(boost::uuids::uuid /* uuid */) = 0;
-
-    /**
-     * @return {@code true} if supplied uuid equals existing one, otherwise and
-     * when one of supplied or existing is null returns {@code false}
-     */
-    virtual bool has_same_uuid(boost::uuids::uuid /* that_uuid */) const = 0;
 };
 } // namespace nearcache
 } // namespace internal

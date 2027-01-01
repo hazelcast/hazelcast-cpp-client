@@ -17,6 +17,8 @@
 #pragma once
 
 #include <cassert>
+#include <cstring>
+#include <boost/core/span.hpp>
 #include <memory>
 #include <iosfwd>
 #include <string>
@@ -26,6 +28,8 @@
 #include <iterator>
 #include <algorithm>
 
+#include <boost/container/small_vector.hpp>
+#include <boost/container/vector.hpp>
 #include <boost/endian/arithmetic.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/optional.hpp>
@@ -205,6 +209,11 @@ class HAZELCAST_API ClientMessage
 public:
     static constexpr size_t EXPECTED_DATA_BLOCK_SIZE = 1024;
 
+    /// clear() keeps the buffer of a message for the next one up to this
+    /// length
+    static constexpr size_t LARGEST_REUSED_LENGTH =
+      8 * EXPECTED_DATA_BLOCK_SIZE;
+
     enum type_sizes
     {
         INT8_SIZE = 1,
@@ -275,12 +284,46 @@ public:
     explicit ClientMessage(size_t initial_frame_size,
                            bool is_fingle_frame = false);
 
-    const std::vector<std::vector<byte>>& get_buffer() const
+    ~ClientMessage()
     {
-        return data_buffer_;
+        if (data_buffer_.size() > 1) {
+            leave_last_buffer_to_thread();
+        }
     }
 
+    ClientMessage(const ClientMessage&) = default;
+    ClientMessage(ClientMessage&&) = default;
+    ClientMessage& operator=(const ClientMessage&) = default;
+    ClientMessage& operator=(ClientMessage&&) = default;
+
+    /**
+     * A message of up to this many bytes is kept in the message object
+     * itself: a request with a key and no value, or a response without a
+     * value. Such a request needs no block of its own beside its invocation,
+     * which the thread that runs a continuation would have to free.
+     *
+     * So the bytes of a message move when it grows beyond them, and when the
+     * message itself is moved: a pointer to them is to be used before
+     * anything else is added.
+     */
+    static constexpr size_t INLINE_DATA_SIZE = 128;
+
+    // Most messages fit in one block, which then needs no allocation of its
+    // own besides the bytes.
+    /// The bytes of one or more frames. Not a std::vector, which can grow
+    /// only by filling the new bytes with zeros.
+    using frame_buffer = boost::container::small_vector<byte, INLINE_DATA_SIZE>;
+    using buffer_type = boost::container::small_vector<frame_buffer, 1>;
+
+    const buffer_type& get_buffer() const { return data_buffer_; }
+
     void wrap_for_read();
+
+    /**
+     * Empties the message to be read into again. It keeps the memory of its
+     * first block unless that block is large.
+     */
+    void clear();
 
     inline byte* wr_ptr(size_t requested_bytes)
     {
@@ -290,22 +333,58 @@ public:
     inline byte* wr_ptr(size_t bytes_to_reserve, size_t actual_number_of_bytes)
     {
         assert(bytes_to_reserve >= actual_number_of_bytes);
-        size_t max_available_bytes = 0;
-        auto b = data_buffer_.rbegin();
-        if (b != data_buffer_.rend()) {
-            max_available_bytes = b->capacity() - b->size();
-        }
-        if (max_available_bytes < bytes_to_reserve) {
-            // add a new buffer enough size to hold the minimum requested bytes
-            data_buffer_.emplace_back();
-            b = data_buffer_.rbegin();
-            b->reserve((std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));
-        }
-
-        auto position = b->size();
-        b->insert(b->end(), actual_number_of_bytes, 0);
-        return &(*b)[position];
+        auto& b = buffer_with_room_for(bytes_to_reserve);
+        auto position = b.size();
+        // The caller writes the bytes, so they are not filled first
+        b.resize(position + actual_number_of_bytes,
+                 boost::container::default_init);
+        return b.data() + position;
     }
+
+    /**
+     * Copies the bytes in, with room reserved for what follows them.
+     */
+    inline void append(const byte* bytes,
+                       size_t number_of_bytes,
+                       size_t bytes_to_reserve)
+    {
+        assert(bytes_to_reserve >= number_of_bytes);
+        auto& b = buffer_with_room_for(bytes_to_reserve);
+        b.insert(b.end(), bytes, bytes + number_of_bytes);
+    }
+
+    inline void append(const byte* bytes, size_t number_of_bytes)
+    {
+        append(bytes, number_of_bytes, number_of_bytes);
+    }
+
+    inline frame_buffer& buffer_with_room_for(size_t bytes_to_reserve)
+    {
+        if (data_buffer_.empty() ||
+            data_buffer_.back().capacity() - data_buffer_.back().size() <
+              bytes_to_reserve) {
+            add_buffer(bytes_to_reserve);
+        }
+        return data_buffer_.back();
+    }
+
+    /**
+     * Makes room for the bytes at the end of the last buffer. A message which
+     * outgrows its own bytes moves into a block, so it stays in one buffer.
+     * Otherwise a buffer is added: one longer than the expected block is the
+     * one which this thread kept from a message it freed, if that one is long
+     * enough.
+     */
+    void add_buffer(size_t bytes_to_reserve);
+
+    /**
+     * A message that did not fit one buffer leaves its last buffer to the
+     * thread that frees it, for the next message which that thread builds:
+     * the allocator does not keep a block of that size for the thread, so
+     * a request with a value of 1 KB or more would allocate and free one
+     * through its slow path on every call.
+     */
+    void leave_last_buffer_to_thread();
 
     inline byte* rd_ptr(size_t requested_bytes)
     {
@@ -327,33 +406,22 @@ public:
             return nullptr;
         }
 
-        if (offset_ >= data_buffer_[buffer_index_].size()) {
+        auto* buffer = &data_buffer_[buffer_index_];
+        if (offset_ >= buffer->size()) {
             ++buffer_index_;
             if (buffer_index_ == data_buffer_.size()) {
-                BOOST_THROW_EXCEPTION(
-                  client::exception::hazelcast_serialization(
-                    "peek",
-                    (boost::format("Not enough bytes in client message to "
-                                   "read. Requested %1% bytes but "
-                                   "there is no more bytes left to read. %2%") %
-                     requested_bytes % *this)
-                      .str()));
+                throw_no_bytes_left(requested_bytes);
             }
 
             offset_ = 0;
+            buffer = &data_buffer_[buffer_index_];
         }
 
-        if (offset_ + requested_bytes > data_buffer_[buffer_index_].size()) {
-            BOOST_THROW_EXCEPTION(client::exception::hazelcast_serialization(
-              "peek",
-              (boost::format("Not enough bytes in client message to read. "
-                             "Requested %1% bytes but there "
-                             "is not enough bytes left to read. %2%") %
-               requested_bytes % *this)
-                .str()));
+        if (offset_ + requested_bytes > buffer->size()) {
+            throw_not_enough_bytes_left(requested_bytes);
         }
 
-        return &data_buffer_[buffer_index_][offset_];
+        return buffer->data() + offset_;
     }
 
     //---------------------- Getters -------------------------------
@@ -515,6 +583,8 @@ public:
     typename std::enable_if<std::is_same<T, big_decimal>::value,
                             T>::type inline get()
     {
+        skip_frame_header_bytes();
+
         auto content_size = get<int32_t>();
         auto mem_ptr = rd_ptr(content_size);
         std::vector<int8_t> bytes(content_size);
@@ -793,9 +863,8 @@ public:
         auto data_size =
           static_cast<int32_t>(f->frame_len) - SIZE_OF_FRAME_LENGTH_AND_FLAGS;
         auto mem_ptr = rd_ptr(data_size);
-        std::vector<byte> bytes(data_size);
-        std::memcpy(&bytes[0], mem_ptr, data_size);
-        return serialization::pimpl::data(std::move(bytes));
+        return serialization::pimpl::data(
+          std::vector<byte>(mem_ptr, mem_ptr + data_size));
     }
 
     template<typename T>
@@ -1104,6 +1173,63 @@ public:
         skip_frame();
         return get_nullable<T>();
     }
+
+    /**
+     * The bytes of the first var-sized field where they are in the message,
+     * none for a null field. They are valid as long as the message.
+     */
+    boost::optional<boost::span<const byte>>
+    get_first_optional_var_sized_bytes()
+    {
+        assert(buffer_index_ == 0 && offset_ == 0);
+        skip_frame();
+        if (next_frame_is_null_frame()) {
+            rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+            return boost::none;
+        }
+        return get_frame_bytes();
+    }
+
+    /**
+     * For a message whose first var-sized field is a list: calls f with the
+     * bytes of each item where they are in the message. They are valid as long
+     * as the message. What follows the list can be read after that.
+     */
+    template<typename F>
+    void for_each_item(F f)
+    {
+        assert(buffer_index_ == 0 && offset_ == 0);
+        skip_frame();
+        // skip begin frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        while (!next_frame_is_data_structure_end_frame()) {
+            f(get_frame_bytes());
+        }
+        // skip end frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+    }
+
+    /**
+     * For a message whose first var-sized field is a list of entries: calls f
+     * with the bytes of each key and value where they are in the message. They
+     * are valid as long as the message. What follows the list can be read after
+     * that.
+     */
+    template<typename F>
+    void for_each_entry(F f)
+    {
+        assert(buffer_index_ == 0 && offset_ == 0);
+        skip_frame();
+        // skip begin frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        while (!next_frame_is_data_structure_end_frame()) {
+            auto key = get_frame_bytes();
+            auto value = get_frame_bytes();
+            f(key, value);
+        }
+        // skip end frame
+        rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+    }
     //----- Getter methods end --------------------------
 
     //---------------------- Setters -------------------------------
@@ -1190,15 +1316,14 @@ public:
 
     inline void set(const std::string& value, bool is_final = false)
     {
-        auto h = reinterpret_cast<frame_header_type*>(
-          wr_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
+        // The header and the characters are taken with one call
         int32_t len = (int32_t)value.length();
+        auto* frame = wr_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS + len);
+        auto h = reinterpret_cast<frame_header_type*>(frame);
         h->frame_len = (int32_t)SIZE_OF_FRAME_LENGTH_AND_FLAGS + len;
-        if (is_final) {
-            h->flags |= IS_FINAL_FLAG;
-        }
+        h->flags = is_final ? IS_FINAL_FLAG : DEFAULT_FLAGS;
 
-        memcpy(wr_ptr(len), &value[0], len);
+        memcpy(frame + SIZE_OF_FRAME_LENGTH_AND_FLAGS, value.data(), len);
     }
 
     inline void set(const std::string* value)
@@ -1272,7 +1397,9 @@ public:
                         &uuid.data[0],
                         util::Bits::UUID_SIZE_IN_BYTES);
         } else {
-            wr_ptr(util::Bits::UUID_SIZE_IN_BYTES);
+            std::memset(wr_ptr(util::Bits::UUID_SIZE_IN_BYTES),
+                        0,
+                        util::Bits::UUID_SIZE_IN_BYTES);
         }
     }
 
@@ -1290,12 +1417,12 @@ public:
         }
         auto& bytes = value.to_byte_array();
         auto frame_length = SIZE_OF_FRAME_LENGTH_AND_FLAGS + bytes.size();
-        auto fp = wr_ptr(frame_length);
-        auto* header = reinterpret_cast<frame_header_type*>(fp);
+        auto* frame = wr_ptr(frame_length);
+        auto* header = reinterpret_cast<frame_header_type*>(frame);
         header->frame_len = (int32_t)frame_length;
         header->flags = is_final ? IS_FINAL_FLAG : DEFAULT_FLAGS;
         std::memcpy(
-          fp + SIZE_OF_FRAME_LENGTH_AND_FLAGS, &bytes[0], bytes.size());
+          frame + SIZE_OF_FRAME_LENGTH_AND_FLAGS, bytes.data(), bytes.size());
 
         const auto& replicated_schemas = value.schemas_will_be_replicated();
 
@@ -1305,6 +1432,13 @@ public:
 
         contains_serialized_data_in_request_ = true;
     }
+
+    /**
+     * The room for the values is reserved together, in as few buffers as it
+     * takes: otherwise each value or two would take a buffer of their own.
+     */
+    void set(const std::vector<serialization::pimpl::data>& values,
+             bool is_final = false);
 
     inline void set(const serialization::pimpl::data* value,
                     bool is_final = false)
@@ -1474,7 +1608,21 @@ public:
 
     std::string get_operation_name() const;
 
-    void set_operation_name(const std::string& name);
+    /**
+     * Keeps the pointer and not a copy: the name has to live as long as the
+     * message, which it does as the string literal that the encoders pass.
+     */
+    void set_operation_name(const char* name);
+
+    /// The content of the next frame where it is in the message
+    boost::span<const byte> get_frame_bytes()
+    {
+        auto f = reinterpret_cast<frame_header_type*>(
+          rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
+        auto size = static_cast<size_t>(static_cast<int32_t>(f->frame_len) -
+                                        SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+        return boost::span<const byte>(rd_ptr(size), size);
+    }
 
     inline void skip_frame()
     {
@@ -1482,6 +1630,24 @@ public:
           rd_ptr(SIZE_OF_FRAME_LENGTH_AND_FLAGS));
         rd_ptr(static_cast<int32_t>(f->frame_len) -
                SIZE_OF_FRAME_LENGTH_AND_FLAGS);
+    }
+
+    inline bool next_frame_is_data_structure_end_frame()
+    {
+        return is_flag_set(
+          boost::endian::
+            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
+              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
+          END_DATA_STRUCTURE_FLAG);
+    }
+
+    inline bool next_frame_is_null_frame()
+    {
+        return is_flag_set(
+          boost::endian::
+            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
+              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
+          IS_NULL_FLAG);
     }
 
     void fast_forward_to_end_frame();
@@ -1530,24 +1696,6 @@ private:
         }
     }
 
-    inline bool next_frame_is_data_structure_end_frame()
-    {
-        return is_flag_set(
-          boost::endian::
-            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
-              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
-          END_DATA_STRUCTURE_FLAG);
-    }
-
-    inline bool next_frame_is_null_frame()
-    {
-        return is_flag_set(
-          boost::endian::
-            endian_load<boost::uint16_t, 2, boost::endian::order::little>(
-              peek(SIZE_OF_FRAME_LENGTH_AND_FLAGS) + FLAGS_FIELD_OFFSET),
-          IS_NULL_FLAG);
-    }
-
     boost::uuids::uuid get_uuid()
     {
         boost::uuids::uuid u;
@@ -1593,10 +1741,17 @@ private:
         return UUID_SIZE;
     }
 
-    bool retryable_;
-    std::string operation_name_;
+    /**
+     * The two failures of peek, kept out of it so that it stays small enough
+     * to be inlined where a response is read.
+     */
+    [[noreturn]] void throw_no_bytes_left(size_t requested_bytes) const;
+    [[noreturn]] void throw_not_enough_bytes_left(size_t requested_bytes) const;
 
-    std::vector<std::vector<byte>> data_buffer_;
+    bool retryable_;
+    const char* operation_name_{ "" };
+
+    buffer_type data_buffer_;
     size_t buffer_index_{ 0 };
     size_t offset_{ 0 };
     bool contains_serialized_data_in_request_;

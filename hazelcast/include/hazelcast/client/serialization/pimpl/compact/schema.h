@@ -19,6 +19,7 @@
 
 #include <unordered_map>
 #include <string>
+#include <vector>
 #include <iosfwd>
 
 #include "hazelcast/util/export.h"
@@ -36,6 +37,23 @@ public:
     schema(
       std::string type_name,
       std::unordered_map<std::string, field_descriptor>&& field_definition_map);
+    /**
+     * @param field_names the names of all fields, in the order in which the
+     * serializer of the type writes them
+     */
+    schema(
+      std::string type_name,
+      std::unordered_map<std::string, field_descriptor>&& field_definition_map,
+      const std::vector<std::string>& field_names);
+    schema(const schema&) = default;
+    schema(schema&&) = default;
+    schema& operator=(const schema&) = default;
+    schema& operator=(schema&&) = default;
+    /**
+     * Not inline: every object_data_output and every data destroy a vector of
+     * schemas, which is empty for all but the first object of a compact type.
+     */
+    ~schema();
     int64_t schema_id() const;
     size_t number_of_var_size_fields() const;
     size_t fixed_size_fields_length() const;
@@ -43,10 +61,22 @@ public:
     const std::unordered_map<std::string, field_descriptor>& fields() const;
     boost::optional<field_descriptor> get_field(
       const std::string& field_name) const;
+    /**
+     * A serializer names the fields of every object in the same order, so the
+     * name is compared with the one that is expected next before the map is
+     * searched.
+     *
+     * @param next the position of the expected field in the order of the
+     * serializer: 0 for the first field of an object, and advanced here
+     * @return nullptr if there is no field of this name
+     */
+    const field_descriptor* find_field(const std::string& field_name,
+                                       size_t& next) const;
 
 private:
     std::string type_name_;
     std::unordered_map<std::string, field_descriptor> field_definition_map_;
+    std::vector<std::pair<std::string, field_descriptor>> fields_in_order_;
     size_t number_of_var_size_fields_{};
     size_t fixed_size_fields_length_{};
     int64_t schema_id_{};

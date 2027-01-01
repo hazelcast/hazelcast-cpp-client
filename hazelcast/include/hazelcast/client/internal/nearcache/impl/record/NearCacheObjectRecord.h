@@ -33,7 +33,7 @@ namespace record {
  * @param <V> type of object instances to store.
  */
 template<typename V>
-class NearCacheObjectRecord : public AbstractNearCacheRecord<V>
+class NearCacheObjectRecord final : public AbstractNearCacheRecord<V>
 {
 public:
     NearCacheObjectRecord(const std::shared_ptr<V>& value,

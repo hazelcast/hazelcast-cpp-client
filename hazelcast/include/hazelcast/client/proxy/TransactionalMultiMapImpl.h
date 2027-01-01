@@ -42,13 +42,12 @@ protected:
     boost::future<bool> put_data(const serialization::pimpl::data& key,
                                  const serialization::pimpl::data& value);
 
-    boost::future<std::vector<serialization::pimpl::data>> get_data(
-      const serialization::pimpl::data& key);
+    protocol::ClientMessage get_request(const serialization::pimpl::data& key);
 
     boost::future<bool> remove(const serialization::pimpl::data& key,
                                const serialization::pimpl::data& value);
 
-    boost::future<std::vector<serialization::pimpl::data>> remove_data(
+    protocol::ClientMessage remove_request(
       const serialization::pimpl::data& key);
 
     boost::future<int> value_count(const serialization::pimpl::data& key);

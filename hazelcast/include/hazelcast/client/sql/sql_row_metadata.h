@@ -15,8 +15,11 @@
  */
 #pragma once
 
-#include <vector>
+#include <atomic>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "hazelcast/util/export.h"
 #include "hazelcast/client/sql/sql_column_metadata.h"
@@ -82,8 +85,31 @@ public:
                                          const sql_row_metadata& rhs);
 
 private:
+    using index_map = std::unordered_map<std::string, std::size_t>;
+
+    /// The index by name, made when it is first needed: every result has
+    /// metadata, but few callers look a column up by its name
+    class HAZELCAST_API name_index
+    {
+    public:
+        name_index() = default;
+
+        /// The index is not copied. The new object makes its own.
+        name_index(const name_index&) {}
+        name_index& operator=(const name_index&);
+
+        /// May be called by several threads
+        const index_map& get(
+          const std::vector<sql_column_metadata>& columns) const;
+
+    private:
+        mutable std::mutex mutex_;
+        mutable std::atomic<bool> is_ready_{ false };
+        mutable index_map map_;
+    };
+
     std::vector<sql_column_metadata> columns_;
-    std::unordered_map<std::string, std::size_t> name_to_index_;
+    name_index name_to_index_;
 };
 
 } // namespace sql

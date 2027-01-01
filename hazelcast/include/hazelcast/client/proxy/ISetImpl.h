@@ -68,7 +68,7 @@ protected:
 
     boost::future<bool> contains(const serialization::pimpl::data& element);
 
-    boost::future<std::vector<serialization::pimpl::data>> to_array_data();
+    protocol::ClientMessage to_array_request();
 
     boost::future<bool> add(const serialization::pimpl::data& element);
 
@@ -86,6 +86,8 @@ protected:
     boost::future<bool> retain_all(
       const std::vector<serialization::pimpl::data>& elements);
 
+    int partition_id_;
+
 private:
     class SetListenerMessageCodec : public spi::impl::ListenerMessageCodec
     {
@@ -102,8 +104,6 @@ private:
         std::string name_;
         bool include_value_;
     };
-
-    int partition_id_;
 
     std::shared_ptr<spi::impl::ListenerMessageCodec> create_item_listener_codec(
       bool include_value);

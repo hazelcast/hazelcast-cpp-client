@@ -59,7 +59,8 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<V>> get(const K& key)
     {
-        return to_object_vector<V>(proxy::MultiMapImpl::get_data(to_data(key)));
+        auto key_data = to_data(key);
+        return invoke_and_get_object_vector<V>(get_request(key_data), key_data);
     }
 
     /**
@@ -87,8 +88,9 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<V>> remove(const K& key)
     {
-        return to_object_vector<V>(
-          proxy::MultiMapImpl::remove_data(to_data(key)));
+        auto key_data = to_data(key);
+        return invoke_and_get_object_vector<V>(remove_request(key_data),
+                                               key_data);
     }
 
     /**
@@ -100,7 +102,7 @@ public:
     template<typename K>
     boost::future<std::vector<K>> key_set()
     {
-        return to_object_vector<K>(proxy::MultiMapImpl::key_set_data());
+        return invoke_and_get_object_vector<K>(key_set_request());
     }
 
     /**
@@ -112,7 +114,7 @@ public:
     template<typename V>
     boost::future<std::vector<V>> values()
     {
-        return to_object_vector<V>(proxy::MultiMapImpl::values_data());
+        return invoke_and_get_object_vector<V>(values_request());
     }
 
     /**
@@ -124,8 +126,7 @@ public:
     template<typename K, typename V>
     boost::future<std::vector<std::pair<K, V>>> entry_set()
     {
-        return to_entry_object_vector<K, V>(
-          proxy::MultiMapImpl::entry_set_data());
+        return invoke_and_get_entry_vector<K, V>(entry_set_request());
     }
 
     /**

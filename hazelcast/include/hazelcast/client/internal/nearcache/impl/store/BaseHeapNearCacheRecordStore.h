@@ -68,21 +68,17 @@ public:
 
     void do_expiration() override
     {
-        std::vector<std::pair<std::shared_ptr<KS>, std::shared_ptr<R>>>
-          entries = ANCRS::records_->entry_set();
-        for (typename std::vector<std::pair<std::shared_ptr<KS>,
-                                            std::shared_ptr<R>>>::const_iterator
-               it = entries.begin();
-             it != entries.end();
-             ++it) {
-            const std::pair<std::shared_ptr<KS>, std::shared_ptr<R>>& entry =
-              (*it);
-            const std::shared_ptr<KS>& key = entry.first;
-            const std::shared_ptr<R>& value = entry.second;
-            if (ANCRS::is_record_expired(value)) {
-                ANCRS::invalidate(key);
-                ANCRS::on_expire(key, value);
-            }
+        // Only the expired entries are taken out of the map: a copy of every
+        // entry would write to the reference counts of all records, and make
+        // a key for each of them
+        auto now = util::current_time_millis();
+        auto expired =
+          ANCRS::records_->entries_with([&](const std::shared_ptr<R>& record) {
+              return ANCRS::is_record_expired(record, now);
+          });
+        for (const auto& entry : expired) {
+            ANCRS::invalidate(entry.first);
+            ANCRS::on_expire(entry.first, entry.second);
         }
     }
 

@@ -127,6 +127,7 @@ public:
      * untouched (not-read). Entries that are not read (touched) more than
      * max-idle-seconds value will get removed from the Near Cache. Any integer
      * between 0 and Integer.MAX_VALUE. 0 means INT32_MAX. Default is 0.
+     * An entry that was read can stay up to one second longer.
      *
      * @param maxIdleSeconds Maximum number of seconds each entry can stay in
      * the Near Cache as untouched (not-read).

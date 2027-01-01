@@ -18,6 +18,9 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/functional/hash.hpp>
 
+#include <algorithm>
+#include <cstring>
+
 #include "hazelcast/client/cluster.h"
 #include "hazelcast/client/spi/impl/ClientClusterServiceImpl.h"
 #include "hazelcast/client/membership_listener.h"
@@ -55,7 +58,8 @@ cluster::remove_membership_listener(boost::uuids::uuid registration_id)
 }
 
 member::member()
-  : lite_member_(false)
+  : uuid_{}
+  , lite_member_(false)
   , version_{ 0, 0, 0 }
 {
 }
@@ -77,6 +81,7 @@ member::member(address member_address,
 
 member::member(address member_address)
   : address_(member_address)
+  , uuid_{}
   , lite_member_(false)
   , version_{ 0, 0, 0 }
 {
@@ -249,53 +254,163 @@ local_endpoint::get_name() const
 namespace impl {
 vector_clock::vector_clock() = default;
 
-vector_clock::vector_clock(
-  const vector_clock::timestamp_vector& replica_logical_timestamps)
-  : replica_timestamp_entries_(replica_logical_timestamps)
+vector_clock::vector_clock(timestamp_vector replica_logical_timestamps)
+  : replica_timestamps_(std::move(replica_logical_timestamps))
 {
-    for (const vector_clock::timestamp_vector::value_type& replicaTimestamp :
-         replica_logical_timestamps) {
-        replica_timestamps_[replicaTimestamp.first] = replicaTimestamp.second;
-    }
 }
 
-vector_clock::timestamp_vector
-vector_clock::entry_set()
+const vector_clock::timestamp_vector&
+vector_clock::entry_set() const
 {
-    return replica_timestamp_entries_;
+    return replica_timestamps_;
 }
 
 bool
-vector_clock::is_after(vector_clock& other)
+vector_clock::is_after(const vector_clock& other) const
 {
-    bool anyTimestampGreater = false;
-    for (const vector_clock::timestamp_map::value_type& otherEntry :
-         other.replica_timestamps_) {
-        const auto& replicaId = otherEntry.first;
-        int64_t otherReplicaTimestamp = otherEntry.second;
-        std::pair<bool, int64_t> localReplicaTimestamp =
-          get_timestamp_for_replica(replicaId);
+    bool any_timestamp_greater = false;
+    for (const auto& other_entry : other.replica_timestamps_) {
+        auto local_entry =
+          std::find_if(replica_timestamps_.begin(),
+                       replica_timestamps_.end(),
+                       [&](const timestamp_vector::value_type& entry) {
+                           return entry.first == other_entry.first;
+                       });
 
-        if (!localReplicaTimestamp.first ||
-            localReplicaTimestamp.second < otherReplicaTimestamp) {
+        if (local_entry == replica_timestamps_.end() ||
+            local_entry->second < other_entry.second) {
             return false;
-        } else if (localReplicaTimestamp.second > otherReplicaTimestamp) {
-            anyTimestampGreater = true;
+        }
+        if (local_entry->second > other_entry.second) {
+            any_timestamp_greater = true;
         }
     }
     // there is at least one local timestamp greater or local vector clock has
     // additional timestamps
-    return anyTimestampGreater ||
+    return any_timestamp_greater ||
            other.replica_timestamps_.size() < replica_timestamps_.size();
 }
 
-std::pair<bool, int64_t>
-vector_clock::get_timestamp_for_replica(boost::uuids::uuid replica_id)
+observed_vector_clock::entries::entries(size_t capacity)
+  : capacity(capacity)
+  , values(new entry[capacity])
 {
-    if (replica_timestamps_.count(replica_id) == 0) {
-        return std::make_pair(false, -1);
+}
+
+observed_vector_clock::observed_vector_clock()
+{
+    blocks_.emplace_back(new entries(4));
+    current_.store(blocks_.back().get(), std::memory_order_release);
+}
+
+template<typename Read>
+bool
+observed_vector_clock::try_read(Read read) const
+{
+    const auto version = version_.load(std::memory_order_acquire);
+    if (version % 2 != 0) {
+        return false;
     }
-    return std::make_pair(true, replica_timestamps_[replica_id]);
+    // Every load of the entries acquires, so the version is read after them
+    read(*current_.load(std::memory_order_acquire));
+    return version_.load(std::memory_order_relaxed) == version;
+}
+
+vector_clock::timestamp_vector
+observed_vector_clock::copy(const entries& from)
+{
+    vector_clock::timestamp_vector result(
+      from.size.load(std::memory_order_acquire));
+    for (size_t i = 0; i < result.size(); ++i) {
+        const auto& each = from.values[i];
+        const uint64_t id[] = { each.high.load(std::memory_order_acquire),
+                                each.low.load(std::memory_order_acquire) };
+        std::memcpy(&result[i].first, id, sizeof(id));
+        result[i].second = each.timestamp.load(std::memory_order_acquire);
+    }
+    return result;
+}
+
+bool
+observed_vector_clock::are_equal(const entries& current,
+                                 const vector_clock::timestamp_vector& other)
+{
+    if (current.size.load(std::memory_order_acquire) != other.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < other.size(); ++i) {
+        const auto& each = current.values[i];
+        uint64_t id[2];
+        std::memcpy(id, &other[i].first, sizeof(id));
+        if (each.high.load(std::memory_order_acquire) != id[0] ||
+            each.low.load(std::memory_order_acquire) != id[1] ||
+            each.timestamp.load(std::memory_order_acquire) != other[i].second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+vector_clock::timestamp_vector
+observed_vector_clock::get() const
+{
+    vector_clock::timestamp_vector result;
+    if (!try_read([&](const entries& current) { result = copy(current); })) {
+        // A thread that writes may have been interrupted: wait for its end
+        std::lock_guard<std::mutex> guard(mutex_);
+        result = copy(*current_.load(std::memory_order_relaxed));
+    }
+    return result;
+}
+
+void
+observed_vector_clock::update(const vector_clock::timestamp_vector& received)
+{
+    // As long as nobody updates the counter, every read brings the same clock
+    bool is_same = false;
+    if (try_read([&](const entries& current) {
+            is_same = are_equal(current, received);
+        }) &&
+        is_same) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(mutex_);
+    const vector_clock current(copy(*current_.load(std::memory_order_relaxed)));
+    if (!current.is_after(vector_clock(received))) {
+        write(received);
+    }
+}
+
+void
+observed_vector_clock::reset()
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    write({});
+}
+
+void
+observed_vector_clock::write(const vector_clock::timestamp_vector& timestamps)
+{
+    auto* target = current_.load(std::memory_order_relaxed);
+    if (timestamps.size() > target->capacity) {
+        blocks_.emplace_back(
+          new entries((std::max)(timestamps.size(), 2 * target->capacity)));
+        target = blocks_.back().get();
+    }
+    const auto version = version_.load(std::memory_order_relaxed);
+    version_.store(version + 1, std::memory_order_relaxed);
+    // Every store releases, so who sees one of them sees the odd version
+    current_.store(target, std::memory_order_release);
+    target->size.store(timestamps.size(), std::memory_order_release);
+    for (size_t i = 0; i < timestamps.size(); ++i) {
+        auto& each = target->values[i];
+        uint64_t id[2];
+        std::memcpy(id, &timestamps[i].first, sizeof(id));
+        each.high.store(id[0], std::memory_order_release);
+        each.low.store(id[1], std::memory_order_release);
+        each.timestamp.store(timestamps[i].second, std::memory_order_release);
+    }
+    version_.store(version + 2, std::memory_order_release);
 }
 } // namespace impl
 
@@ -388,7 +503,10 @@ member::version::operator>=(const member::version& rhs) const
 std::ostream&
 operator<<(std::ostream& os, const member::version& version)
 {
-    os << version.major << "." << version.minor << "." << version.patch;
+    // the fields are bytes, which a stream writes as characters
+    os << static_cast<int>(version.major) << "."
+       << static_cast<int>(version.minor) << "."
+       << static_cast<int>(version.patch);
     return os;
 }
 } // namespace client

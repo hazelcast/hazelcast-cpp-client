@@ -61,6 +61,7 @@ namespace client {
 class HAZELCAST_API ringbuffer : public proxy::RingbufferImpl
 {
     friend class spi::ProxyManager;
+    friend class reliable_topic;
 
 public:
     /**
@@ -132,7 +133,8 @@ public:
     template<typename E>
     boost::future<boost::optional<E>> read_one(int64_t sequence)
     {
-        return to_object<E>(read_one_data(sequence));
+        return invoke_and_get_object<E>(read_one_request(sequence),
+                                        partition_id_);
     }
 
     /**
@@ -169,7 +171,7 @@ public:
     boost::future<int64_t> add(const E& item,
                                rb::overflow_policy overflow_policy)
     {
-        return addData(to_data(item), overflow_policy);
+        return add_data(to_data(item), overflow_policy);
     }
 
     /**
@@ -245,44 +247,20 @@ public:
     {
         auto filter_data = to_data<IFUNCTION>(filter);
         return read_many_data(
-                 start_sequence, min_count, max_count, &filter_data)
-          .then(boost::launch::sync,
-                [=](boost::future<protocol::ClientMessage> f) {
-                    return get_result_set(std::move(f));
-                });
+          start_sequence, min_count, max_count, &filter_data);
     }
 
     rb::read_result_set get_result_set(boost::future<protocol::ClientMessage> f)
     {
         auto msg = f.get();
-        auto* initial_frame =
-          reinterpret_cast<protocol::ClientMessage::frame_header_type*>(
-            msg.rd_ptr(protocol::ClientMessage::RESPONSE_HEADER_LEN));
-        auto read_count = msg.get<int32_t>();
-        auto next_seq = msg.get<int64_t>();
-        msg.rd_ptr(static_cast<int32_t>(initial_frame->frame_len) -
-                   protocol::ClientMessage::RESPONSE_HEADER_LEN -
-                   protocol::ClientMessage::INT32_SIZE -
-                   protocol::ClientMessage::INT64_SIZE);
-
-        auto datas = msg.get<std::vector<serialization::pimpl::data>>();
-        auto item_seqs = msg.get_nullable<std::vector<int64_t>>();
-        return rb::read_result_set(read_count,
-                                   std::move(datas),
-                                   get_serialization_service(),
-                                   item_seqs,
-                                   next_seq);
+        return to_result_set(msg, get_serialization_service());
     }
 
     boost::future<rb::read_result_set> read_many(int64_t start_sequence,
                                                  int32_t min_count,
                                                  int32_t max_count)
     {
-        return read_many_data(start_sequence, min_count, max_count, nullptr)
-          .then(boost::launch::sync,
-                [=](boost::future<protocol::ClientMessage> f) {
-                    return get_result_set(std::move(f));
-                });
+        return read_many_data(start_sequence, min_count, max_count, nullptr);
     }
 
 private:

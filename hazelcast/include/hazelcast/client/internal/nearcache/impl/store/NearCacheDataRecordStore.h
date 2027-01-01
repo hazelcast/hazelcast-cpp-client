@@ -90,7 +90,7 @@ protected:
           + (sizeof(std::atomic<int32_t>));
     }
 
-    std::unique_ptr<record::NearCacheDataRecord> value_to_record(
+    std::shared_ptr<record::NearCacheDataRecord> value_to_record(
       const std::shared_ptr<serialization::pimpl::data>& value) override
     {
         return value_to_record_internal(value);
@@ -105,18 +105,6 @@ protected:
                                 }
     */
 
-    std::shared_ptr<V> record_to_value(
-      const record::NearCacheDataRecord* record) override
-    {
-        const std::shared_ptr<serialization::pimpl::data> value =
-          record->get_value();
-        if (value.get() == NULL) {
-            ANCRS::near_cache_stats_->increment_misses();
-            return std::static_pointer_cast<V>(NearCache<K, V>::NULL_OBJECT);
-        }
-        return ANCRS::data_to_value(value, (V*)NULL);
-    }
-
     void put_to_record(std::shared_ptr<record::NearCacheDataRecord>& record,
                        const std::shared_ptr<V>& value) override
     {
@@ -124,21 +112,17 @@ protected:
     }
 
 private:
-    std::unique_ptr<record::NearCacheDataRecord> value_to_record_internal(
+    /// The record and its reference count in one block
+    std::shared_ptr<record::NearCacheDataRecord> value_to_record_internal(
       const std::shared_ptr<serialization::pimpl::data>& data)
     {
         int64_t creationTime = util::current_time_millis();
-        if (ANCRS::time_to_live_millis_ > 0) {
-            return std::unique_ptr<record::NearCacheDataRecord>(
-              new record::NearCacheDataRecord(data,
-                                              creationTime,
-                                              creationTime +
-                                                ANCRS::time_to_live_millis_));
-        } else {
-            return std::unique_ptr<record::NearCacheDataRecord>(
-              new record::NearCacheDataRecord(
-                data, creationTime, NearCacheRecord<V>::TIME_NOT_SET));
-        }
+        return std::make_shared<record::NearCacheDataRecord>(
+          data,
+          creationTime,
+          ANCRS::time_to_live_millis_ > 0
+            ? creationTime + ANCRS::time_to_live_millis_
+            : static_cast<int64_t>(NearCacheRecord<V>::TIME_NOT_SET));
     }
 };
 } // namespace store

@@ -16,15 +16,20 @@
 
 #pragma once
 
+#include <memory>
 #include <random>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/algorithm/string.hpp>
+#include <boost/thread/latch.hpp>
 
 #include <gtest/gtest.h>
 
+#include "hazelcast/client/hazelcast_client.h"
 #include "hazelcast/client/spi/ClientContext.h"
+#include "hazelcast/client/spi/impl/ClientExecutionServiceImpl.h"
+#include "hazelcast/util/hz_thread_pool.h"
 
 inline std::string
 random_string()
@@ -37,6 +42,20 @@ random_string()
     boost::replace_all(text, "-", "");
 
     return "random" + text;
+}
+
+/// Occupies one user thread until the result is reset or destroyed. The client
+/// must live longer, since its end waits for the thread.
+inline std::shared_ptr<void>
+keep_user_thread_busy(const hazelcast::client::hazelcast_client& client)
+{
+    auto until = std::make_shared<boost::latch>(1);
+    hazelcast::client::spi::ClientContext(client)
+      .get_client_execution_service()
+      .get_user_executor()
+      .submit([until]() { until->wait(); });
+    return std::shared_ptr<void>(nullptr,
+                                 [until](void*) { until->count_down(); });
 }
 
 #define ASSERT_EQ_EVENTUALLY_WITH_TIMEOUT_MSG(                                 \

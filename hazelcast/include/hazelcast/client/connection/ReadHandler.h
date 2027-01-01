@@ -48,6 +48,7 @@ public:
     util::ByteBuffer byte_buffer;
 
 private:
+    Connection& connection_;
     protocol::ClientMessageBuilder<Connection> builder_;
     std::atomic<std::chrono::steady_clock::duration> last_read_time_;
 };

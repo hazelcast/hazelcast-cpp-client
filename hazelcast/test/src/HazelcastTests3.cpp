@@ -16,6 +16,7 @@
 
 #include <ctime>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <regex>
 #include <thread>
@@ -28,6 +29,7 @@
 #endif
 
 #include <hazelcast/client/client_config.h>
+#include <hazelcast/client/connection/write_group.h>
 #include <hazelcast/client/connection/ClientConnectionManagerImpl.h>
 #include <hazelcast/client/entry_event.h>
 #include <hazelcast/client/hazelcast_client.h>
@@ -1639,6 +1641,60 @@ TEST_F(ClientReplicatedMapNearCacheTest, testGetAllPopulatesNearCache)
     }
 
     assert_that_owned_entry_count_equals(*map, size);
+}
+
+TEST_F(ClientReplicatedMapNearCacheTest, testReadDuringOwnWriteKeepsNoOldValue)
+{
+    auto map =
+      get_near_cached_map_from_client(new_no_invalidation_near_cache_config());
+    auto stats = get_near_cache_stats(*map);
+    auto to_void = [](boost::future<boost::optional<int>> f) {
+        return f.then(boost::launch::sync,
+                      [](boost::future<boost::optional<int>> f) { f.get(); });
+    };
+    using timeout = std::chrono::milliseconds;
+    struct write
+    {
+        std::string name;
+        std::function<boost::future<void>()> send;
+        bool fails;
+    };
+    std::vector<write> writes{
+        { "put", [&]() { return to_void(map->put(1, 2)); }, false },
+        { "remove",
+          [&]() { return to_void(map->remove<int, int>(1)); },
+          false },
+        { "put_all",
+          [&]() {
+              return map->put_all(std::unordered_map<int, int>{ { 1, 2 } });
+          },
+          false },
+        { "clear", [&]() { return map->clear(); }, false },
+        { "put with a wrong ttl",
+          [&]() { return to_void(map->put(1, 2, timeout(-1))); },
+          true },
+    };
+
+    for (auto& w : writes) {
+        map->put(1, 1).get();
+
+        // The request of the write is kept until another thread has read
+        connection::write_group requests;
+        auto done = w.send();
+        auto value = std::async(std::launch::async, [&]() {
+                         return map->get<int, int>(1).get();
+                     }).get();
+        EXPECT_EQ(boost::make_optional(1), value) << w.name;
+        EXPECT_EQ(1, stats->get_owned_entry_count()) << w.name;
+        requests.write();
+
+        if (w.fails) {
+            EXPECT_THROW(done.get(), exception::iexception);
+        } else {
+            done.get();
+        }
+        EXPECT_EQ(0, stats->get_owned_entry_count()) << w.name;
+    }
 }
 
 TEST_F(ClientReplicatedMapNearCacheTest, testRemoveAllNearCache)

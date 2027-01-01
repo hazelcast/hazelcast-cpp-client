@@ -85,10 +85,8 @@ public:
             if (selectedEvictionCandidate.get() == NULL) {
                 selectedEvictionCandidate = currentEvictionCandidate;
             } else {
-                std::shared_ptr<E> evictable =
-                  currentEvictionCandidate->get_evictable();
-
-                if (is_expired(now, evictable.get())) {
+                if (is_expired(
+                      now, currentEvictionCandidate->get_evictable().get())) {
                     return return_eviction_candidate(currentEvictionCandidate);
                 }
 
@@ -126,22 +124,14 @@ private:
         }
     }
 
-    template<typename V>
-    bool is_expired(int64_t now, const Evictable<V>* evictable) const
+    /// An expired candidate is evicted right away
+    static bool is_expired(int64_t now, const Expirable* evictable)
     {
-        bool expired = false;
-        if (evictable != NULL) {
-            // If evictable is also an expirable
-            const Expirable* expirable =
-              dynamic_cast<const Expirable*>(evictable);
-            if (expirable != NULL) {
-                // If there is an expired candidate, let's evict that one
-                // immediately
-                expired = expirable->is_expired_at(now);
-            }
-        }
-        return expired;
+        return evictable->is_expired_at(now);
     }
+
+    /// Chosen for an evictable which is not Expirable
+    static bool is_expired(int64_t, const void*) { return false; }
 
     const std::shared_ptr<EvictionPolicyComparator<MAPKEY, MAPVALUE>>
       eviction_policy_comparator_;

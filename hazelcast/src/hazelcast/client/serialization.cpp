@@ -381,6 +381,24 @@ object_data_input::object_data_input(
   pimpl::compact_stream_serializer& compact_ser,
   pimpl::DataSerializer& data_ser,
   std::shared_ptr<serialization::global_serializer> global_serializer)
+  : object_data_input(byte_order,
+                      boost::span<const byte>(buffer.data(), buffer.size()),
+                      offset,
+                      portable_ser,
+                      compact_ser,
+                      data_ser,
+                      std::move(global_serializer))
+{
+}
+
+object_data_input::object_data_input(
+  boost::endian::order byte_order,
+  boost::span<const byte> buffer,
+  int offset,
+  pimpl::PortableSerializer& portable_ser,
+  pimpl::compact_stream_serializer& compact_ser,
+  pimpl::DataSerializer& data_ser,
+  std::shared_ptr<serialization::global_serializer> global_serializer)
   : pimpl::data_input<std::vector<byte>>(byte_order, buffer, offset)
   , portable_serializer_(portable_ser)
   , compact_serializer_(compact_ser)
@@ -394,8 +412,10 @@ object_data_output::object_data_output(
   bool dont_write,
   pimpl::PortableSerializer* portable_ser,
   pimpl::compact_stream_serializer* compact_ser,
-  std::shared_ptr<serialization::global_serializer> global_serializer)
-  : data_output(byte_order, dont_write)
+  std::shared_ptr<serialization::global_serializer> global_serializer,
+  size_t initial_capacity,
+  bool room_ahead)
+  : data_output(byte_order, dont_write, initial_capacity, room_ahead)
   , portable_serializer_(portable_ser)
   , compact_serializer_(compact_ser)
   , global_serializer_(std::move(global_serializer))
@@ -480,6 +500,13 @@ ClassDefinition::get_field(const std::string& name) const
                      "version: %3%}") %
        name % class_id_ % version_)
         .str()));
+}
+
+const FieldDefinition*
+ClassDefinition::find_field(const std::string& field_name) const
+{
+    auto it = field_definitions_map_.find(field_name);
+    return it == field_definitions_map_.end() ? nullptr : &it->second;
 }
 
 bool
@@ -612,129 +639,58 @@ ClassDefinitionWriter::end()
 {
 }
 
-data_output::data_output(boost::endian::order byte_order, bool dont_write)
+namespace {
+// Set when the bytes below are gone. Data can still be freed on a thread
+// after that: by the destructor of another object of the thread, or of a
+// static object when the process exits.
+thread_local bool spare_bytes_destroyed = false;
+
+// The bytes which this thread kept from data that it freed
+struct spare_bytes_holder
+{
+    std::vector<byte> bytes;
+
+    ~spare_bytes_holder() { spare_bytes_destroyed = true; }
+};
+thread_local spare_bytes_holder spare;
+
+// Longer bytes are not kept
+constexpr size_t LARGEST_SPARE_BYTES = 16 * 1024;
+
+// Filling a longer buffer with zeros costs more than the calls which that
+// saves
+constexpr size_t LARGEST_BUFFER_OF_ROOM = 256;
+} // namespace
+
+data_output::data_output(boost::endian::order byte_order,
+                         bool dont_write,
+                         size_t initial_capacity,
+                         bool room_ahead)
   : byte_order_(byte_order)
   , is_no_write_(dont_write)
+  , room_ahead_(room_ahead)
 {
     if (is_no_write_) {
         output_stream_.reserve(0);
+    } else if (initial_capacity > DEFAULT_SIZE && !spare_bytes_destroyed &&
+               spare.bytes.capacity() >= initial_capacity &&
+               spare.bytes.capacity() / 2 <= initial_capacity) {
+        // The bytes which this thread kept, when they are long enough and
+        // not much longer than what the caller expects to write
+        output_stream_.swap(spare.bytes);
+    } else if (room_ahead_ && initial_capacity <= LARGEST_BUFFER_OF_ROOM) {
+        // Room as a whole, which it becomes as it is allocated
+        output_stream_.resize(initial_capacity);
+        room_ = initial_capacity;
     } else {
-        output_stream_.reserve(DEFAULT_SIZE);
+        output_stream_.reserve(initial_capacity);
     }
-}
-
-template<>
-void
-data_output::write(byte i)
-{
-    if (is_no_write_) {
-        return;
+    if (room_ahead_ && output_stream_.empty()) {
+        // For the hash, the type and a number or a length. More could be for
+        // nothing: a string or an array of bytes goes past the room.
+        room_ = 16;
+        output_stream_.resize(room_);
     }
-    output_stream_.push_back(i);
-}
-
-template<>
-void
-data_output::write(char i)
-{
-    // C++ `char` is one byte only, `char16_t` is two bytes
-    write<int16_t>(i);
-}
-
-template<>
-void
-data_output::write(char16_t i)
-{
-    write<int16_t>(i);
-}
-
-template<>
-void
-data_output::write(int16_t value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    if (byte_order_ == boost::endian::order::big) {
-        boost::endian::native_to_big_inplace(value);
-    } else {
-        boost::endian::native_to_little_inplace(value);
-    }
-    output_stream_.insert(output_stream_.end(),
-                          (byte*)&value,
-                          (byte*)&value + util::Bits::SHORT_SIZE_IN_BYTES);
-}
-
-void
-data_output::write(int32_t value, boost::endian::order byte_order)
-{
-    if (is_no_write_) {
-        return;
-    }
-    if (byte_order == boost::endian::order::big) {
-        boost::endian::native_to_big_inplace(value);
-    } else {
-        boost::endian::native_to_little_inplace(value);
-    }
-    output_stream_.insert(output_stream_.end(),
-                          (byte*)&value,
-                          (byte*)&value + util::Bits::INT_SIZE_IN_BYTES);
-}
-
-template<>
-void
-data_output::write(int32_t value)
-{
-    write(value, byte_order_);
-}
-
-template<>
-void
-data_output::write(int64_t value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    if (byte_order_ == boost::endian::order::big) {
-        boost::endian::native_to_big_inplace(value);
-    } else {
-        boost::endian::native_to_little_inplace(value);
-    }
-    output_stream_.insert(output_stream_.end(),
-                          (byte*)&value,
-                          (byte*)&value + util::Bits::LONG_SIZE_IN_BYTES);
-}
-
-template<>
-void
-data_output::write(float x)
-{
-    if (is_no_write_) {
-        return;
-    }
-    union
-    {
-        float f;
-        int32_t i;
-    } u;
-    u.f = x;
-    write<int32_t>(u.i);
-}
-
-template<>
-void
-data_output::write(double v)
-{
-    if (is_no_write_) {
-        return;
-    }
-    union
-    {
-        double d;
-        int64_t l;
-    } u;
-    u.d = v;
-    write<int64_t>(u.l);
 }
 
 template<>
@@ -750,29 +706,7 @@ data_output::write(boost::uuids::uuid v)
         boost::endian::endian_reverse_inplace<int64_t>(
           *reinterpret_cast<int64_t*>(&v.data[util::Bits::LONG_SIZE_IN_BYTES]));
     }
-    output_stream_.insert(output_stream_.end(),
-                          &v.data[0],
-                          &v.data[util::Bits::UUID_SIZE_IN_BYTES]);
-}
-
-template<>
-void
-data_output::write(bool value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    write<byte>(value);
-}
-
-template<>
-void
-data_output::write(int8_t value)
-{
-    if (is_no_write_) {
-        return;
-    }
-    write<byte>(value);
+    append(&v.data[0], util::Bits::UUID_SIZE_IN_BYTES);
 }
 
 template<>
@@ -784,7 +718,7 @@ data_output::write(const std::string& str)
     }
 
     write<int32_t>((int32_t)str.size());
-    output_stream_.insert(output_stream_.end(), str.begin(), str.end());
+    append(reinterpret_cast<const byte*>(str.data()), str.size());
 }
 
 template<>
@@ -806,13 +740,36 @@ data_output::check_available(size_t index, int requested_length)
           (boost::format("Negative pos! -> %1%") % index).str()));
     }
 
-    size_t available = output_stream_.size() - index;
+    size_t available = position() - index;
 
     if (requested_length > (int)available) {
         BOOST_THROW_EXCEPTION(exception::illegal_argument(
           "DataOutput::checkAvailable",
           (boost::format("Cannot write %1% bytes!") % requested_length).str()));
     }
+}
+
+void
+data_output::append_few_past_room(const byte* bytes, size_t number_of_bytes)
+{
+    make_room(number_of_bytes);
+    std::memcpy(output_stream_.data() + position(), bytes, number_of_bytes);
+    room_ -= number_of_bytes;
+}
+
+void
+data_output::make_room(size_t number_of_bytes)
+{
+    const size_t pos = position();
+    size_t size = pos + number_of_bytes;
+    if (room_ahead_ && size <= output_stream_.capacity()) {
+        // As much again as is written, within the buffer that is there
+        const size_t ahead = pos > DEFAULT_SIZE ? pos : DEFAULT_SIZE;
+        size =
+          (std::min)((std::max)(size, pos + ahead), output_stream_.capacity());
+    }
+    output_stream_.resize(size);
+    room_ = size - pos;
 }
 
 void
@@ -878,6 +835,16 @@ PortableContext::lookup_class_definition(int factory_id,
                                          int version)
 {
     return get_class_definition_context(factory_id).lookup(class_id, version);
+}
+
+std::shared_ptr<ClassDefinition>
+PortableContext::borrow_class_definition(int factory_id,
+                                         int class_id,
+                                         int version)
+{
+    return std::shared_ptr<ClassDefinition>(
+      std::shared_ptr<void>(),
+      get_class_definition_context(factory_id).find(class_id, version));
 }
 
 std::shared_ptr<ClassDefinition>
@@ -968,18 +935,19 @@ PortableContext::get_version()
 ClassDefinitionContext&
 PortableContext::get_class_definition_context(int factory_id)
 {
-    std::shared_ptr<ClassDefinitionContext> value =
-      class_def_context_map_.get(factory_id);
-    if (value == NULL) {
-        value = std::shared_ptr<ClassDefinitionContext>(
-          new ClassDefinitionContext(factory_id, this));
-        std::shared_ptr<ClassDefinitionContext> current =
-          class_def_context_map_.put_if_absent(factory_id, value);
-        if (current != NULL) {
-            value = current;
+    {
+        util::read_section section;
+        if (auto* existing = class_def_context_map_.find(factory_id)) {
+            return **existing;
         }
     }
-    return *value;
+    std::lock_guard<std::mutex> guard(creation_mutex_);
+    auto context = class_def_context_map_.get(factory_id);
+    if (!context) {
+        context = std::make_shared<ClassDefinitionContext>(factory_id, this);
+        class_def_context_map_.put(factory_id, context);
+    }
+    return *context;
 }
 
 const serialization_config&
@@ -1006,17 +974,18 @@ DefaultPortableWriter::DefaultPortableWriter(
   , portable_serializer_(portable_ser)
   , object_data_output_(output)
   , begin_(object_data_output_.position())
-  , cd_(cd)
+  , written_fields_(cd->get_field_count())
+  , cd_(std::move(cd))
 {
     // room for final offset
     object_data_output_.write<int32_t>(0);
 
-    object_data_output_.write<int32_t>(cd->get_field_count());
+    object_data_output_.write<int32_t>(cd_->get_field_count());
 
     offset_ = object_data_output_.position();
     // one additional for raw data
     int fieldIndexesLength =
-      (cd->get_field_count() + 1) * util::Bits::INT_SIZE_IN_BYTES;
+      (cd_->get_field_count() + 1) * util::Bits::INT_SIZE_IN_BYTES;
     object_data_output_.write_zero_bytes(fieldIndexesLength);
 }
 
@@ -1032,20 +1001,28 @@ DefaultPortableWriter::set_position(const std::string& field_name,
 
     try {
         FieldDefinition const& fd = cd_->get_field(field_name);
+        int32_t index = fd.get_index();
+        auto flag = static_cast<size_t>(index);
 
-        if (written_fields_.find(field_name) != written_fields_.end()) {
+        if (flag < written_fields_.size() && written_fields_[flag]) {
             BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
               "PortableWriter::setPosition",
               "Field '" + std::string(field_name) +
                 "' has already been written!"));
         }
 
-        written_fields_.insert(field_name);
         size_t pos = object_data_output_.position();
-        int32_t index = fd.get_index();
         object_data_output_.write_at(offset_ +
                                        index * util::Bits::INT_SIZE_IN_BYTES,
                                      static_cast<int32_t>(pos));
+        // The index is not below the number of fields when the class
+        // definition was made from a field name that was given twice.
+        if (index >= 0) {
+            if (flag >= written_fields_.size()) {
+                written_fields_.resize(flag + 1);
+            }
+            written_fields_[flag] = true;
+        }
         object_data_output_.write(static_cast<int16_t>(field_name.size()));
         object_data_output_.write_bytes(field_name);
         object_data_output_.write<byte>(static_cast<byte>(field_type));
@@ -1205,13 +1182,27 @@ unsigned int data::DATA_OFFSET =
 unsigned int data::DATA_OVERHEAD = data::DATA_OFFSET;
 
 data::data()
-  : cached_hash_value_(-1)
 {
+    hash_.value_.store(-1, std::memory_order_relaxed);
+}
+
+constexpr size_t data::LARGEST_BLOCK_FREED_AS_IS;
+
+void
+data::leave_bytes_to_thread()
+{
+    if (spare_bytes_destroyed) {
+        return;
+    }
+    if (data_.capacity() > spare.bytes.capacity() &&
+        data_.capacity() <= LARGEST_SPARE_BYTES) {
+        data_.clear();
+        data_.swap(spare.bytes);
+    }
 }
 
 data::data(std::vector<byte> buffer, schemas_t s)
   : data_(std::move(buffer))
-  , cached_hash_value_(-1)
   , schemas_will_be_replicated_{ std::move(s) }
 {
     size_t size = data_.size();
@@ -1223,8 +1214,6 @@ data::data(std::vector<byte> buffer, schemas_t s)
               << data::DATA_OVERHEAD << " bytes! Provided buffer size:" << size)
           .build();
     }
-
-    cached_hash_value_ = calculate_hash();
 }
 
 size_t
@@ -1243,7 +1232,7 @@ data::total_size() const
 int
 data::get_partition_hash() const
 {
-    return cached_hash_value_;
+    return hash();
 }
 
 bool
@@ -1281,7 +1270,12 @@ data::schemas_will_be_replicated() const
 int
 data::hash() const
 {
-    return cached_hash_value_;
+    auto value = hash_.value_.load(std::memory_order_relaxed);
+    if (value == lazy_hash::NOT_CALCULATED) {
+        value = calculate_hash();
+        hash_.value_.store(value, std::memory_order_relaxed);
+    }
+    return static_cast<int>(value);
 }
 
 int
@@ -1305,7 +1299,7 @@ data::calculate_hash() const
 bool
 data::operator<(const data& rhs) const
 {
-    return cached_hash_value_ < rhs.cached_hash_value_;
+    return hash() < rhs.hash();
 }
 
 bool
@@ -1325,16 +1319,19 @@ ClassDefinitionContext::ClassDefinitionContext(
 int
 ClassDefinitionContext::get_class_version(int class_id)
 {
-    std::shared_ptr<int> version = current_class_versions_.get(class_id);
-    return version != NULL ? *version : -1;
+    util::read_section section;
+    auto* version = current_class_versions_.find(class_id);
+    return version ? **version : -1;
 }
 
 void
 ClassDefinitionContext::set_class_version(int class_id, int version)
 {
-    std::shared_ptr<int> current = current_class_versions_.put_if_absent(
-      class_id, std::shared_ptr<int>(new int(version)));
-    if (current != NULL && *current != version) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto current = current_class_versions_.get(class_id);
+    if (!current) {
+        current_class_versions_.put(class_id, std::make_shared<int>(version));
+    } else if (*current != version) {
         std::stringstream error;
         error << "Class-id: " << class_id << " is already registered!";
         BOOST_THROW_EXCEPTION(exception::illegal_argument(
@@ -1347,6 +1344,15 @@ ClassDefinitionContext::lookup(int class_id, int version)
 {
     long long key = combine_to_long(class_id, version);
     return versioned_definitions_.get(key);
+}
+
+ClassDefinition*
+ClassDefinitionContext::find(int class_id, int version) const
+{
+    util::read_section section;
+    auto* found =
+      versioned_definitions_.find(combine_to_long(class_id, version));
+    return found ? found->get() : nullptr;
 }
 
 std::shared_ptr<ClassDefinition>
@@ -1367,10 +1373,14 @@ ClassDefinitionContext::register_class_definition(
 
     long long versionedClassId =
       combine_to_long(cd->get_class_id(), cd->get_version());
-    std::shared_ptr<ClassDefinition> currentCd =
-      versioned_definitions_.put_if_absent(versionedClassId, cd);
-    if (currentCd.get() == NULL) {
-        return cd;
+    std::shared_ptr<ClassDefinition> currentCd;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        currentCd = versioned_definitions_.get(versionedClassId);
+        if (!currentCd) {
+            versioned_definitions_.put(versionedClassId, cd);
+            return cd;
+        }
     }
 
     if (currentCd.get() != cd.get() && *currentCd != *cd) {
@@ -1394,14 +1404,14 @@ DefaultPortableReader::DefaultPortableReader(
   PortableSerializer& portable_ser,
   object_data_input& input,
   std::shared_ptr<ClassDefinition> cd)
-  : PortableReaderBase(portable_ser, input, cd)
+  : PortableReaderBase(portable_ser, input, std::move(cd))
 {
 }
 
 PortableReaderBase::PortableReaderBase(PortableSerializer& portable_ser,
                                        object_data_input& input,
                                        std::shared_ptr<ClassDefinition> cd)
-  : cd_(cd)
+  : cd_(std::move(cd))
   , data_input_(&input)
   , portable_serializer_(&portable_ser)
   , raw_(false)
@@ -1416,13 +1426,13 @@ PortableReaderBase::PortableReaderBase(PortableSerializer& portable_ser,
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
           "[PortableReaderBase::PortableReaderBase]", e.what()));
     }
-    if (fieldCount != cd->get_field_count()) {
+    if (fieldCount != cd_->get_field_count()) {
         char msg[50];
         util::hz_snprintf(msg,
                           50,
                           "Field count[%d] in stream does not match %d",
                           fieldCount,
-                          cd->get_field_count());
+                          cd_->get_field_count());
         BOOST_THROW_EXCEPTION(exception::illegal_state(
           "[PortableReaderBase::PortableReaderBase]", msg));
     }
@@ -1438,7 +1448,8 @@ PortableReaderBase::set_position(const std::string& field_name,
           "PortableReader::getPosition ",
           "Cannot read Portable fields after getRawDataInput() is called!"));
     }
-    if (!cd_->has_field(field_name)) {
+    const FieldDefinition* fd = cd_->find_field(field_name);
+    if (!fd) {
         // TODO: if no field def found, java client reads nested position:
         // readNestedPosition(fieldName, type);
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
@@ -1446,14 +1457,14 @@ PortableReaderBase::set_position(const std::string& field_name,
           "Don't have a field named " + std::string(field_name)));
     }
 
-    if (cd_->get_field_type(field_name) != field_type) {
+    if (fd->get_type() != field_type) {
         BOOST_THROW_EXCEPTION(exception::hazelcast_serialization(
           "PortableReader::getPosition ",
           "Field type did not matched for " + std::string(field_name)));
     }
 
-    data_input_->position(offset_ + cd_->get_field(field_name).get_index() *
-                                      util::Bits::INT_SIZE_IN_BYTES);
+    data_input_->position(offset_ +
+                          fd->get_index() * util::Bits::INT_SIZE_IN_BYTES);
     int32_t pos = data_input_->read<int32_t>();
 
     data_input_->position(pos);
@@ -1513,7 +1524,7 @@ MorphingPortableReader::MorphingPortableReader(
   PortableSerializer& portable_ser,
   object_data_input& input,
   std::shared_ptr<ClassDefinition> cd)
-  : PortableReaderBase(portable_ser, input, cd)
+  : PortableReaderBase(portable_ser, input, std::move(cd))
 {
 }
 
@@ -1536,7 +1547,7 @@ PortableSerializer::create_reader(object_data_input& input,
     }
 
     std::shared_ptr<ClassDefinition> cd =
-      context_.lookup_class_definition(factory_id, class_id, effectiveVersion);
+      context_.borrow_class_definition(factory_id, class_id, effectiveVersion);
     if (cd == nullptr) {
         int begin = input.position();
         cd = context_.read_class_definition(

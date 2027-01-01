@@ -82,6 +82,23 @@ public:
     virtual ~hazelcast_client();
 
     /**
+     * A copy shares the client with the object that it was made from. The
+     * client is shut down when the last copy is destroyed.
+     */
+    hazelcast_client(const hazelcast_client& other);
+
+    hazelcast_client& operator=(const hazelcast_client& other);
+
+    /**
+     * Takes the client over from \p other. After that \p other may only be
+     * destroyed or assigned to. The future of new_client() gives its client
+     * away like this, and so it keeps no copy of it.
+     */
+    hazelcast_client(hazelcast_client&& other) noexcept;
+
+    hazelcast_client& operator=(hazelcast_client&& other) noexcept;
+
+    /**
      * Returns the name of this client instance.
      *
      * @return name of this client instance
@@ -330,6 +347,11 @@ public:
      * The shutdown runs on another thread. Wait for the returned future before
      * the application exits, otherwise the shutdown may still be running at
      * exit.
+     *
+     * Do not wait for the future in a continuation of a call, unless it was
+     * attached with boost::launch::async: the shutdown waits for all
+     * continuations that run on the user executor, and so for this one. Neither
+     * of them would end.
      *
      * @return a future that becomes ready when the shutdown is complete.
      */

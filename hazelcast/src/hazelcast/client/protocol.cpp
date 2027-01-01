@@ -39,6 +39,9 @@ namespace protocol {
 const std::string ClientTypes::CPP = "CPP";
 
 constexpr size_t ClientMessage::EXPECTED_DATA_BLOCK_SIZE;
+constexpr size_t ClientMessage::LARGEST_REUSED_LENGTH;
+constexpr size_t ClientMessage::INLINE_DATA_SIZE;
+constexpr size_t ClientMessage::REQUEST_HEADER_LEN;
 
 const ClientMessage::frame_header_type ClientMessage::NULL_FRAME{
     ClientMessage::SIZE_OF_FRAME_LENGTH_AND_FLAGS,
@@ -63,8 +66,10 @@ ClientMessage::ClientMessage(size_t initial_frame_size, bool is_fingle_frame)
   : retryable_(false)
   , contains_serialized_data_in_request_(false)
 {
-    auto* initial_frame =
-      reinterpret_cast<frame_header_type*>(wr_ptr(REQUEST_HEADER_LEN));
+    // The fields of the header which are set later start as zeros
+    auto* header = wr_ptr(REQUEST_HEADER_LEN);
+    std::memset(header, 0, REQUEST_HEADER_LEN);
+    auto* initial_frame = reinterpret_cast<frame_header_type*>(header);
     initial_frame->frame_len = (int32_t)initial_frame_size;
     initial_frame->flags =
       is_fingle_frame
@@ -73,11 +78,100 @@ ClientMessage::ClientMessage(size_t initial_frame_size, bool is_fingle_frame)
         : ClientMessage::UNFRAGMENTED_MESSAGE;
 }
 
+namespace {
+// Set when the buffer below is gone. A message can still be freed on a thread
+// after that: by the destructor of another object of the thread, or of a
+// static object when the process exits.
+thread_local bool spare_buffer_destroyed = false;
+
+// The buffer which this thread kept from a message it freed
+struct spare_buffer_holder
+{
+    ClientMessage::frame_buffer buffer;
+
+    ~spare_buffer_holder() { spare_buffer_destroyed = true; }
+};
+thread_local spare_buffer_holder spare;
+
+// A buffer longer than this is not kept
+constexpr size_t LARGEST_SPARE_BUFFER = 16 * 1024;
+} // namespace
+
+void
+ClientMessage::leave_last_buffer_to_thread()
+{
+    if (spare_buffer_destroyed) {
+        return;
+    }
+    auto& last = data_buffer_.back();
+    if (last.capacity() > spare.buffer.capacity() &&
+        last.capacity() <= LARGEST_SPARE_BUFFER) {
+        last.clear();
+        spare.buffer = std::move(last);
+    }
+}
+
+void
+ClientMessage::add_buffer(size_t bytes_to_reserve)
+{
+    if (data_buffer_.size() == 1 &&
+        data_buffer_[0].capacity() <= INLINE_DATA_SIZE &&
+        data_buffer_[0].size() + bytes_to_reserve <= EXPECTED_DATA_BLOCK_SIZE) {
+        data_buffer_[0].reserve(EXPECTED_DATA_BLOCK_SIZE);
+        return;
+    }
+    data_buffer_.emplace_back();
+    // Only the first bytes of a message stay inside it. A later buffer with
+    // room for 128 bytes would make a buffer of each short piece of a long
+    // request.
+    if (data_buffer_.size() == 1 && bytes_to_reserve <= INLINE_DATA_SIZE) {
+        return;
+    }
+    if (bytes_to_reserve > EXPECTED_DATA_BLOCK_SIZE &&
+        !spare_buffer_destroyed &&
+        spare.buffer.capacity() >= bytes_to_reserve) {
+        // Not swap(): with Boost 1.83, swap() called on an empty buffer that
+        // has its bytes inside leaves the block of the other one where it is
+        data_buffer_.back() = std::move(spare.buffer);
+    } else {
+        data_buffer_.back().reserve(
+          (std::max)(EXPECTED_DATA_BLOCK_SIZE, bytes_to_reserve));
+    }
+}
+
 void
 ClientMessage::wrap_for_read()
 {
     buffer_index_ = 0;
     offset_ = 0;
+}
+
+void
+ClientMessage::clear()
+{
+    // A buffer longer than this is not kept for the next message
+    const size_t largest_kept = LARGEST_REUSED_LENGTH;
+
+    if (!data_buffer_.empty() && data_buffer_[0].capacity() <= largest_kept) {
+        const auto length = size();
+        data_buffer_.erase(data_buffer_.begin() + 1, data_buffer_.end());
+        data_buffer_[0].clear();
+        if (length <= largest_kept) {
+            // The next message read into this one is likely to be as long.
+            // With room for all of it in the buffer that is kept, a message
+            // which does not fit the first buffer does not take another
+            // buffer and free it again each time.
+            data_buffer_[0].reserve(length);
+        }
+    } else {
+        data_buffer_.clear();
+    }
+    buffer_index_ = 0;
+    offset_ = 0;
+    retryable_ = false;
+    contains_serialized_data_in_request_ = false;
+    operation_name_ = "";
+    schemas_will_be_replicated_.clear();
 }
 
 //----- Setter methods begin --------------------------------------
@@ -167,6 +261,34 @@ ClientMessage::set(const query::anchor_data_list& list, bool is_final)
 }
 
 void
+ClientMessage::set(const std::vector<serialization::pimpl::data>& values,
+                   bool is_final)
+{
+    // An empty value is a frame without bytes
+    auto frame_length = [](const serialization::pimpl::data& value) {
+        return SIZE_OF_FRAME_LENGTH_AND_FLAGS + value.to_byte_array().size();
+    };
+    // With the frame at the end
+    size_t remaining = SIZE_OF_FRAME_LENGTH_AND_FLAGS;
+    for (const auto& value : values) {
+        remaining += frame_length(value);
+    }
+
+    add_begin_frame();
+    for (const auto& value : values) {
+        auto length = frame_length(value);
+        auto& last = data_buffer_.back();
+        if (last.capacity() - last.size() < length) {
+            add_buffer(
+              (std::max)(length, (std::min)(remaining, LARGEST_SPARE_BUFFER)));
+        }
+        set(value);
+        remaining -= length;
+    }
+    add_end_frame(is_final);
+}
+
+void
 ClientMessage::set(const codec::holder::paging_predicate_holder& p,
                    bool is_final)
 {
@@ -203,7 +325,8 @@ ClientMessage::fill_message_from(util::ByteBuffer& byte_buff,
     auto remaining = byte_buff.remaining();
     if (remaining_bytes_in_frame) {
         size_t bytes_to_read = (std::min)(remaining_bytes_in_frame, remaining);
-        byte_buff.read_bytes(wr_ptr(bytes_to_read), bytes_to_read);
+        append(static_cast<byte*>(byte_buff.ix()), bytes_to_read);
+        byte_buff.safe_increment_position(bytes_to_read);
         remaining_bytes_in_frame -= bytes_to_read;
         if (remaining_bytes_in_frame > 0 || is_final) {
             return;
@@ -222,9 +345,19 @@ ClientMessage::fill_message_from(util::ByteBuffer& byte_buff,
           static_cast<size_t>(static_cast<int32_t>(f->frame_len));
         is_final =
           ClientMessage::is_flag_set(f->flags, ClientMessage::IS_FINAL_FLAG);
+        if (data_buffer_.size() > 2 &&
+            data_buffer_.back().capacity() - data_buffer_.back().size() <
+              frame_len) {
+            // A response with many values, each in a frame: with buffers that
+            // double it takes a few of them, not one per value or two. The
+            // second one may have the size of a single large value.
+            add_buffer((std::max)(frame_len,
+                                  (std::min)(2 * data_buffer_.back().capacity(),
+                                             LARGEST_SPARE_BUFFER)));
+        }
         auto actual_bytes_to_read = (std::min)(frame_len, remaining);
-        byte_buff.read_bytes(wr_ptr(frame_len, actual_bytes_to_read),
-                             actual_bytes_to_read);
+        append(read_ptr, actual_bytes_to_read, frame_len);
+        byte_buff.safe_increment_position(actual_bytes_to_read);
         remaining_bytes_in_frame = frame_len - actual_bytes_to_read;
     }
 }
@@ -307,6 +440,30 @@ ClientMessage::set_retryable(bool should_retry)
     retryable_ = should_retry;
 }
 
+void
+ClientMessage::throw_no_bytes_left(size_t requested_bytes) const
+{
+    BOOST_THROW_EXCEPTION(client::exception::hazelcast_serialization(
+      "peek",
+      (boost::format("Not enough bytes in client message to "
+                     "read. Requested %1% bytes but "
+                     "there is no more bytes left to read. %2%") %
+       requested_bytes % *this)
+        .str()));
+}
+
+void
+ClientMessage::throw_not_enough_bytes_left(size_t requested_bytes) const
+{
+    BOOST_THROW_EXCEPTION(client::exception::hazelcast_serialization(
+      "peek",
+      (boost::format("Not enough bytes in client message to read. "
+                     "Requested %1% bytes but there "
+                     "is not enough bytes left to read. %2%") %
+       requested_bytes % *this)
+        .str()));
+}
+
 std::string
 ClientMessage::get_operation_name() const
 {
@@ -314,9 +471,9 @@ ClientMessage::get_operation_name() const
 }
 
 void
-ClientMessage::set_operation_name(const std::string& name)
+ClientMessage::set_operation_name(const char* name)
 {
-    this->operation_name_ = name;
+    operation_name_ = name;
 }
 
 std::ostream&
@@ -843,9 +1000,8 @@ custom_type_factory::create_sql_column_metadata(std::string name,
                                 true };
 }
 
-std::shared_ptr<sql::sql_page>
-sql_page_codec::decode(ClientMessage& msg,
-                       std::shared_ptr<sql::sql_row_metadata> row_metadata)
+bool
+sql_page_codec::decode_is_last(ClientMessage& msg)
 {
     // begin frame
     msg.skip_frame();
@@ -854,6 +1010,14 @@ sql_page_codec::decode(ClientMessage& msg,
                          1)[ClientMessage::SIZE_OF_FRAME_LENGTH_AND_FLAGS] == 1;
 
     msg.skip_frame();
+    return last;
+}
+
+std::shared_ptr<sql::sql_page>
+sql_page_codec::decode(ClientMessage& msg,
+                       std::shared_ptr<sql::sql_row_metadata> row_metadata)
+{
+    bool last = decode_is_last(msg);
 
     auto column_type_ids = msg.get<std::vector<int32_t>>();
 
@@ -862,31 +1026,58 @@ sql_page_codec::decode(ClientMessage& msg,
     using namespace sql;
 
     auto number_of_columns = column_type_ids.size();
-    std::vector<column> columns(number_of_columns);
+    std::vector<column> columns;
     std::vector<sql_column_type> column_types(number_of_columns);
+    std::vector<std::vector<boost::optional<boost::span<const byte>>>>
+      raw_columns;
 
     for (std::size_t i = 0; i < number_of_columns; ++i) {
         auto column_type = static_cast<sql_column_type>(column_type_ids[i]);
         column_types[i] = column_type;
-        columns[i] = sql_page_codec::decode_column_values(msg, column_type);
+        if (column_type == sql_column_type::varchar ||
+            column_type == sql_column_type::object) {
+            raw_columns.resize(number_of_columns);
+            raw_columns[i] = decode_raw_values(msg);
+        } else {
+            columns.resize(number_of_columns);
+            columns[i] = decode_column_values(msg, column_type);
+        }
     }
 
     msg.fast_forward_to_end_frame();
 
     auto page = std::make_shared<sql::sql_page>(
       std::move(column_types), std::move(columns), last, row_metadata);
+    page->page_data_->raw_columns_ = std::move(raw_columns);
     // se have to construct the rows properly
     page->construct_rows();
     return page;
 }
+
+std::vector<boost::optional<boost::span<const byte>>>
+sql_page_codec::decode_raw_values(ClientMessage& msg)
+{
+    std::vector<boost::optional<boost::span<const byte>>> values;
+    // begin frame
+    msg.skip_frame();
+    while (!msg.next_frame_is_data_structure_end_frame()) {
+        if (msg.next_frame_is_null_frame()) {
+            msg.skip_frame();
+            values.emplace_back();
+        } else {
+            values.emplace_back(msg.get_frame_bytes());
+        }
+    }
+    // end frame
+    msg.skip_frame();
+    return values;
+}
+
 std::vector<boost::any>
 sql_page_codec::decode_column_values(ClientMessage& msg,
                                      sql::sql_column_type column_type)
 {
     switch (column_type) {
-        case sql::sql_column_type::varchar:
-            return to_vector_of_any(
-              msg.get<std::vector<boost::optional<std::string>>>());
         case sql::sql_column_type::boolean:
             return to_vector_of_any(
               builtin::list_cn_fixed_size_codec::decode<bool>(msg));
@@ -922,17 +1113,13 @@ sql_page_codec::decode_column_values(ClientMessage& msg,
               builtin::list_cn_fixed_size_codec::decode<offset_date_time>(msg));
         case sql::sql_column_type::decimal:
             return to_vector_of_any(
-              builtin::list_cn_fixed_size_codec::decode<big_decimal>(msg));
+              msg.get<std::vector<boost::optional<big_decimal>>>());
         case sql::sql_column_type::null: {
             msg.skip_frame_header_bytes();
 
             auto size = msg.get<int32_t>();
             return std::vector<boost::any>(static_cast<size_t>(size));
         }
-        case sql::sql_column_type::object:
-            return to_vector_of_any(
-              msg.get<
-                std::vector<boost::optional<serialization::pimpl::data>>>());
         case sql::sql_column_type::json:
             return to_vector_of_any(
               msg.get<std::vector<boost::optional<hazelcast_json_value>>>());

@@ -17,11 +17,20 @@
 #pragma once
 
 #include <string>
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <mutex>
 #include <stdint.h>
-#include <unordered_map>
 #include <vector>
 #include <boost/uuid/uuid.hpp>
-#include <boost/functional/hash.hpp>
+
+#include "hazelcast/util/export.h"
+
+#if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
+#pragma warning(push)
+#pragma warning(disable : 4251) // for dll export
+#endif
 
 namespace hazelcast {
 namespace client {
@@ -33,43 +42,90 @@ namespace impl {
  * See https://en.wikipedia.org/wiki/Vector_clock
  * There is no guarantee for concurrent updates.
  */
-class vector_clock
+class HAZELCAST_API vector_clock
 {
 public:
     typedef std::vector<std::pair<boost::uuids::uuid, int64_t>>
       timestamp_vector;
-    typedef std::unordered_map<boost::uuids::uuid,
-                               int64_t,
-                               boost::hash<boost::uuids::uuid>>
-      timestamp_map;
-
     vector_clock();
 
-    vector_clock(const timestamp_vector& replica_logical_timestamps);
+    explicit vector_clock(timestamp_vector replica_logical_timestamps);
 
     /** Returns a set of replica logical timestamps for this vector clock. */
-    timestamp_vector entry_set();
+    const timestamp_vector& entry_set() const;
 
     /**
      * Returns {@code true} if this vector clock is causally strictly after the
      * provided vector clock. This means that it the provided clock is neither
      * equal to, greater than or concurrent to this vector clock.
      */
-    bool is_after(vector_clock& other);
+    bool is_after(const vector_clock& other) const;
 
 private:
-    /**
-     * Returns logical timestamp for given {@code replicaId}.
-     * @return false for the pair.first if timestamp does not exist for
-     * replicaId, otherwise returns true for pair.first and the timestamp of the
-     * replica as the pair.second.
-     */
-    std::pair<bool, int64_t> get_timestamp_for_replica(
-      boost::uuids::uuid replica_id);
+    /// There is one per replica, few enough to look through them
+    timestamp_vector replica_timestamps_;
+};
 
-    timestamp_map replica_timestamps_;
-    vector_clock::timestamp_vector replica_timestamp_entries_;
+/**
+ * The vector clock that all callers of a counter have observed. Every call
+ * reads it, with its request and again with its response, and most of the
+ * calls do not change it. So a reader writes nothing that another thread needs:
+ * it copies the clock and looks whether the version has changed meanwhile.
+ */
+class HAZELCAST_API observed_vector_clock
+{
+public:
+    observed_vector_clock();
+
+    vector_clock::timestamp_vector get() const;
+
+    /// Takes the received clock, unless the current one is after it
+    void update(const vector_clock::timestamp_vector& received);
+
+    void reset();
+
+private:
+    struct entry
+    {
+        /// The bytes of the UUID
+        std::atomic<uint64_t> high{ 0 };
+        std::atomic<uint64_t> low{ 0 };
+        std::atomic<int64_t> timestamp{ 0 };
+    };
+
+    struct entries
+    {
+        explicit entries(size_t capacity);
+
+        const size_t capacity;
+        std::atomic<size_t> size{ 0 };
+        std::unique_ptr<entry[]> values;
+    };
+
+    /// @return whether the version stayed the same while read ran
+    template<typename Read>
+    bool try_read(Read read) const;
+
+    static vector_clock::timestamp_vector copy(const entries& from);
+    static bool are_equal(const entries& current,
+                          const vector_clock::timestamp_vector& other);
+
+    /// Called with the mutex held
+    void write(const vector_clock::timestamp_vector& timestamps);
+
+    /// Odd while the entries change
+    std::atomic<uint64_t> version_{ 0 };
+    std::atomic<entries*> current_;
+    /// For the threads which write
+    mutable std::mutex mutex_;
+    /// Every block that was the current one. A reader may still look at it, so
+    /// they are freed with the clock. Each has twice the room of the last.
+    std::vector<std::unique_ptr<entries>> blocks_;
 };
 } // namespace impl
 } // namespace client
 } // namespace hazelcast
+
+#if defined(WIN32) || defined(_WIN32) || defined(WIN64) || defined(_WIN64)
+#pragma warning(pop)
+#endif

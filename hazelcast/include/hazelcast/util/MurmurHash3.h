@@ -23,6 +23,8 @@
 
 // Microsoft Visual Studio
 
+#include "hazelcast/util/export.h"
+
 #if defined(_MSC_VER) && (_MSC_VER < 1600)
 
 typedef unsigned char uint8_t;
@@ -41,7 +43,7 @@ namespace hazelcast {
 namespace util {
 //-----------------------------------------------------------------------------
 
-int
+int HAZELCAST_API
 murmur_hash3_x86_32(const void* key, int len);
 
 void

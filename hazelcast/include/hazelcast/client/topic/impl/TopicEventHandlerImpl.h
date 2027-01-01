@@ -48,7 +48,7 @@ public:
     {
         listener_.received_(
           message(instance_name_,
-                  typed_data(std::move(item), serialization_service_),
+                  typed_data(take(item), serialization_service_),
                   publish_time,
                   cluster_service_.get_member(uuid)));
     }

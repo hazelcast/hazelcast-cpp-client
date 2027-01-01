@@ -48,7 +48,7 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> get(const K& key)
     {
-        return to_object<V>(get_data(to_data(key)));
+        return invoke_and_get_object<V>(get_request(to_data(key)));
     }
 
     /**
@@ -62,7 +62,8 @@ public:
     template<typename K, typename V, typename R = V>
     boost::future<boost::optional<R>> put(const K& key, const V& value)
     {
-        return to_object<R>(put_data(to_data(key), to_data(value)));
+        return invoke_and_get_object<R>(
+          put_request(to_data(key), to_data(value)));
     }
 
     /**
@@ -91,7 +92,8 @@ public:
     boost::future<boost::optional<R>> put_if_absent(const K& key,
                                                     const V& value)
     {
-        return to_object<R>(put_if_absent_data(to_data(key), to_data(value)));
+        return invoke_and_get_object<R>(
+          put_if_absent_request(to_data(key), to_data(value)));
     }
 
     /**
@@ -105,7 +107,8 @@ public:
     template<typename K, typename V, typename R = V>
     boost::future<boost::optional<R>> replace(const K& key, const V& value)
     {
-        return to_object<R>(replace_data(to_data(key), to_data(value)));
+        return invoke_and_get_object<R>(
+          replace_request(to_data(key), to_data(value)));
     }
 
     /**
@@ -136,7 +139,7 @@ public:
     template<typename K, typename V>
     boost::future<boost::optional<V>> remove(const K& key)
     {
-        return to_object<V>(remove_data(to_data(key)));
+        return invoke_and_get_object<V>(remove_request(to_data(key)));
     }
 
     /**
@@ -176,7 +179,7 @@ public:
     template<typename K>
     boost::future<std::vector<K>> key_set()
     {
-        return to_object_vector<K>(key_set_data());
+        return invoke_and_get_object_vector<K>(key_set_request());
     }
 
     /**
@@ -188,7 +191,8 @@ public:
     template<typename K, typename P>
     boost::future<std::vector<K>> key_set(const P& predicate)
     {
-        return to_object_vector<K>(key_set_data(to_data(predicate)));
+        return invoke_and_get_object_vector<K>(
+          key_set_request(to_data(predicate)));
     }
 
     /**
@@ -200,7 +204,7 @@ public:
     template<typename V>
     boost::future<std::vector<V>> values()
     {
-        return to_object_vector<V>(values_data());
+        return invoke_and_get_object_vector<V>(values_request());
     }
 
     /**
@@ -211,7 +215,8 @@ public:
     template<typename V, typename P>
     boost::future<std::vector<V>> values(const P& predicate)
     {
-        return to_object_vector<V>(values_data(to_data(predicate)));
+        return invoke_and_get_object_vector<V>(
+          values_request(to_data(predicate)));
     }
 
 private:

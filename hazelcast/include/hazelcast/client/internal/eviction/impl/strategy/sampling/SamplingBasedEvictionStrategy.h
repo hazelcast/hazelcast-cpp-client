@@ -57,18 +57,29 @@ protected:
                          eviction_policy_evaluator,
                        EvictionListener<A, E>* eviction_listener) override
     {
-        std::unique_ptr<
-          util::Iterable<EvictionCandidate<MAPKEY, MAPVALUE, A, E>>>
-          samples = sampleable_evictable_store->sample(SAMPLE_COUNT);
-        std::unique_ptr<std::vector<
-          std::shared_ptr<eviction::EvictionCandidate<MAPKEY, MAPVALUE, A, E>>>>
-          evictionCandidates = eviction_policy_evaluator->evaluate(*samples);
-        return sampleable_evictable_store->evict(evictionCandidates.get(),
-                                                 eviction_listener);
+        // Another thread may evict the selected entry first: then no room was
+        // made for the entry of this one
+        int evicted = 0;
+        for (int i = 0; i < MAX_ATTEMPTS && evicted == 0; ++i) {
+            auto samples = sampleable_evictable_store->sample(SAMPLE_COUNT);
+            auto candidates = eviction_policy_evaluator->evaluate(*samples);
+            if (candidates) {
+                for (auto& candidate : *candidates) {
+                    candidate->keep();
+                }
+            }
+            // As long as the samples exist nothing that is removed can be
+            // freed, by whatever thread
+            samples.reset();
+            evicted = sampleable_evictable_store->evict(candidates.get(),
+                                                        eviction_listener);
+        }
+        return evicted;
     }
 
 private:
     static const int SAMPLE_COUNT = 15;
+    static const int MAX_ATTEMPTS = 3;
 };
 } // namespace sampling
 } // namespace strategy

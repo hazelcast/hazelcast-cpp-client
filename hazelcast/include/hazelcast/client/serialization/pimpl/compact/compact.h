@@ -19,6 +19,7 @@
 // pragma once for this specific case. compact.h and compact.i.h is included in
 // serialization.h not in the beginning but later to avoid cyclic dependency.
 
+#include <boost/container/small_vector.hpp>
 #include <boost/thread/future.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <utility>
@@ -606,15 +607,15 @@ private:
     T read_primitive(const std::string& field_name,
                      field_kind kind,
                      field_kind nullable_kind,
-                     const std::string& method_suffix);
+                     const char* method_suffix);
     template<typename T>
     T read_primitive(const pimpl::field_descriptor& field_descriptor);
     bool is_field_exists(const std::string& field_name, field_kind kind) const;
     const pimpl::field_descriptor& get_field_descriptor(
-      const std::string& field_name) const;
+      const std::string& field_name);
     const pimpl::field_descriptor& get_field_descriptor(
       const std::string& field_name,
-      field_kind field_kind) const;
+      field_kind field_kind);
     template<typename T>
     boost::optional<T> read_variable_size(
       const pimpl::field_descriptor& field_descriptor);
@@ -625,7 +626,7 @@ private:
     T read_variable_size_as_non_null(
       const pimpl::field_descriptor& field_descriptor,
       const std::string& field_name,
-      const std::string& method_suffix);
+      const char* method_suffix);
     template<typename T>
     typename std::enable_if<
       std::is_same<bool, typename std::remove_cv<T>::type>::value ||
@@ -684,11 +685,10 @@ private:
       typename boost::optional<T>>::type
     read();
     template<typename T>
-    boost::optional<T> read_array_of_primitive(
-      const std::string& field_name,
-      field_kind kind,
-      field_kind nullable_kind,
-      const std::string& method_suffix);
+    boost::optional<T> read_array_of_primitive(const std::string& field_name,
+                                               field_kind kind,
+                                               field_kind nullable_kind,
+                                               const char* method_suffix);
     template<typename T>
     boost::optional<std::vector<boost::optional<T>>>
     read_array_of_variable_size(
@@ -697,9 +697,19 @@ private:
     boost::optional<T> read_nullable_array_as_primitive_array(
       const pimpl::field_descriptor& field_descriptor,
       const std::string& field_name,
-      const std::string& method_suffix);
-    using offset_func = std::function<
-      int32_t(serialization::object_data_input&, uint32_t, uint32_t)>;
+      const char* method_suffix);
+    /**
+     * Sets the input back to the position it had, when the scope is left.
+     */
+    struct position_guard
+    {
+        serialization::object_data_input& input;
+        int position;
+        ~position_guard() { input.position(position); }
+    };
+    using offset_func = int32_t (*)(serialization::object_data_input&,
+                                    uint32_t,
+                                    uint32_t);
     static const offset_func BYTE_OFFSET_READER;
     static const offset_func SHORT_OFFSET_READER;
     static const offset_func INT_OFFSET_READER;
@@ -716,12 +726,10 @@ private:
     boost::optional<std::vector<boost::optional<T>>>
     read_primitive_array_as_nullable_array(
       const pimpl::field_descriptor& field_descriptor);
-    static std::function<
-      int32_t(serialization::object_data_input&, uint32_t, uint32_t)>
-    get_offset_reader(int32_t data_length);
+    static offset_func get_offset_reader(int32_t data_length);
     static exception::hazelcast_serialization unexpected_null_value_in_array(
       const std::string& field_name,
-      const std::string& method_suffix);
+      const char* method_suffix);
     exception::hazelcast_serialization unknown_field(
       const std::string& field_name) const;
     exception::hazelcast_serialization unexpected_field_kind(
@@ -729,7 +737,7 @@ private:
       const std::string& field_name) const;
     static exception::hazelcast_serialization unexpected_null_value(
       const std::string& field_name,
-      const std::string& method_suffix);
+      const char* method_suffix);
     size_t read_fixed_size_position(
       const pimpl::field_descriptor& field_descriptor) const;
     int32_t read_var_size_position(
@@ -737,6 +745,7 @@ private:
     pimpl::compact_stream_serializer& compact_stream_serializer;
     serialization::object_data_input& object_data_input;
     const pimpl::schema& schema;
+    size_t next_field_{ 0 };
     int32_t data_start_position;
     size_t variable_offsets_position;
     /**
@@ -747,9 +756,7 @@ private:
      * @param uint32_t index of the field.
      * @return The offset.
      */
-    std::function<
-      int32_t(serialization::object_data_input&, uint32_t, uint32_t)>
-      get_offset;
+    offset_func get_offset;
 };
 
 /**
@@ -1311,11 +1318,15 @@ public:
 
 private:
     size_t get_fixed_size_field_position(const std::string& field_name,
-                                         enum field_kind field_kind) const;
+                                         enum field_kind field_kind);
     const field_descriptor& check_field_definition(
       const std::string& field_name,
-      enum field_kind field_kind) const;
-    void write_offsets(size_t data_length, const std::vector<int32_t>& offsets);
+      enum field_kind field_kind);
+    /**
+     * The offsets of one object or array: on the stack up to 16 of them.
+     */
+    using offsets_t = boost::container::small_vector<int32_t, 16>;
+    void write_offsets(size_t data_length, const offsets_t& offsets);
 
     template<typename T>
     void write_variable_size_field(const std::string& field_name,
@@ -1381,8 +1392,9 @@ private:
     compact_stream_serializer& compact_stream_serializer_;
     object_data_output& object_data_output_;
     const schema& schema_;
+    size_t next_field_{ 0 };
     size_t data_start_position;
-    std::vector<int32_t> field_offsets;
+    offsets_t field_offsets;
 };
 
 } // namespace pimpl

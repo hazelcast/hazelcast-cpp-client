@@ -44,8 +44,9 @@ public:
       , item_seqs_(std::move(item_seqs))
       , next_seq_(next_seq)
     {
-        for (auto&& item : data_items) {
-            items_.emplace_back(item, serialization_service);
+        items_.reserve(data_items.size());
+        for (auto& item : data_items) {
+            items_.emplace_back(std::move(item), serialization_service);
         }
     }
 

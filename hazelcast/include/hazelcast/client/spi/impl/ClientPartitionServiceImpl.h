@@ -99,6 +99,9 @@ private:
         partitions,
       const partition_table& current);
 
+    /// Replaces the table and lets each thread see that it changed
+    void publish(boost::shared_ptr<partition_table> table);
+
     void log_failure(int32_t connection_id,
                      int32_t version,
                      const partition_table& current,
@@ -112,6 +115,10 @@ private:
     logger& logger_;
     std::atomic<int32_t> partition_count_;
     boost::atomic_shared_ptr<partition_table> partition_table_;
+    // Unique in the process and changed with each table, so that a thread can
+    // keep using the table it read without loading the shared pointer, which
+    // all threads would contend on.
+    std::atomic<uint64_t> table_generation_;
 };
 } // namespace impl
 } // namespace spi

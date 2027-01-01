@@ -42,18 +42,6 @@ namespace txn {
 class client_transaction_util
 {
 public:
-    /**
-     * Handles the invocation exception for transactions so that users will not
-     * see internal exceptions. <p> More specifically io , because in case of a
-     * IO problem in ClientInvocation that send to a connection sends io to
-     * user. This wraps that exception into a transaction_exception.
-     */
-    static boost::future<protocol::ClientMessage> invoke(
-      protocol::ClientMessage& request,
-      const std::string& object_name,
-      spi::ClientContext& client,
-      const std::shared_ptr<connection::Connection>& connection);
-
     static const std::shared_ptr<
       util::exception_util::runtime_exception_factory>&
     transaction_exception_factory();
