@@ -1470,13 +1470,15 @@ Connection::write(const std::shared_ptr<Connection>& connection,
 {
     // Mirrors the Java client: a thread writes only while the client is not
     // used concurrently, so that busy threads do not wait for each other.
-    auto& detection = connection->client_context_.get_invocation_service()
-                        .get_concurrency_detection();
+    auto& service = connection->client_context_.get_invocation_service();
+    auto& detection = service.get_concurrency_detection();
     if (connection->socket_->enqueue_write(connection,
                                            newest,
                                            oldest,
                                            !one_of_many &&
+                                             service.is_write_through() &&
                                              !detection.is_detected(now))) {
+        // Also without write through: the response threads may help then
         detection.on_detected(now);
     }
 }

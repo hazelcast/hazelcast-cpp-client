@@ -89,6 +89,9 @@ public:
 
     util::concurrency_detection& get_concurrency_detection();
 
+    /// @return whether a thread that is alone may write its request itself
+    bool is_write_through() const { return write_through_; }
+
     void notify_connection_closed(
       const std::shared_ptr<connection::Connection>& connection,
       const std::string& reason);
@@ -133,10 +136,8 @@ private:
     bool fail_on_indeterminate_operation_state_;
     std::chrono::milliseconds backup_timeout_;
     invocation_registry<ClientInvocation> invocations_;
-    // The window of the Java client's hazelcast.client.concurrent.window.ms
-    util::concurrency_detection concurrency_detection_{
-        std::chrono::milliseconds(100)
-    };
+    const bool write_through_;
+    util::concurrency_detection concurrency_detection_;
     std::unique_ptr<ClientResponseHandler> response_handler_;
 
     static void write_to_connection(

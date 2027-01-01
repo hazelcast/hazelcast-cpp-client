@@ -11045,6 +11045,7 @@ protected:
                             std::get<1>(GetParam()) ? "true" : "false");
         config.set_property(client_properties::RESPONSE_THREAD_SPIN_MICROS,
                             std::to_string(std::get<2>(GetParam())));
+        configure(config);
         client_ = std::unique_ptr<hazelcast_client>(
           new hazelcast_client(new_client(std::move(config)).get()));
         map_ = client_->get_map(get_test_name()).get();
@@ -11095,6 +11096,37 @@ protected:
         return spi::ClientContext(*client_)
           .get_invocation_service()
           .get_concurrency_detection();
+    }
+
+    virtual void configure(client_config&) {}
+
+    /// Looks while the threads make their calls: the detection lasts for a time
+    /// after the last two calls that met, and on a slow run the responses take
+    /// longer than that to arrive.
+    bool is_detected_while_threads_call()
+    {
+        auto& concurrency = detection();
+        std::atomic<bool> detected{ false };
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([this, &concurrency, &detected]() {
+                std::vector<boost::future<boost::optional<std::string>>>
+                  futures;
+                for (int i = 0; i < 500; ++i) {
+                    futures.push_back(map_->get<int, std::string>(1));
+                    if (concurrency.is_detected()) {
+                        detected = true;
+                    }
+                }
+                for (auto& f : futures) {
+                    f.get();
+                }
+            });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        return detected;
     }
 
     static bool has_threads() { return std::get<0>(GetParam()) > 0; }
@@ -11679,30 +11711,7 @@ TEST_P(map_response_processing_test, sequential_use_is_not_detected)
 
 TEST_P(map_response_processing_test, concurrent_use_is_detected)
 {
-    // Looked at while the threads make their calls: the detection lasts for a
-    // time after the last two calls that met, and on a slow run the responses
-    // take longer than that to arrive.
-    auto& concurrency = detection();
-    std::atomic<bool> detected{ false };
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 8; ++t) {
-        threads.emplace_back([this, &concurrency, &detected]() {
-            std::vector<boost::future<boost::optional<std::string>>> futures;
-            for (int i = 0; i < 500; ++i) {
-                futures.push_back(map_->get<int, std::string>(1));
-                if (concurrency.is_detected()) {
-                    detected = true;
-                }
-            }
-            for (auto& f : futures) {
-                f.get();
-            }
-        });
-    }
-    for (auto& t : threads) {
-        t.join();
-    }
-    ASSERT_TRUE(detected);
+    ASSERT_TRUE(is_detected_while_threads_call());
 }
 
 // The caller allocated the invocation, so the caller should free it: freeing
@@ -11733,6 +11742,83 @@ INSTANTIATE_TEST_SUITE_P(response_threads,
                                            std::make_tuple(2, false, 0),
                                            std::make_tuple(2, false, 100),
                                            std::make_tuple(2, true, 100)));
+
+class map_without_write_through_test : public map_response_processing_test
+{
+protected:
+    void configure(client_config& config) override
+    {
+        config.set_property(client_properties::IO_WRITE_THROUGH, "false");
+    }
+};
+
+TEST_P(map_without_write_through_test, a_caller_that_is_alone_does_not_write)
+{
+    ASSERT_TRUE_EVENTUALLY(is_dynamic() != detection().is_detected());
+
+    ASSERT_FALSE(writes_next_request());
+}
+
+TEST_P(map_without_write_through_test, concurrent_use_is_detected)
+{
+    ASSERT_TRUE(is_detected_while_threads_call());
+}
+
+TEST_P(map_without_write_through_test, response_threads_help_a_busy_thread)
+{
+    auto& handler = spi::ClientContext(*client_)
+                      .get_invocation_service()
+                      .get_response_handler();
+    ASSERT_TRUE_EVENTUALLY(is_dynamic() != handler.offloads(true));
+
+    detect_for_long();
+    ASSERT_TRUE(handler.offloads(true));
+}
+
+INSTANTIATE_TEST_SUITE_P(response_threads,
+                         map_without_write_through_test,
+                         ::testing::Values(std::make_tuple(2, false, 0),
+                                           std::make_tuple(2, true, 0)));
+
+class concurrent_window_test : public ClientTest
+{
+protected:
+    /// @return whether concurrency is detected so long after two calls met
+    static bool is_detected_after(const char* window,
+                                  std::chrono::milliseconds time)
+    {
+        auto config = get_config();
+        if (window) {
+            config.set_property(client_properties::CONCURRENT_WINDOW_MS,
+                                window);
+        }
+        auto client = new_client(std::move(config)).get();
+        auto& detection = spi::ClientContext(client)
+                            .get_invocation_service()
+                            .get_concurrency_detection();
+        // Later than every detection of the client itself
+        auto met = util::concurrency_detection::now() +
+                   std::chrono::nanoseconds(std::chrono::minutes(5)).count();
+        detection.on_detected(met);
+        auto detected =
+          detection.is_detected(met + std::chrono::nanoseconds(time).count());
+        client.shutdown().get();
+        return detected;
+    }
+};
+
+TEST_F(concurrent_window_test, lasts_as_long_as_configured)
+{
+    HazelcastServer member{ default_server_factory() };
+    using ms = std::chrono::milliseconds;
+    ASSERT_TRUE(is_detected_after(nullptr, ms(99)));
+    ASSERT_FALSE(is_detected_after(nullptr, ms(100)));
+    ASSERT_TRUE(is_detected_after("7", ms(6)));
+    ASSERT_FALSE(is_detected_after("7", ms(7)));
+    // As in the Java client: no detection, and no error
+    ASSERT_FALSE(is_detected_after("0", ms(0)));
+    ASSERT_FALSE(is_detected_after("-5", ms(0)));
+}
 
 TEST_F(ClientTest, a_negative_response_thread_spin_is_rejected)
 {

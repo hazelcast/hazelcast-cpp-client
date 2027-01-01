@@ -1055,6 +1055,14 @@ const std::string client_properties::IO_THREAD_COUNT =
   "hazelcast.client.io.thread.count";
 const std::string client_properties::IO_THREAD_COUNT_DEFAULT = "-1";
 
+const std::string client_properties::IO_WRITE_THROUGH =
+  "hazelcast.client.io.write.through";
+const std::string client_properties::IO_WRITE_THROUGH_DEFAULT = "true";
+
+const std::string client_properties::CONCURRENT_WINDOW_MS =
+  "hazelcast.client.concurrent.window.ms";
+const std::string client_properties::CONCURRENT_WINDOW_MS_DEFAULT = "100";
+
 const std::string client_properties::RESPONSE_THREAD_COUNT =
   "hazelcast.client.response.thread.count";
 const std::string client_properties::RESPONSE_THREAD_COUNT_DEFAULT = "4";

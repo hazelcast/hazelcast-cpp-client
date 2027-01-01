@@ -220,6 +220,25 @@ public:
     static const std::string IO_THREAD_COUNT_DEFAULT;
 
     /**
+     * If true, which is the default, a calling thread writes its request to the
+     * network itself while no other thread uses the client: this saves a thread
+     * switch. If false, the threads that write for the connections write all
+     * requests.
+     */
+    static const std::string IO_WRITE_THROUGH;
+    static const std::string IO_WRITE_THROUGH_DEFAULT;
+
+    /**
+     * Milliseconds for which the client takes itself as used by several threads
+     * after two of them met. Meanwhile no calling thread writes its request
+     * itself, see hazelcast.client.io.write.through, and the response threads
+     * may help, see hazelcast.client.response.thread.dynamic. The default is
+     * 100. With 0 or less the client always takes itself as used by one thread.
+     */
+    static const std::string CONCURRENT_WINDOW_MS;
+    static const std::string CONCURRENT_WINDOW_MS_DEFAULT;
+
+    /**
      * Number of threads which process the responses of invocations. The default
      * is 4. With 0 the IO thread which reads a response also processes it.
      * Continuations attached to a future never run on the IO threads or the
@@ -236,7 +255,8 @@ public:
      * If true, which is the default, the IO thread processes the responses
      * itself as long as it has time for that: a thread switch costs more than
      * it saves. If several threads used the client at the same time in the last
-     * 100 milliseconds, it leaves to the response threads:
+     * 100 milliseconds (hazelcast.client.concurrent.window.ms), it leaves to
+     * the response threads:
      * - all responses of a connection once it is busy for more than 85% of the
      *   time, until less than 70% as many of them arrive as at that moment. A
      *   response which arrives alone while every response thread sleeps is

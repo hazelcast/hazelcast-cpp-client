@@ -34,10 +34,16 @@ namespace util {
 class concurrency_detection
 {
 public:
-    explicit concurrency_detection(std::chrono::nanoseconds window)
+    /**
+     * @param window how long a detection lasts. With 0 or less nothing is ever
+     * detected.
+     * @param is_enabled if false, concurrency is always detected
+     */
+    explicit concurrency_detection(std::chrono::nanoseconds window,
+                                   bool is_enabled = true)
       : window_(window.count())
-      , half_window_(window.count() / 2)
-      , expiration_(now())
+      , half_window_(window.count() > 0 ? window.count() / 2 : -FOREVER)
+      , expiration_(is_enabled ? now() : now() + FOREVER)
     {
     }
 
@@ -70,6 +76,9 @@ public:
     }
 
 private:
+    // Seventy years. Twice this and now() fit in the type together.
+    static constexpr int64_t FOREVER = INT64_MAX / 4;
+
     const int64_t window_;
     const int64_t half_window_;
     std::atomic<int64_t> expiration_;

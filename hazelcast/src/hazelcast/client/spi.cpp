@@ -944,6 +944,16 @@ ListenerMessageCodec::decode_remove_response(protocol::ClientMessage& msg) const
     return msg.get_first_fixed_sized_field<bool>();
 }
 
+namespace {
+bool
+is_response_thread_dynamic(const client_properties& props)
+{
+    return props.get_boolean(
+      client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
+                      client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
+}
+} // namespace
+
 const client_property
   ClientInvocationServiceImpl::clean_resources_millis_property_{
       CLEAN_RESOURCES_MILLIS,
@@ -969,6 +979,15 @@ ClientInvocationServiceImpl::ClientInvocationServiceImpl(ClientContext& client)
   , backup_timeout_(
       std::chrono::milliseconds(client.get_client_properties().get_integer(
         client.get_client_properties().backup_timeout_millis())))
+  , write_through_(client.get_client_properties().get_boolean(
+      client_property(client_properties::IO_WRITE_THROUGH,
+                      client_properties::IO_WRITE_THROUGH_DEFAULT)))
+  , concurrency_detection_(
+      std::chrono::milliseconds(client.get_client_properties().get_integer(
+        client_property(client_properties::CONCURRENT_WINDOW_MS,
+                        client_properties::CONCURRENT_WINDOW_MS_DEFAULT))),
+      write_through_ ||
+        is_response_thread_dynamic(client.get_client_properties()))
 {
 }
 
@@ -978,9 +997,7 @@ ClientInvocationServiceImpl::start_response_handler()
     auto& props = client_.get_client_properties();
     int response_thread_count =
       props.get_integer(props.get_response_thread_count());
-    bool dynamic = props.get_boolean(
-      client_property(client_properties::RESPONSE_THREAD_DYNAMIC,
-                      client_properties::RESPONSE_THREAD_DYNAMIC_DEFAULT));
+    bool dynamic = is_response_thread_dynamic(props);
     auto spin = ClientResponseHandler::find_spin(
       props.get_integer(client_property(
         client_properties::RESPONSE_THREAD_SPIN_MICROS,

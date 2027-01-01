@@ -6596,6 +6596,35 @@ TEST(concurrency_detection_test, a_new_detection_extends_the_window)
     ASSERT_FALSE(detection.is_detected(start + 350));
 }
 
+TEST(concurrency_detection_test, a_window_of_zero_or_less_detects_nothing)
+{
+    for (int millis : { 0, -1, INT_MIN }) {
+        hazelcast::util::concurrency_detection detection{
+            std::chrono::milliseconds(millis)
+        };
+        const auto start = hazelcast::util::concurrency_detection::now();
+        detection.on_detected(start);
+        ASSERT_FALSE(detection.is_detected(start));
+        // The time of a call may be read before the one of the detection
+        detection.on_detected(start + 1000);
+        ASSERT_FALSE(detection.is_detected(start + 1));
+    }
+}
+
+TEST(concurrency_detection_test, concurrency_is_always_detected_if_disabled)
+{
+    const auto year =
+      std::chrono::nanoseconds(std::chrono::hours(365 * 24)).count();
+    for (int millis : { 100, 0, INT_MIN }) {
+        hazelcast::util::concurrency_detection detection(
+          std::chrono::milliseconds(millis), false);
+        ASSERT_TRUE(detection.is_detected());
+        const auto start = hazelcast::util::concurrency_detection::now();
+        detection.on_detected(start);
+        ASSERT_TRUE(detection.is_detected(start + year));
+    }
+}
+
 TEST(HashUtilTest, hash_to_index_is_the_absolute_hash_modulo_the_length)
 {
     ASSERT_EQ(3, hazelcast::util::HashUtil::hash_to_index(13, 5));
